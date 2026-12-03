@@ -5,9 +5,11 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-11-08
+
 ### Fixed
 
-- **OAuth identity: an unlinked subject is now diagnosable (#424).** The `tools/call` error for a token whose `sub` maps to no user now names `OAUTH_SUBJECT_LOOKUP_FIELD` (the production path) alongside `OAUTH_USER_ID_CLAIM` and `OAUTH_SUBJECT_USERS`, and a lookup that matches nothing logs `oauth_identity_not_found` (no subject in the log). Behaviour is unchanged otherwise.
+- **Unlinked OAuth identity now says what is actually missing (prime#329).** When the `OAUTH_SUBJECT_LOOKUP_*` Mongo lookup is configured and no live user row carries the token's `sub`, the `tools/call` rejection names the lookup (`users.clerk_id`) instead of telling the operator to set `OAUTH_USER_ID_CLAIM` / `OAUTH_SUBJECT_USERS`, and the engine logs `oauth_identity_unmatched` (subject and lookup field, never the token) so the cause is visible in logs. Release bumps `inh-public-api-svc` 0.5.0 -> 0.5.1 and chart `appVersion` 0.8.0 -> 0.8.1.
 
 ## [0.8.0] — 2026-10-24
 
