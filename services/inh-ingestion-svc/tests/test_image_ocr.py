@@ -107,6 +107,9 @@ def _install_fake_ocr(
 
     fake_pil_image.open = _open
     fake_pil_sequence.Iterator = _iterator
+    fake_pil_ops = types.ModuleType("PIL.ImageOps")
+    fake_pil_ops.exif_transpose = lambda image: image
+    fake_pil.ImageOps = fake_pil_ops
     fake_pil.Image = fake_pil_image
     fake_pil.ImageSequence = fake_pil_sequence
 
@@ -114,6 +117,7 @@ def _install_fake_ocr(
     monkeypatch.setitem(sys.modules, "PIL", fake_pil)
     monkeypatch.setitem(sys.modules, "PIL.Image", fake_pil_image)
     monkeypatch.setitem(sys.modules, "PIL.ImageSequence", fake_pil_sequence)
+    monkeypatch.setitem(sys.modules, "PIL.ImageOps", fake_pil_ops)
 
 
 def _block_ocr_imports(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,6 +266,39 @@ class TestActivityImageOCR:
         text = _extract_image_text(TIFF_LE_BYTES, "huge.tiff")
         assert f"## Page {_MAX_IMAGE_OCR_PAGES}\ntext-{_MAX_IMAGE_OCR_PAGES}" in text
         assert f"## Page {_MAX_IMAGE_OCR_PAGES + 1}" not in text
+        assert text.endswith(
+            f"[truncated: only the first {_MAX_IMAGE_OCR_PAGES} of {n_frames} pages were OCR'd]"
+        )
+
+    @pytest.mark.parametrize("variant", ["rotated-jpeg", "rotated-tiff", "mpo", "multipage-tiff"])
+    def test_real_ocr_camera_and_scanner_variants(self, variant):
+        """#120: EXIF-rotated, MPO and multi-page inputs OCR through real tesseract."""
+        pytesseract = pytest.importorskip("pytesseract")
+        try:
+            pytesseract.get_tesseract_version()
+        except pytesseract.TesseractNotFoundError:
+            pytest.skip("tesseract binary not available")
+        from PIL import Image, ImageDraw, ImageFont
+
+        image = Image.new("RGB", (600, 200), "white")
+        font = ImageFont.load_default(size=48)
+        ImageDraw.Draw(image).text((40, 70), "INHERENT OCR", fill="black", font=font)
+
+        buffer = io.BytesIO()
+        if variant.startswith("rotated"):
+            exif = Image.Exif()
+            exif[0x0112] = 6  # Orientation: viewer must rotate 90 degrees clockwise
+            image.transpose(Image.Transpose.ROTATE_90).save(
+                buffer, format=variant.split("-")[1].upper(), exif=exif
+            )
+        else:
+            image_format = "MPO" if variant == "mpo" else "TIFF"
+            image.save(buffer, format=image_format, save_all=True, append_images=[image])
+
+        text = _extract_image_text(buffer.getvalue(), "scan")
+        assert "inherent" in text.lower()
+        if variant == "multipage-tiff":
+            assert "## Page 2" in text
 
     def test_animated_webp_stays_on_single_frame_path(self, monkeypatch):
         """#120: n_frames > 1 on non-TIFF must not emit ``## Page N`` markers."""

@@ -1326,7 +1326,8 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
     Multi-page TIFF (#120): only when Pillow reports ``format == "TIFF"``
     and ``n_frames > 1``. Iterates frames via ``PIL.ImageSequence``, OCRs
     each page up to ``_MAX_IMAGE_OCR_PAGES``, and joins non-empty results
-    with ``## Page N`` markers (same section-marker style as PPTX slides).
+    with ``## Page N`` markers (same section-marker style as PPTX slides),
+    followed by a truncation notice when pages were dropped by the cap.
     Animated non-TIFF formats (APNG, animated WebP) deliberately stay on
     the single-frame path -- frame iteration is for document pages, not
     animation frames. Single-frame images (PNG/JPEG/WebP/BMP, or a 1-page
@@ -1345,7 +1346,7 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
 
     try:
         import pytesseract
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         logger.warning(
             "OCR libraries not available (install the 'ocr' extra: pytesseract, pillow); "
@@ -1376,21 +1377,28 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
                         total_frames=n_frames,
                     )
                     break
-                page_text = pytesseract.image_to_string(page).strip()
+                page_text = pytesseract.image_to_string(ImageOps.exif_transpose(page)).strip()
                 if page_text:
                     any_text = True
                     page_parts.append(f"## Page {page_num}\n{page_text}")
                 else:
                     page_parts.append(f"## Page {page_num}")
+            notice = ""
+            if n_frames > _MAX_IMAGE_OCR_PAGES:
+                notice = (
+                    f"\n\n[truncated: only the first {_MAX_IMAGE_OCR_PAGES} "
+                    f"of {n_frames} pages were OCR'd]"
+                )
             if not any_text:
                 logger.warning(
                     "OCR produced no text for multi-page image; returning placeholder",
                     filename=original_filename,
                 )
-                return placeholder
-            return "\n\n".join(page_parts)
+                return placeholder + notice
+            return "\n\n".join(page_parts) + notice
 
-        text = pytesseract.image_to_string(image)
+        # Applies EXIF rotation; the copy also drops format "MPO", which pytesseract rejects.
+        text = pytesseract.image_to_string(ImageOps.exif_transpose(image))
     except pytesseract.TesseractNotFoundError:
         logger.warning(
             "Tesseract binary not found; install the 'tesseract-ocr' system package. "
