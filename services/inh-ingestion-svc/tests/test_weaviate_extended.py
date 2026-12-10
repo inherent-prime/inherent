@@ -51,10 +51,11 @@ class TestWeaviateServiceExtended:
             )
         ]
 
-        # store_chunks_with_tenant calls embed_texts (HTTP to TEI sidecar);
-        # patch it to a fixed-shape stub so the test runs offline.
+        # store_chunks_with_tenant calls embed_texts_with_progress (HTTP to
+        # TEI sidecar, #298); patch it to a fixed-shape stub so the test
+        # runs offline.
         with patch(
-            "src.services.embedder.embed_texts",
+            "src.services.embedder.embed_texts_with_progress",
             return_value=[[0.1] * 384 for _ in chunks],
         ):
             count = await weaviate_service.store_chunks_with_tenant(
@@ -63,6 +64,80 @@ class TestWeaviateServiceExtended:
 
         assert count == 1
         mock_batch.add_object.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_store_chunks_with_tenant_writes_source_url_property(self, weaviate_service):
+        """source_url (inherent#391) lands on the chunk's Weaviate properties,
+        distinct from and alongside source_uri."""
+        weaviate_service.ensure_workspace_collection = AsyncMock(return_value="Workspace_ws1")
+        weaviate_service.ensure_user_tenant = AsyncMock(return_value="User_u1")
+
+        mock_collection = MagicMock()
+        mock_tenant_collection = MagicMock()
+        mock_batch = MagicMock()
+
+        weaviate_service.client.collections.get.return_value = mock_collection
+        mock_collection.with_tenant.return_value = mock_tenant_collection
+        mock_tenant_collection.batch.dynamic.return_value.__enter__.return_value = mock_batch
+        mock_tenant_collection.batch.failed_objects = []
+
+        chunks = [
+            DocumentChunk(
+                document_id="doc1", content="text", chunk_index=0, start_char=0, end_char=4
+            )
+        ]
+
+        with patch(
+            "src.services.embedder.embed_texts_with_progress",
+            return_value=[[0.1] * 384 for _ in chunks],
+        ):
+            await weaviate_service.store_chunks_with_tenant(
+                chunks,
+                "doc1",
+                "ws1",
+                "u1",
+                "file.txt",
+                "text/plain",
+                source_uri="storage/doc1.txt",
+                source_url="https://drive.google.com/file/d/abc123/view",
+            )
+
+        properties = mock_batch.add_object.call_args.kwargs["properties"]
+        assert properties["source_uri"] == "storage/doc1.txt"
+        assert properties["source_url"] == "https://drive.google.com/file/d/abc123/view"
+
+    @pytest.mark.asyncio
+    async def test_store_chunks_with_tenant_source_url_defaults_to_none(self, weaviate_service):
+        """A store call with no source_url (the overwhelming majority, today
+        every upload) writes None, not an omitted/absent property."""
+        weaviate_service.ensure_workspace_collection = AsyncMock(return_value="Workspace_ws1")
+        weaviate_service.ensure_user_tenant = AsyncMock(return_value="User_u1")
+
+        mock_collection = MagicMock()
+        mock_tenant_collection = MagicMock()
+        mock_batch = MagicMock()
+
+        weaviate_service.client.collections.get.return_value = mock_collection
+        mock_collection.with_tenant.return_value = mock_tenant_collection
+        mock_tenant_collection.batch.dynamic.return_value.__enter__.return_value = mock_batch
+        mock_tenant_collection.batch.failed_objects = []
+
+        chunks = [
+            DocumentChunk(
+                document_id="doc1", content="text", chunk_index=0, start_char=0, end_char=4
+            )
+        ]
+
+        with patch(
+            "src.services.embedder.embed_texts_with_progress",
+            return_value=[[0.1] * 384 for _ in chunks],
+        ):
+            await weaviate_service.store_chunks_with_tenant(
+                chunks, "doc1", "ws1", "u1", "file.txt", "text/plain"
+            )
+
+        properties = mock_batch.add_object.call_args.kwargs["properties"]
+        assert properties["source_url"] is None
 
     @pytest.mark.asyncio
     async def test_legacy_search_chunks(self, weaviate_service):
@@ -84,6 +159,32 @@ class TestWeaviateServiceExtended:
         assert len(results) == 1
         assert results[0]["uuid"] == "uuid1"
         mock_collection.query.bm25.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_search_chunks_empty_workspace_id_raises(self, weaviate_service):
+        """#212: an empty-string workspace_id must raise, not silently drop
+        the Filter.by_property("workspace_id") clause and search every
+        tenant's chunks in the legacy collection -- the exact fail-open
+        `if workspace_id:` shape #177 already fixed elsewhere.
+        """
+        mock_collection = MagicMock()
+        weaviate_service.client.collections.get.return_value = mock_collection
+
+        with pytest.raises(ValueError, match="workspace_id"):
+            await weaviate_service.search_chunks("query", "")
+
+        # The query must never reach Weaviate once the guard raises -- an
+        # unfiltered bm25 call would be the cross-tenant leak itself.
+        mock_collection.query.bm25.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_search_chunks_none_workspace_id_raises(self, weaviate_service):
+        """#212: the default (``None``, i.e. omitted) must also raise --
+        this method has no other tenant boundary, so "unscoped" is never a
+        safe default the way it is for get_documents_by_tenant's tenant_id.
+        """
+        with pytest.raises(ValueError, match="workspace_id"):
+            await weaviate_service.search_chunks("query")
 
     @pytest.mark.asyncio
     async def test_legacy_delete_document_chunks(self, weaviate_service):

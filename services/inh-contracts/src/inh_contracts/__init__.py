@@ -1,15 +1,34 @@
 """inh-contracts: shared contracts consumed by both Inherent services.
 
 Single source of truth for Weaviate naming (#12), the versioned cross-service
-event schemas (#17), and shared configuration defaults (#132). See
-``inh_contracts.naming``, ``inh_contracts.events`` and ``inh_contracts.defaults``.
-event schemas (#17), and the file-type support registry (#117). See
-``inh_contracts.naming``, ``inh_contracts.events`` and ``inh_contracts.file_types``.
+event schemas (#17), shared configuration defaults (#132), the file-type
+support registry (#117), and the embedding provider abstraction (#311). See
+``inh_contracts.naming``, ``inh_contracts.events``, ``inh_contracts.defaults``,
+``inh_contracts.file_types`` and ``inh_contracts.embedding``.
 """
 
 from inh_contracts.defaults import DEFAULT_MONGODB_URI, DEFAULT_S3_BUCKET, DEFAULT_S3_REGION
+from inh_contracts.embedding import (
+    DEFAULT_EMBEDDING_PROVIDER,
+    EmbeddingIdentity,
+    EmbeddingIdentityAdoptionRequiredError,
+    EmbeddingIdentityMismatchError,
+    EmbeddingProvider,
+    OpenAICompatibleProvider,
+    TEIProvider,
+    create_embedding_provider,
+    decode_identity,
+    embed_batch_with_retry,
+    embed_single,
+    embed_texts_batched,
+    encode_identity,
+    is_transient_embed_error,
+    redact_url,
+    resolve_identity,
+)
 from inh_contracts.events import (
     CONTRACT_VERSION,
+    ConversationTurnMessage,
     DocumentCompletionMessage,
     DocumentUploadMessage,
     StorageBackend,
@@ -35,11 +54,37 @@ from inh_contracts.naming import (
     get_user_tenant_name,
     get_workspace_collection_name,
 )
+from inh_contracts.vertical_discovery import (
+    ENTRY_POINT_GROUP,
+    DiscoveryResult,
+    discover_all_packs,
+    discover_entry_point_packs,
+    discover_packs,
+)
+from inh_contracts.vertical_pack import (
+    ChunkingProfile,
+    HeadingPattern,
+    Manifest,
+    ProfilePaths,
+    TagField,
+    TaggerExample,
+    TaggerExamples,
+    TagSchema,
+    ToolProfile,
+    Vertical,
+    VerticalError,
+    load_vertical,
+)
+from inh_contracts.workspace_packs import (
+    WorkspaceVerticalPacksError,
+    parse_workspace_vertical_packs,
+)
 
 __all__ = [
     "CONTRACT_VERSION",
     "DocumentUploadMessage",
     "DocumentCompletionMessage",
+    "ConversationTurnMessage",
     "StorageBackend",
     "get_workspace_collection_name",
     "get_user_tenant_name",
@@ -61,4 +106,40 @@ __all__ = [
     "sniff_content_type",
     "check_extension_consistency",
     "render_markdown_table",
+    "EmbeddingProvider",
+    "EmbeddingIdentity",
+    "EmbeddingIdentityMismatchError",
+    "EmbeddingIdentityAdoptionRequiredError",
+    "TEIProvider",
+    "OpenAICompatibleProvider",
+    "create_embedding_provider",
+    "redact_url",
+    "encode_identity",
+    "decode_identity",
+    "resolve_identity",
+    "embed_single",
+    "embed_texts_batched",
+    "embed_batch_with_retry",
+    "is_transient_embed_error",
+    "DEFAULT_EMBEDDING_PROVIDER",
+    # Vertical packs (inherent#390).
+    "Vertical",
+    "VerticalError",
+    "Manifest",
+    "ProfilePaths",
+    "ChunkingProfile",
+    "HeadingPattern",
+    "TagSchema",
+    "TagField",
+    "TaggerExamples",
+    "TaggerExample",
+    "ToolProfile",
+    "load_vertical",
+    "DiscoveryResult",
+    "discover_packs",
+    "discover_entry_point_packs",
+    "discover_all_packs",
+    "ENTRY_POINT_GROUP",
+    "parse_workspace_vertical_packs",
+    "WorkspaceVerticalPacksError",
 ]

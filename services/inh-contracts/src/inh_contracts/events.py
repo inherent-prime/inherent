@@ -29,7 +29,19 @@ class DocumentUploadMessage(BaseModel):
     event_type: Literal["document.uploaded"] = Field(..., description="Event type identifier")
     document_id: str = Field(..., description="Unique document identifier")
     workspace_id: str = Field(..., description="Workspace identifier")
-    user_id: str = Field(..., description="User identifier who uploaded the document")
+    user_id: str = Field(
+        ...,
+        description="Data-plane user identifier: the Weaviate tenant the document is stored "
+        "in. For a workspace with members this is the workspace OWNER, whichever member "
+        "uploaded (ingestion resolves it from the control plane when it can).",
+    )
+    uploaded_by: str | None = Field(
+        None,
+        max_length=500,
+        description="User who actually performed the upload (the caller), for attribution. "
+        "Absent on messages produced before workspace members existed; consumers then "
+        "treat user_id as the uploader.",
+    )
     filename: str = Field(..., description="Storage filename")
     original_filename: str = Field(..., description="Original filename from upload")
     content_type: str = Field(..., description="MIME type of the document")
@@ -80,8 +92,37 @@ class DocumentUploadMessage(BaseModel):
         description="Connector sync run identifier (connector-sourced uploads only)",
     )
 
+    # Source link (inherent#391): the URL of the ORIGINAL file in whatever
+    # system uploaded it (e.g. a Drive `webViewLink`), supplied by the
+    # connector -- distinct from `storage_url` above, which points at this
+    # engine's OWN copy. Optional/defaulted to None so messages produced
+    # before this field existed, and manual/public-api uploads with nothing
+    # to supply, still validate unchanged.
+    source_url: str | None = Field(
+        None,
+        description="Link to the original file in its source system, if the "
+        "connector supplied one. Sanitized: only absolute http(s) URLs are "
+        "kept, everything else (a bad scheme, an oversized value, junk) "
+        "degrades to None rather than failing the upload.",
+    )
+
+    @field_validator("source_url", mode="before")
+    @classmethod
+    def _sanitize_source_url(cls, value: object) -> str | None:
+        """Degrade an unsafe/malformed value to None instead of rejecting the
+        whole upload over a cosmetic citation field (see field docstring)."""
+        from inh_contracts.source_url import sanitize_source_url
+
+        return sanitize_source_url(value) if isinstance(value, str) else None
+
     @field_validator(
-        "storage_bucket", "storage_url", "source", "connection_id", "sync_id", mode="before"
+        "storage_bucket",
+        "storage_url",
+        "source",
+        "connection_id",
+        "sync_id",
+        "uploaded_by",
+        mode="before",
     )
     @classmethod
     def unwrap_avro_union(cls, v: None | str | dict) -> str | None:
@@ -121,6 +162,70 @@ class DocumentUploadMessage(BaseModel):
                 "source": "connector:notion",
                 "connection_id": "conn_123",
                 "sync_id": "sync_456",
+            }
+        }
+    )
+
+
+class ConversationTurnMessage(BaseModel):
+    """Schema for one conversation turn published to core.conversation.turn.v1 (#306).
+
+    Mirrors ``DocumentUploadMessage`` as the pattern for a public-api ->
+    ingestion-svc event contract, but at TURN granularity rather than
+    document granularity: ``POST /v1/conversations/{external_id}/turns``
+    publishes ONE message per turn (never one per batch) so the MQ layer
+    needs no batching/debounce logic of its own -- that lives entirely in
+    ``ConversationMemoryWorkflow``'s buffer (#306) -- and so ``turn_id``
+    dedup on the consumer side is a simple bounded ``set[str]`` membership
+    check instead of per-item dedup inside a batch payload.
+
+    ``turn_id`` is the idempotency key: a duplicate ``turn_id`` delivered
+    twice (e.g. an MQ at-least-once redelivery) must be a no-op on the
+    workflow side, never a duplicated turn in the conversation.
+    """
+
+    event_type: Literal["conversation.turn"] = Field(..., description="Event type identifier")
+    workspace_id: str = Field(..., description="Workspace identifier")
+    user_id: str = Field(
+        ..., description="Data-plane user identifier (the workspace owner's tenant)"
+    )
+    uploaded_by: str | None = Field(
+        None,
+        max_length=500,
+        description="User who actually sent the turn (the caller). Absent on older messages.",
+    )
+    external_id: str = Field(
+        ..., description="Caller-supplied conversation identifier (path segment)"
+    )
+    turn_id: str = Field(..., description="Idempotency key for this turn")
+    role: Literal["user", "assistant"] = Field(..., description="Who produced this turn")
+    text: str = Field(..., min_length=1, description="Raw (pre-redaction) turn text")
+    ts: str = Field(
+        ..., description="ISO 8601 timestamp the turn was produced at (client-supplied)"
+    )
+    client: str | None = Field(
+        None, description="Caller-supplied client/application label, e.g. 'agent-cli'"
+    )
+    timestamp: str = Field(..., description="ISO 8601 timestamp of the publish event")
+    contract_version: str = Field(
+        CONTRACT_VERSION,
+        description="Semantic version of the conversation-turn contract. Defaults so "
+        "older messages produced without it still validate.",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "event_type": "conversation.turn",
+                "workspace_id": "507f1f77bcf86cd799439012",
+                "user_id": "507f1f77bcf86cd799439013",
+                "external_id": "conv-abc123",
+                "turn_id": "turn-0001",
+                "role": "user",
+                "text": "What's the capital of France?",
+                "ts": "2026-08-31T10:30:00Z",
+                "client": "agent-cli",
+                "timestamp": "2026-08-31T10:30:00Z",
             }
         }
     )

@@ -29,8 +29,18 @@ import re
 import zipfile
 from collections.abc import Callable
 from email import policy
+from typing import Any
 from urllib.parse import unquote
-from xml.etree import ElementTree as ET
+
+# The three ET.fromstring() calls below parse XML pulled out of a
+# customer-uploaded archive (EPUB container.xml / content.opf, ODT
+# content.xml), so bandit flags the import as B405 and each call as B314.
+# CPython >= 3.7.1 does not resolve external entities, which rules out classic
+# XXE, but a hostile archive can still drive entity-expansion CPU burn -- so
+# each call carries a `# nosec B314` pointing here, and #247 tracks moving all
+# three to defusedxml (a runtime dependency add, out of scope for the CI
+# change that first surfaced these).
+from xml.etree import ElementTree as ET  # nosec B405 -- see above
 
 import charset_normalizer
 import structlog
@@ -347,8 +357,52 @@ def _resolve_extractor(content_type: str, filename: str = "") -> Callable[[bytes
     return extractor
 
 
+# Rejoins a word split across a line-wrap hyphen (#389: "normalise
+# hyphenation ... conservatively"), e.g. "informa-\ntion" -> "information".
+# Deliberately narrow: both the character before the hyphen and the one
+# after the following newline must be lowercase LETTERS -- this is what
+# makes it "conservative" rather than a blanket dehyphenator:
+# - A numbered-section marker like "1.1" or "(a)" never matches (digits and
+#   punctuation aren't `[a-z]`), so #389's whole point -- keeping numbered
+#   heading lines legible and intact -- is never touched by this.
+# - An UPPERCASE word (an acronym, a defined term like "Force-Majeure"
+#   written in title case) is also left alone, since a genuine wrap-artifact
+#   hyphen in body prose is overwhelmingly lowercase-lowercase.
+# The accepted tradeoff, stated plainly: a genuine compound word that
+# happens to line-wrap right at its hyphen (e.g. "well-\nbeing") loses its
+# hyphen too ("wellbeing") -- indistinguishable from a wrap artifact without
+# a dictionary, and pypdf gives no other signal to tell the two apart.
+_PDF_HYPHEN_LINEBREAK_RE = re.compile(r"(?<=[a-z])-\n(?=[a-z])")
+
+
+def _normalize_pdf_page_text(text: str) -> str:
+    """Conservatively clean up one page's raw `extract_text()` output
+    (#389), without ever touching the LINE STRUCTURE pypdf already produced
+    -- newlines are exactly what keeps a numbered heading ("1.1 The Seller
+    shall...") on its own line rather than run together with the paragraph
+    before or after it, so this only:
+
+    1. Rejoins line-wrap-hyphenated words (`_PDF_HYPHEN_LINEBREAK_RE`).
+    2. Collapses runs of horizontal whitespace (spaces/tabs -- never `\\n`)
+       within a line, and strips trailing whitespace from each line -- pypdf
+       can emit multiple spaces where a PDF's content stream used explicit
+       positioning (`Tz`/`TJ` kerning arrays) instead of a literal space
+       character.
+    """
+    text = _PDF_HYPHEN_LINEBREAK_RE.sub("", text)
+    lines = [re.sub(r"[ \t]+", " ", line).rstrip() for line in text.split("\n")]
+    return "\n".join(lines)
+
+
 def _extract_pdf_text(content: bytes) -> str:
-    """Extract text from PDF content.
+    """Extract text from PDF content, preserving per-page line structure so
+    numbered heading lines (e.g. "1.1 The Seller shall...") stay on their
+    own line rather than running together with adjacent text (#389).
+    pypdf's own `extract_text()` already reconstructs line breaks from each
+    page's text-positioning operators (verified against hand-built PDFs with
+    both generous and tight line leading) -- #389's contribution is
+    `_normalize_pdf_page_text`'s conservative hyphenation/whitespace cleanup
+    layered on top, never a change to pypdf's own line-break placement.
 
     Deterministic given fixed `content` bytes -- retrying cannot change the
     outcome, so both failure modes below raise a non-retryable
@@ -429,12 +483,171 @@ def _extract_pdf_text(content: bytes) -> str:
     for page in reader.pages:
         text = page.extract_text()
         if text:
-            text_parts.append(text)
+            text_parts.append(_normalize_pdf_page_text(text))
     return "\n\n".join(text_parts)
 
 
+# DOCX heading styles (Title, Heading 1..6) are emitted as plain lines of their
+# own, with no markdown "#" marker: DOCX is chunked as prose (which ignores "#"),
+# the numbered_sections strategy detects sections by numbering, and the marker
+# measurably lowered retrieval (the compose retrieval-eval gate's semantic
+# recall@5 fell 0.88 -> 0.84 when #389 first added it).
+
+
+def _docx_escape_table_cell(text: str) -> str:
+    """Escape one table cell's text for a GitHub-flavoured markdown table
+    row (#389): ``|`` is the column delimiter and must be escaped, and a
+    cell spanning multiple paragraphs (embedded newlines) would otherwise
+    break the single-line row syntax entirely -- collapsed to a space
+    instead of dropped."""
+    return text.replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _docx_table_to_markdown(table: Any) -> str:
+    """Render a python-docx ``Table`` as a GitHub-flavoured markdown table
+    (#389 requirement: "Tables -> GitHub markdown tables"). `table` is typed
+    ``Any`` (not ``docx.table.Table``) so this module has no top-level
+    import of ``docx`` -- see `_extract_docx_text`'s docstring for why that
+    matters (the "python-docx not installed" degrade path).
+
+    The FIRST row is always treated as the header: markdown tables have no
+    other way to mark a row as a header, and a DOCX table used as data
+    overwhelmingly has its column labels in row one.
+
+    `table.rows` yields one ``Cell`` per GRID column for every row,
+    including a REPEATED ``Cell`` object across a horizontally merged cell
+    (python-docx's own behaviour) -- so a merged cell's text repeats across
+    its span rather than leaving blank columns. This is a smaller, simpler
+    contract than `_extract_xlsx_text`'s ``[merged A1:D1]`` marker
+    (deliberately out of scope here -- tables are a small fraction of the
+    "numbered sections" documents #389 targets) but it never drops a column
+    or crashes on a merged cell either.
+
+    Returns ``""`` for a table with zero rows (an edge case OOXML allows but
+    Word's own UI cannot produce) so the caller's ``if table_markdown:``
+    check skips it cleanly rather than emitting an empty table shell.
+    """
+    rows = list(table.rows)
+    if not rows:
+        return ""
+
+    lines = []
+    header_cells = [_docx_escape_table_cell(cell.text) for cell in rows[0].cells]
+    lines.append("| " + " | ".join(header_cells) + " |")
+    lines.append("| " + " | ".join("---" for _ in header_cells) + " |")
+    for row in rows[1:]:
+        cells = [_docx_escape_table_cell(cell.text) for cell in row.cells]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def _docx_paragraph_line(paragraph: Any, numbering_scheme: Any) -> str | None:
+    """One paragraph's rendered output line: its outline-numbering marker
+    (if any) and markdown heading prefix (if any), both prepended to its
+    text (#389). Returns ``None`` for a paragraph that renders to nothing at
+    all (blank text and no numbering marker) -- e.g. a purely presentational
+    empty paragraph used for vertical spacing.
+
+    `numbering_scheme.marker_for` is called whenever this paragraph resolves
+    to a `(numId, ilvl)` binding REGARDLESS of whether its text is blank --
+    numbering counters are document-order state (see
+    ``docx_numbering.NumberingScheme``'s docstring): a blank numbered
+    paragraph still occupies a slot in its list and must still advance (and
+    reset) counters exactly as Word would, even though this function then
+    discards its own empty line.
+    """
+    from src.temporal.activities.docx_numbering import resolve_paragraph_num_id_ilvl
+
+    text = paragraph.text.strip()
+
+    marker: str | None = None
+    num_id_ilvl = resolve_paragraph_num_id_ilvl(paragraph)
+    if num_id_ilvl is not None:
+        marker = numbering_scheme.marker_for(*num_id_ilvl)
+
+    if not text and not marker:
+        return None
+
+    rendered = f"{marker} {text}".strip() if marker else text
+
+    return rendered or None
+
+
+def _docx_body_to_text(doc: Any) -> str:
+    """Walk `doc`'s body in DOCUMENT ORDER -- paragraphs and tables
+    interleaved exactly as authored, via ``doc.element.body`` -- rather than
+    all paragraphs followed by all tables (#389: the pre-#389
+    ``doc.paragraphs`` walk silently dropped every table's text entirely,
+    since ``.paragraphs`` only ever returns TOP-LEVEL paragraphs).
+
+    Only ``w:p`` (paragraph) and ``w:tbl`` (table) body children carry
+    extractable text; every other body child (``w:sectPr`` section
+    properties, bookmarks, ...) is silently skipped, same as the pre-#389
+    walk implicitly did for everything that wasn't a top-level paragraph.
+
+    Numbering is resolved via a single `NumberingScheme` built once here and
+    threaded through the whole walk (never per-paragraph) -- its counters
+    are document-order state that must accumulate across the entire body,
+    exactly once, in exactly this order (see that class's docstring).
+    Building it is wrapped in a bare ``except Exception`` -- deliberately
+    broader than this module's usual narrow catches -- because a malformed
+    ``numbering.xml`` is a rendering NICETY layered on top of body text, not
+    a reason to fail extraction outright; it degrades to "no markers" the
+    same way `_xlsx_merge_anchors` degrades to "no merge markers" for a
+    similarly non-essential XLSX annotation.
+    """
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    from src.temporal.activities.docx_numbering import NumberingScheme
+
+    try:
+        numbering_scheme = NumberingScheme.from_document(doc)
+    except MemoryError:
+        # Same load-dependent carve-out as everywhere else in this module
+        # (#215) -- a genuine OOM parsing numbering.xml must stay retryable,
+        # never silently swallowed into "no numbering" by the broad except
+        # below.
+        raise
+    except Exception:
+        logger.warning("DOCX numbering.xml could not be parsed; extracting without list markers")
+        numbering_scheme = NumberingScheme()
+
+    p_tag = qn("w:p")
+    tbl_tag = qn("w:tbl")
+
+    parts: list[str] = []
+    for child in doc.element.body:
+        if child.tag == p_tag:
+            line = _docx_paragraph_line(Paragraph(child, doc), numbering_scheme)
+            if line:
+                parts.append(line)
+        elif child.tag == tbl_tag:
+            table_markdown = _docx_table_to_markdown(Table(child, doc))
+            if table_markdown:
+                parts.append(table_markdown)
+
+    return "\n\n".join(parts)
+
+
 def _extract_docx_text(content: bytes, filename: str = "") -> str:
-    """Extract text from DOCX content.
+    """Extract text from DOCX content, preserving document structure (#389):
+
+    - Body walked in DOCUMENT ORDER (paragraphs and tables interleaved) via
+      `_docx_body_to_text`, not paragraphs-then-tables.
+    - Heading/Title styles kept as plain lines of their own (no markdown
+      ``#``; see the note above ``_docx_escape_table_cell``).
+    - Automatic list/outline numbering (``w:numPr``, direct or inherited via
+      style) resolved and rendered inline (e.g. ``1.1``, ``(a)``, ``-``) via
+      ``docx_numbering.NumberingScheme`` -- see that module for the format
+      support matrix and counter-reset rules.
+    - Tables rendered as GitHub-flavoured markdown tables
+      (`_docx_table_to_markdown`).
+
+    Before #389 this returned ``"\\n\\n".join(p.text for p in doc.paragraphs
+    if p.text.strip())`` -- table content, heading structure, and every
+    rendered list number were all silently absent from the extracted text.
 
     Wrapped (review follow-up on #118/#119) so a mismatched OOXML sibling --
     see inh_contracts.file_types's docx entry comment: the shared ZIP magic
@@ -453,9 +666,42 @@ def _extract_docx_text(content: bytes, filename: str = "") -> str:
     outcome, so failures raise a non-retryable ``ApplicationError``, the same
     reasoning as the XLSX/PPTX open/cap failures below (and the existing
     ``_resolve_extractor`` "no extractor"/"wiring bug" cases).
+
+    The try/except is scoped to ONLY the `Document()` construction call --
+    matching `_extract_pdf_text`'s `PdfReader()`-only wrap exactly (#215:
+    before this fix, the same `try` also wrapped the paragraph-iteration
+    list comprehension below, so a `MemoryError` raised while iterating
+    `doc.paragraphs` on a large/pathological document was swept into
+    `non_retryable=True` right alongside a genuine "wrong OOXML content
+    type" `ValueError` -- permanently dead-lettering a load-dependent
+    failure a retry could plausibly resolve, instead of the transient
+    failure it actually is). The paragraph-iteration comprehension below is
+    deliberately left UNWRAPPED, same accepted tradeoff `_extract_pdf_text`'s
+    page-iteration loop and `_extract_xlsx_text`'s row-iteration loop already
+    make for their own iteration.
+
+    Raises:
+        ApplicationError (non_retryable=True): python-docx is not installed
+            (deterministic per worker/image -- retrying the same build can
+            never install a package), or `Document()` can't open `content`
+            at all (corrupt/truncated bytes, password-protected file, or a
+            different OOXML format -- e.g. XLSX or PPTX -- reaching this
+            extractor despite its declared DOCX type).
     """
     try:
         from docx import Document
+
+        # Imported here (not module top-level) for the exact same reason as
+        # `Document` itself: this whole function must degrade to the
+        # `MissingExtractionDependency` ApplicationError below when
+        # python-docx isn't installed, never a bare `ModuleNotFoundError` at
+        # `extract.py` IMPORT time. `docx_numbering` itself only depends on
+        # `docx`, so it is safe to import in the same try -- if `docx` just
+        # imported successfully, so will this.
+        from src.temporal.activities.docx_numbering import (  # noqa: F401
+            NumberingScheme,
+            resolve_paragraph_num_id_ilvl,
+        )
     except ImportError:
         raise ApplicationError(
             "python-docx not available for DOCX extraction",
@@ -466,8 +712,13 @@ def _extract_docx_text(content: bytes, filename: str = "") -> str:
     label = f" ({filename})" if filename else ""
     try:
         doc = Document(io.BytesIO(content))
-        paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-        return "\n\n".join(paragraphs)
+    except MemoryError:
+        # A load-dependent condition, not a property of the bytes -- must
+        # stay retryable (#215, same reasoning as `_extract_pdf_text`'s own
+        # carve-out above). python-docx's package-opening path can allocate
+        # heavily while unzipping/parsing a pathological OOXML package; this
+        # must never be reclassified as non_retryable.
+        raise
     except Exception as e:
         # python-docx's own "wrong OOXML content type" ValueError embeds a
         # raw `<_io.BytesIO object at 0x...>` repr -- a heap address -- in
@@ -494,6 +745,20 @@ def _extract_docx_text(content: bytes, filename: str = "") -> str:
             type="DocxOpenFailed",
             non_retryable=True,
         ) from e
+
+    # Scoped to ONLY `Document()` construction above (#215 review follow-up:
+    # a version of this fix that also wrapped the body walk below would have
+    # turned a `MemoryError` from a large/pathological document into
+    # `non_retryable=True` -- permanently dead-lettering a load-dependent
+    # failure a retry, possibly on a less-contended worker, could plausibly
+    # resolve, instead of the transient failure it actually is). Mirrors
+    # `_extract_pdf_text`'s own page-iteration loop and `_extract_xlsx_text`'s
+    # row-iteration loop, neither of which is wrapped in a broad except
+    # either -- same accepted tradeoff: a corruption localized to one
+    # paragraph/table that python-docx only discovers lazily while
+    # `_docx_body_to_text` walks `doc.element.body` retries under the
+    # default policy rather than failing once.
+    return _docx_body_to_text(doc)
 
 
 # Cost guards for XLSX extraction (#118 issue requirement: "cap evaluated
@@ -683,6 +948,15 @@ def _extract_xlsx_text(content: bytes) -> str:
             guaranteed-repeat failure. Every message is clear and actionable
             -- never a bare zipfile/openpyxl exception surfacing to the
             caller, and never a silent partial result.
+
+            The try/except around `load_workbook()` re-raises `MemoryError`
+            BEFORE falling through to the broad `except Exception` (#215
+            pattern-sweep fix: this carve-out was missing here even though
+            `_extract_pdf_text`/`_extract_docx_text` already had it) -- a
+            load-dependent OOM opening a pathological workbook must stay
+            retryable, never reclassified as non-retryable. The row-
+            iteration loop below is separately, and correctly, left entirely
+            outside this try block already.
     """
     try:
         import openpyxl
@@ -696,6 +970,13 @@ def _extract_xlsx_text(content: bytes) -> str:
 
     try:
         workbook = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    except MemoryError:
+        # A load-dependent condition, not a property of the bytes -- must
+        # stay retryable (#215 pattern-sweep fix, same carve-out as
+        # `_extract_pdf_text`/`_extract_docx_text` above: opening a
+        # pathological workbook can allocate heavily; this must never be
+        # reclassified as non_retryable).
+        raise
     except Exception as e:
         # Covers corrupt/truncated zips (zipfile.BadZipFile), password-
         # protected files (OLE2/CFBF container -- not a zip at all), and any
@@ -832,12 +1113,57 @@ def _pptx_slide_title(slide: object) -> str | None:
     return text or None
 
 
+# Sentinel distinguishing "attribute absent" from "attribute is None/False".
+# Typed `Any` (not left to infer as `object`) so it doesn't narrow the
+# getattr() calls below away from their usual `Any` return -- `notes_slide`
+# and `text_frame` are themselves python-pptx objects with no usable stubs
+# (see the module-level getattr rationale on _pptx_slide_title), so chaining
+# a further `.text`/`.notes_text_frame` off of them must stay unchecked, same
+# as every other getattr in this module.
+_PPTX_ATTR_MISSING: Any = object()
+
+
 def _pptx_slide_notes(slide: object) -> str | None:
     """Speaker notes text for `slide`, or None if it has no notes slide, or
-    the notes slide has no non-whitespace text."""
-    if not slide.has_notes_slide:
+    the notes slide has no non-whitespace text.
+
+    getattr (rather than attribute access) throughout, matching
+    _pptx_slide_title above: `slide` is typed `object` because python-pptx
+    ships no usable stubs. That has a cost -- getattr-with-default makes a
+    genuine python-pptx object-model change (an attribute renamed/removed)
+    read identically to "this slide legitimately has no notes". We log (never
+    raise) when an expected attribute is unexpectedly missing, so that
+    degradation is observable -- extraction must not fail a whole document
+    over one slide's notes, but silence would let the object-model drift go
+    unnoticed indefinitely (#255).
+    """
+    has_notes = getattr(slide, "has_notes_slide", _PPTX_ATTR_MISSING)
+    if has_notes is _PPTX_ATTR_MISSING:
+        logger.warning(
+            "PPTX slide object missing expected has_notes_slide attribute -- "
+            "python-pptx object model may have changed; treating as no notes",
+        )
         return None
-    notes_text = (slide.notes_slide.notes_text_frame.text or "").strip()
+    if not has_notes:
+        return None  # legitimate "no notes" (has_notes_slide is False) -- stay silent
+
+    notes_slide = getattr(slide, "notes_slide", _PPTX_ATTR_MISSING)
+    if notes_slide is _PPTX_ATTR_MISSING or notes_slide is None:
+        logger.warning(
+            "PPTX slide has has_notes_slide=True but notes_slide is missing -- "
+            "python-pptx object model may have changed; skipping this slide's notes",
+        )
+        return None
+
+    text_frame = getattr(notes_slide, "notes_text_frame", _PPTX_ATTR_MISSING)
+    if text_frame is _PPTX_ATTR_MISSING or text_frame is None:
+        logger.warning(
+            "PPTX slide's notes_slide is missing notes_text_frame -- "
+            "python-pptx object model may have changed; skipping this slide's notes",
+        )
+        return None
+
+    notes_text = (text_frame.text or "").strip()
     return notes_text or None
 
 
@@ -874,6 +1200,14 @@ def _extract_pptx_text(content: bytes) -> str:
             character count exceeds the text cap. Same "deterministic ->
             non-retryable, clear, actionable, never silent" contract as
             XLSX above.
+
+            The try/except around `Presentation()` re-raises `MemoryError`
+            BEFORE falling through to the broad `except Exception` (#215
+            pattern-sweep fix, same carve-out XLSX above now has) -- a
+            load-dependent OOM opening a pathological deck must stay
+            retryable, never reclassified as non-retryable. The slide-
+            iteration loop below is separately, and correctly, left entirely
+            outside this try block already.
     """
     try:
         from pptx import Presentation
@@ -886,6 +1220,13 @@ def _extract_pptx_text(content: bytes) -> str:
 
     try:
         presentation = Presentation(io.BytesIO(content))
+    except MemoryError:
+        # A load-dependent condition, not a property of the bytes -- must
+        # stay retryable (#215 pattern-sweep fix, same carve-out as
+        # `_extract_pdf_text`/`_extract_docx_text` above: opening a
+        # pathological deck can allocate heavily; this must never be
+        # reclassified as non_retryable).
+        raise
     except Exception as e:
         # Covers corrupt/truncated zips, password-protected (OLE2/CFBF)
         # files, and any other "python-pptx couldn't open this" failure.
@@ -1235,7 +1576,7 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        container_root = ET.fromstring(container_xml)
+        container_root = ET.fromstring(container_xml)  # nosec B314 -- see import note
     except ET.ParseError as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' has an unparseable META-INF/container.xml: {e}",
@@ -1263,7 +1604,7 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        opf_root = ET.fromstring(opf_xml)
+        opf_root = ET.fromstring(opf_xml)  # nosec B314 -- see import note
     except ET.ParseError as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' has an unparseable content.opf: {e}",
@@ -1600,7 +1941,7 @@ def _extract_odt_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        root = ET.fromstring(content_xml)
+        root = ET.fromstring(content_xml)  # nosec B314 -- see import note
     except ET.ParseError as e:
         raise ApplicationError(
             f"ODT extraction failed: '{filename}' has an unparseable content.xml: {e}",
@@ -1735,7 +2076,9 @@ def _parse_subtitle_cues(text: str) -> list[tuple[str, str]]:
             if candidate is not None:
                 timestamp_line_index, match = index, candidate
                 break
-        if match is None:
+        # The two are assigned together above, so `match is None` alone is the
+        # real condition; the index test is what lets mypy narrow it to int.
+        if match is None or timestamp_line_index is None:
             continue  # header / NOTE / cue-number-only / non-cue block
 
         cue_text = " ".join(lines[timestamp_line_index + 1 :]).strip()

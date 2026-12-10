@@ -25,6 +25,12 @@ from src.models.citation import Citation
 from src.models.document import Document, DocumentChunk
 from src.models.search import SearchResponse, SearchResult
 
+# Computed at import time, never a hardcoded date (#332): a literal
+# ingested_at value silently expires once it ages past
+# settings.freshness_max_age_days, turning a green test red on a calendar
+# boundary rather than on a code change.
+FRESH_INGESTED_AT = _dt.datetime.now(_dt.UTC).isoformat()
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -56,6 +62,7 @@ def _search_result(doc_id: str = "doc-1") -> SearchResult:
         score=0.91,
         score_source="vector",
         source_uri="s3://bucket/report.pdf",
+        source_url="https://drive.google.com/file/d/abc/view",
         content_hash="abc123",
         citation=Citation(
             chunk_id="chunk-1",
@@ -64,6 +71,7 @@ def _search_result(doc_id: str = "doc-1") -> SearchResult:
             content="Paris is the capital of France.",
             score=0.91,
             score_source="vector",
+            source_url="https://drive.google.com/file/d/abc/view",
         ),
     )
 
@@ -245,6 +253,8 @@ class TestSearchParity:
         assert payload["results"][0]["document_id"] == "doc-1"
         assert payload["results"][0]["score"] == 0.91
         assert payload["results"][0]["source_uri"] == "s3://bucket/report.pdf"
+        # Source link (inherent#391): distinct from source_uri above.
+        assert payload["results"][0]["source_url"] == "https://drive.google.com/file/d/abc/view"
 
 
 # --------------------------------------------------------------------------
@@ -278,6 +288,8 @@ class TestMemoryPrimitives:
         assert cit["chunk_id"] == "chunk-1"
         assert cit["document_id"] == "doc-1"
         assert cit["workspace_id"] == "ws-1"
+        # Source link (inherent#391) rides along on the Citation object.
+        assert cit["source_url"] == "https://drive.google.com/file/d/abc/view"
 
     async def test_verify_claim_returns_verdict(self):
         mock_db = AsyncMock()
@@ -316,8 +328,9 @@ class TestMemoryPrimitives:
             chunk_index=0,
             metadata={
                 "source_uri": "s3://bucket/report.pdf",
+                "source_url": "https://drive.google.com/file/d/abc/view",
                 "content_hash": "abc123",
-                "ingested_at": "2026-06-01T00:00:00Z",
+                "ingested_at": FRESH_INGESTED_AT,
             },
         )
         mock_db = AsyncMock()
@@ -332,8 +345,10 @@ class TestMemoryPrimitives:
         payload = _structured_payload(result)
         assert payload["document_name"] == "report.pdf"
         assert payload["source_uri"] == "s3://bucket/report.pdf"
+        # Source link (inherent#391): distinct from source_uri above.
+        assert payload["source_url"] == "https://drive.google.com/file/d/abc/view"
         assert payload["content_hash"] == "abc123"
-        assert payload["ingested_at"].startswith("2026-06-01")
+        assert payload["ingested_at"] == FRESH_INGESTED_AT
         assert payload["is_stale"] is False
 
     async def test_explain_lineage_blocks_foreign_document(self):

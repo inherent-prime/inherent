@@ -3,23 +3,47 @@
 import asyncio
 import json
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+from inh_contracts.conversation import is_conversation
+from inh_contracts.embedding.identity import decode_identity, resolve_identity
 from inh_contracts.naming import (
     WORKSPACE_COLLECTION_PREFIX,
     get_user_tenant_name,
     get_workspace_collection_name,
 )
+from inh_contracts.reuse_boost import apply_reuse_boost
+from inh_contracts.source_url import sanitize_source_url
 
 from src.config import settings
 from src.models.citation import Citation
 from src.models.search import ScoreSource, SearchRequest, SearchResponse, SearchResult
 from src.services.database import DatabaseService, get_database
+from src.services.workspace_pack import resolve_workspace_pack
 from src.utils import get_logger
 
 logger = get_logger(__name__)
+
+
+# Global default hybrid fusion weight (inherent#391): unchanged from the
+# field's old fixed default of 0.7, used whenever a request omits alpha AND
+# its workspace has no WORKSPACE_HYBRID_ALPHA override configured. Keeping
+# this the same value that used to live directly on the field means a
+# deployment with no override configured is byte-for-byte unaffected.
+DEFAULT_HYBRID_ALPHA = 0.7
+
+
+class TagFilterError(ValueError):
+    """`request.filters` is invalid for this workspace (inherent#390 item 5).
+
+    Raised for: filters given on a workspace with no vertical pack bound, or
+    a filter field name that isn't in the bound pack's tag schema. The API
+    layer maps this to HTTP 400 with the message as-is (it never leaks
+    anything beyond the pack's own public field names).
+    """
 
 
 def _require_safe_name(name: str, kind: str) -> None:
@@ -55,6 +79,12 @@ _SEARCH_REQUEST_FIELDS: tuple[str, ...] = (
     "context_window",
     "search_mode",
     "alpha",
+    # Vertical pack tag filters (inherent#392): search_documents/search_memory
+    # now accept the SAME `filters` shape REST's SearchRequest already had
+    # since #390 -- {field: value} or {field: [values]} -- instead of
+    # silently dropping it. See server.py's _run_search for the friendly
+    # TagFilterError -> "Error: ..." mapping (never a raw 500/traceback).
+    "filters",
 )
 
 
@@ -95,6 +125,16 @@ def _get_user_tenant_name(user_id: str) -> str:
     kept under its existing private name so callers and golden tests still work.
     """
     return get_user_tenant_name(user_id)
+
+
+def chunk_vector_uuid(workspace_id: str, user_id: str, document_id: str, chunk_index: int) -> str:
+    """Deterministic Weaviate object UUID for one chunk (matches ingestion)."""
+    return str(
+        uuid.uuid5(
+            uuid.NAMESPACE_DNS,
+            f"{workspace_id}:{user_id}:{document_id}:{chunk_index}",
+        )
+    )
 
 
 class SearchService:
@@ -152,6 +192,12 @@ class SearchService:
         self.weaviate_url = weaviate_url.rstrip("/")
         self._api_key = weaviate_api_key
         self._client: httpx.AsyncClient | None = None
+        # #311 item 4: collections whose embedding identity has already been
+        # asserted this process lifetime -- mirrors WeaviateService's
+        # _collection_cache on the ingestion side. The identity cannot change
+        # mid-process (a provider swap needs a restart), so re-checking on
+        # every query would only add a schema round-trip with no extra safety.
+        self._identity_checked: set[str] = set()
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get HTTP client for Weaviate."""
@@ -280,6 +326,155 @@ class SearchService:
         )
         return deleted
 
+    async def upsert_chunk_vector(
+        self,
+        *,
+        workspace_id: str,
+        user_id: str,
+        document_id: str,
+        chunk_index: int,
+        content: str,
+        content_hash: str,
+        original_filename: str | None = None,
+        content_type: str | None = None,
+        source_uri: str | None = None,
+        create: bool = False,
+    ) -> None:
+        """Embed ``content`` and write one chunk object to Weaviate (#133).
+
+        Uses the same deterministic UUID as ingestion. Collections have no
+        server-side vectorizer — the vector MUST be supplied or search stays
+        stale after an edit. ``create=True`` POSTs a new object (append);
+        ``create=False`` PATCHes properties + vector (update).
+        """
+        from src.services.content_risk import compute_content_risk
+        from src.services.embedder import embed_passage
+
+        collection_name = _get_workspace_collection_name(workspace_id)
+        tenant_name = _get_user_tenant_name(user_id)
+        _require_safe_name(collection_name, "collection")
+        _require_safe_name(tenant_name, "tenant")
+        object_id = chunk_vector_uuid(workspace_id, user_id, document_id, chunk_index)
+
+        # Blocking TEI HTTP — offload so the event loop stays responsive (#19).
+        # embed_passage (not embed_query): truncate=True + no query LRU cache.
+        vector = list(await asyncio.to_thread(embed_passage, content))
+        ingested_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        risk_level, risk_reasons = compute_content_risk(content)
+
+        client = await self._get_client()
+        if create:
+            # Omit start_char/end_char: an appended chunk has no source span.
+            # Writing 0,0 looks like a real highlight at the start of the file.
+            properties = {
+                "document_id": document_id,
+                "workspace_id": workspace_id,
+                "user_id": user_id,
+                "content": content,
+                "chunk_index": chunk_index,
+                "original_filename": original_filename or "",
+                "content_type": content_type or "",
+                "created_at": ingested_at,
+                "content_hash": content_hash,
+                "source_uri": source_uri,
+                "ingested_at": ingested_at,
+                "content_risk": risk_level,
+                "content_risk_reasons": risk_reasons,
+                "chunking_strategy": "manual_append",
+            }
+            response = await client.request(
+                "POST",
+                "/v1/objects",
+                json={
+                    "class": collection_name,
+                    "id": object_id,
+                    "properties": properties,
+                    "vector": vector,
+                    "tenant": tenant_name,
+                },
+            )
+        else:
+            # Weaviate 1.27's merge-object PATCH does NOT accept `tenant` as a
+            # query param the way GET/DELETE do -- a multi-tenant class 422s
+            # with "request was without tenant" (reproduced live against
+            # Compose; see PR #248 review). `tenant` has to travel in the
+            # JSON body instead, alongside properties/vector.
+            response = await client.request(
+                "PATCH",
+                f"/v1/objects/{collection_name}/{object_id}",
+                json={
+                    "properties": {
+                        "content": content,
+                        "content_hash": content_hash,
+                        "ingested_at": ingested_at,
+                        "content_risk": risk_level,
+                        "content_risk_reasons": risk_reasons,
+                    },
+                    "vector": vector,
+                    "tenant": tenant_name,
+                },
+            )
+
+        if response.status_code not in (200, 201, 204):
+            raise RuntimeError(
+                f"Weaviate chunk upsert failed ({response.status_code}): " f"{response.text[:500]}"
+            )
+        logger.info(
+            "Upserted chunk vector in Weaviate",
+            document_id=document_id,
+            chunk_index=chunk_index,
+            workspace_id=workspace_id,
+            create=create,
+        )
+
+    async def delete_chunk_vector(
+        self,
+        workspace_id: str,
+        user_id: str,
+        document_id: str,
+        chunk_index: int,
+    ) -> None:
+        """Delete one chunk object by deterministic UUID (#133).
+
+        404 (object or class missing) is treated as already clean so Delete is
+        idempotent. Any other Weaviate failure raises so the caller aborts
+        BEFORE deleting the PostgreSQL row.
+        """
+        collection_name = _get_workspace_collection_name(workspace_id)
+        tenant_name = _get_user_tenant_name(user_id)
+        _require_safe_name(collection_name, "collection")
+        _require_safe_name(tenant_name, "tenant")
+        object_id = chunk_vector_uuid(workspace_id, user_id, document_id, chunk_index)
+
+        client = await self._get_client()
+        response = await client.request(
+            "DELETE",
+            f"/v1/objects/{collection_name}/{object_id}",
+            params={"tenant": tenant_name},
+        )
+
+        if response.status_code in (200, 204, 404):
+            logger.info(
+                "Deleted chunk vector from Weaviate",
+                document_id=document_id,
+                chunk_index=chunk_index,
+                workspace_id=workspace_id,
+                status_code=response.status_code,
+            )
+            return
+
+        # Missing class/tenant (never ingested, or a ghost document whose
+        # workspace tenant was never provisioned) — same "already clean"
+        # posture as delete_document_vectors.
+        body = response.text
+        body_lower = body.lower()
+        if (collection_name in body and "could not find class" in body_lower) or (
+            "tenant not found" in body_lower
+        ):
+            return
+
+        raise RuntimeError(f"Weaviate chunk delete failed ({response.status_code}): {body[:500]}")
+
     @staticmethod
     def _parse_ingested_at(value: object) -> datetime | None:
         """Parse a Weaviate DATE / ISO-8601 string into an aware datetime.
@@ -300,7 +495,13 @@ class SearchService:
         return None
 
     @staticmethod
-    def _compute_is_stale(ingested_at: datetime | None, *, now: datetime | None = None) -> bool:
+    def _compute_is_stale(
+        ingested_at: datetime | None,
+        *,
+        content_type: str | None = None,
+        document_type: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
         """Return True when ``ingested_at`` is older than the freshness window.
 
         Stale-evidence policy (#42): a result is stale when
@@ -308,7 +509,29 @@ class SearchService:
         unknown (``None``) the result is treated as NOT stale (we never flag
         evidence we cannot age). Callers still receive stale results — they are
         only flagged, never dropped.
+
+        Conversations are EXEMPT from the age rule (#306 follow-up). The rule
+        assumes a document whose chunks are all re-stamped together — a
+        re-upload or refresh resets every chunk's ``ingested_at`` at once, so
+        an old timestamp really does mean "nothing has been re-ingested
+        since". A conversation does not have that shape:
+        ``ConversationMemoryWorkflow`` appends each flush's NEW chunks to the
+        same document (``append=True``) and deliberately leaves earlier
+        flushes' chunks untouched, so their ``ingested_at`` stays at the
+        moment those turns were written. Aging them out would report a live,
+        perfectly valid conversation as stale purely because its opening
+        turns are old — and nothing can clear the flag, since there is no
+        re-upload or refresh path for a conversation. So a conversation chunk
+        always resolves ``is_stale=False``, whatever its age.
+
+        ``content_type`` / ``document_type`` identify the document; either is
+        sufficient and both are optional, because the two call paths carry
+        different ones (a Weaviate search result has the chunk's
+        ``content_type``; a ``processed_documents`` row has both). Omitting
+        both preserves the original file-document behavior exactly.
         """
+        if is_conversation(content_type=content_type, document_type=document_type):
+            return False
         if ingested_at is None:
             return False
         reference = now or datetime.now(UTC)
@@ -354,6 +577,23 @@ class SearchService:
         See the API layer for the multi-workspace partial-result policy.
         """
         start_time = time.time()
+        # Vertical pack tag filter validation (inherent#390 item 5) — BEFORE
+        # any Weaviate call, so a bad filter never spends a query. Raises
+        # TagFilterError (-> HTTP 400 at the API layer) rather than silently
+        # ignoring an unusable filter.
+        self._validate_tag_filters(workspace_id, request.filters)
+        # Per-workspace hybrid alpha (inherent#391): a request's own explicit
+        # alpha always wins; only when the caller omitted it (alpha is None)
+        # do we fall back to this workspace's WORKSPACE_HYBRID_ALPHA entry,
+        # then the global default. Resolved once, here, so every downstream
+        # read of request.alpha (the GraphQL query builder, the provenance
+        # echoed on each result) sees the same value without needing its own
+        # fallback logic.
+        if request.alpha is None:
+            effective_alpha = settings.workspace_hybrid_alpha.get(
+                workspace_id, DEFAULT_HYBRID_ALPHA
+            )
+            request = request.model_copy(update={"alpha": effective_alpha})
         results = await self._search_weaviate(workspace_id, user_id, request, query_vector)
         # Advanced-methods dispatch point (#47). NO-OP by default — when the
         # experimental flags are off (the default) this returns results
@@ -423,6 +663,79 @@ class SearchService:
         """
         return f'Cannot query field "{collection_name}"' in text
 
+    async def _ensure_identity_checked(self, collection_name: str) -> None:
+        """Assert a Weaviate collection's persisted embedding identity (#311 item 4).
+
+        Read-only counterpart to ``WeaviateService._check_or_stamp_collection_
+        identity`` on the ingestion write path. A mismatch is a hard error
+        (``EmbeddingIdentityMismatchError`` propagates, never caught here) --
+        it means this query's vector would be compared against a vector space
+        built by a different model, which returns plausible-looking noise
+        with no other error anywhere.
+
+        Deliberate asymmetry vs. the write path: this method NEVER adopts/
+        stamps an unstamped ("legacy") collection -- it has no business
+        PATCHing Weaviate schema from a read path, and (unlike the write
+        path, PR #314 review finding 3) has no cheap way to prove a
+        multi-tenant collection empty across every tenant, so it cannot
+        apply the write path's empty-collection adopt rule either. An
+        unstamped collection is therefore NEVER routed through
+        ``resolve_identity``'s adopt gate at all (see that function's
+        docstring) -- it is handled inline, directly below.
+
+        What changed (PR #314 review finding 3): an unstamped collection
+        used to be silently treated as fine, with no signal anywhere that
+        this query ran unguarded. By the time a collection has data to
+        query, ingestion's write path will USUALLY have already stamped it
+        via ``ensure_workspace_collection`` -- but "usually" is not
+        "always": a deployment upgrading through #311 has a window, until
+        the next write touches each workspace, where a read-mostly
+        collection stays unstamped indefinitely. That window is now
+        VISIBLE (a WARNING log every time it's hit) instead of silent. It
+        still does not fail the request: query has no way to fix what it
+        finds, and hard-failing every read against every not-yet-migrated
+        legacy workspace the moment this ships would be a worse regression
+        than the risk being flagged.
+
+        A schema-endpoint outage or unexpected shape fails OPEN (returns
+        without asserting) rather than raising -- the real connectivity
+        problem will already surface from the GraphQL query this precedes,
+        and turning a schema-fetch hiccup into a confusing identity error
+        here would only obscure that.
+        """
+        if collection_name in self._identity_checked:
+            return
+        from src.services.embedder import get_active_embedding_identity
+
+        current = get_active_embedding_identity()
+        client = await self._get_client()
+        try:
+            resp = await client.get(f"/v1/schema/{collection_name}")
+        except httpx.HTTPError:
+            return
+        if resp.status_code != 200:
+            # 404 (collection doesn't exist yet) or any other non-200:
+            # nothing to assert against here -- _search_weaviate's own
+            # missing-collection/tenant handling covers the empty-result case.
+            return
+        persisted = decode_identity(resp.json().get("description"))
+        if persisted is None:
+            # PR #314 review finding 3: visible, not silent -- see docstring.
+            # Cached like the matched/mismatched cases below so a hot
+            # collection doesn't log on every request.
+            logger.warning(
+                "querying_unstamped_legacy_collection",
+                collection_name=collection_name,
+                active_model_id=current.model_id,
+                active_dimension=current.dimension,
+            )
+            self._identity_checked.add(collection_name)
+            return
+        # Raises EmbeddingIdentityMismatchError on a genuine mismatch --
+        # intentionally NOT caught here, see docstring.
+        resolve_identity(persisted=persisted, current=current, collection_name=collection_name)
+        self._identity_checked.add(collection_name)
+
     async def _search_weaviate(
         self,
         workspace_id: str,
@@ -450,6 +763,14 @@ class SearchService:
 
         _require_safe_name(collection_name, "collection")
         _require_safe_name(tenant_name, "tenant")
+
+        # #311 item 4: assert the collection's persisted embedding identity
+        # BEFORE issuing the vector query -- only relevant when a query
+        # vector is actually used (semantic/hybrid); pure keyword (BM25)
+        # search never touches the vector space. A mismatch raises here,
+        # failing fast instead of returning plausible-looking noise.
+        if query_vector is not None:
+            await self._ensure_identity_checked(collection_name)
 
         graphql_query = self._build_graphql(collection_name, tenant_name, request, query_vector)
 
@@ -594,10 +915,27 @@ class SearchService:
             source_uri = chunk.get("source_uri")
             source_uri = source_uri if isinstance(source_uri, str) else None
 
+            # Source link (inherent#391): promoted the same way as source_uri
+            # above, but re-sanitized here too -- defense in depth against a
+            # chunk written before this validation existed, or written
+            # directly (bypassing the upload boundary's own sanitizer).
+            raw_source_url = chunk.get("source_url")
+            source_url = sanitize_source_url(
+                raw_source_url if isinstance(raw_source_url, str) else None
+            )
+
             # Freshness (#42): promote ingested_at and compute staleness. Stale
             # results are flagged, not dropped (see _compute_is_stale).
+            # `content_type` is selected purely to identify a conversation
+            # chunk, which is exempt from the age rule because each flush
+            # only re-stamps its OWN new chunks (#306 follow-up) — see
+            # _compute_is_stale's docstring.
             ingested_at = self._parse_ingested_at(chunk.get("ingested_at"))
-            is_stale = self._compute_is_stale(ingested_at)
+            raw_content_type = chunk.get("content_type")
+            is_stale = self._compute_is_stale(
+                ingested_at,
+                content_type=raw_content_type if isinstance(raw_content_type, str) else None,
+            )
 
             # RAG-poisoning risk (#44): promote the heuristic ingest-time signal.
             # NON-BLOCKING — risky chunks are flagged, never dropped. "none" is
@@ -612,6 +950,25 @@ class SearchService:
                 if content_risk and isinstance(raw_reasons, list) and raw_reasons
                 else None
             )
+
+            # Vertical pack tags (inherent#390 item 5): Weaviate's "field=value"
+            # TEXT_ARRAY -> {field: value}. Malformed entries (no "=", e.g. from
+            # a future format change) are skipped rather than raising.
+            raw_tags = chunk.get("tags")
+            tags: dict[str, str] | None = None
+            if isinstance(raw_tags, list) and raw_tags:
+                parsed = {}
+                for entry in raw_tags:
+                    if isinstance(entry, str) and "=" in entry:
+                        field_name, _, value = entry.partition("=")
+                        parsed[field_name] = value
+                tags = parsed or None
+
+            # Usage-based ranking boost (inherent#394): promote the raw
+            # count so it's available both for the boost math below AND for
+            # transparency on the returned result (see SearchResult.reuse_count).
+            raw_reuse_count = chunk.get("reuse_count")
+            reuse_count = raw_reuse_count if isinstance(raw_reuse_count, int) else 0
 
             rounded_score = round(score, 4)
             chunk_id = additional.get("id", "")
@@ -646,6 +1003,7 @@ class SearchService:
                 score=rounded_score,
                 score_source=score_source,
                 source_uri=source_uri,
+                source_url=source_url,
                 ingested_at=ingested_at,
                 is_stale=is_stale,
             )
@@ -666,13 +1024,26 @@ class SearchService:
                     alpha=result_alpha,
                     content_hash=content_hash if isinstance(content_hash, str) else None,
                     source_uri=source_uri,
+                    source_url=source_url,
                     ingested_at=ingested_at,
                     is_stale=is_stale,
                     content_risk=content_risk,
                     content_risk_reasons=content_risk_reasons,
+                    tags=tags,
+                    reuse_count=reuse_count,
                     citation=citation,
                 )
             )
+        # Usage-based ranking boost (inherent#394): applied AFTER fusion (the
+        # Weaviate score/certainty this loop just resolved into `score`, for
+        # semantic/hybrid/keyword alike -- all three modes share this method)
+        # and BEFORE diversify/truncate, so a boosted chunk can win a spot in
+        # the page it would otherwise have been cut from. Unset/empty
+        # WORKSPACE_REUSE_BOOST (the default) makes this a no-op -- see
+        # _apply_reuse_boost's docstring for the byte-for-byte-unchanged
+        # guarantee that matters for #394's own ordering test.
+        results = self._apply_reuse_boost(results, workspace_id)
+
         # Truncate back to the requested page size after min_score filtering
         # (the query may have over-fetched to avoid under-filling) (#31), or
         # diversify-then-truncate when enable_diversification is on (#146,
@@ -681,6 +1052,39 @@ class SearchService:
         if settings.enable_diversification:
             return self._diversify_by_document(results, request.limit)
         return results[: request.limit]
+
+    @staticmethod
+    def _apply_reuse_boost(results: list[SearchResult], workspace_id: str) -> list[SearchResult]:
+        """Boost each result's score by its chunk's reuse_count, then re-sort (inherent#394).
+
+        ``score * min(cap, 1 + weight * log1p(reuse_count))`` (see
+        ``inh_contracts.reuse_boost`` for the full formula/rationale) where
+        ``weight`` is this workspace's ``WORKSPACE_REUSE_BOOST`` entry, or
+        ``0.0`` when unset -- which multiplies every score by exactly 1.0,
+        so a workspace with no override (the default) gets BYTE-FOR-BYTE the
+        same ordering as before this feature existed (pinned by
+        ``test_search_reuse_boost.py``'s "no override" ordering test). A chunk that
+        was never detected as reused (``reuse_count == 0``) is likewise
+        always multiplied by exactly 1.0, even for a workspace WITH a
+        configured weight.
+
+        Re-sorts by the boosted score (descending) since a boost can change
+        relative order -- callers downstream (diversify/truncate) assume
+        ``results`` arrives score-sorted, same invariant Weaviate's own
+        response provided before any boost existed.
+        """
+        weight = settings.workspace_reuse_boost.get(workspace_id, 0.0)
+        if weight <= 0.0:
+            return results  # no override configured -- skip the no-op work entirely
+
+        boosted = [
+            r.model_copy(
+                update={"score": round(apply_reuse_boost(r.score, r.reuse_count, weight), 4)}
+            )
+            for r in results
+        ]
+        boosted.sort(key=lambda r: r.score, reverse=True)
+        return boosted
 
     @staticmethod
     def _diversify_by_document(results: list[SearchResult], limit: int) -> list[SearchResult]:
@@ -761,11 +1165,22 @@ class SearchService:
                 fetch_limit,
                 min(100, request.limit * settings.diversification_over_fetch_multiplier),
             )
-        where_clause = ""
+        # Combine the document_ids filter (#218) with pack tag filters
+        # (inherent#390 item 5) -- both apply together (ANDed) when both are
+        # given, exactly like #218's own "keep document_ids working" bar.
+        where_operands: list[str] = []
         if request.document_ids:
-            where_clause = (
-                f"where: {self._format_where(['document_id'], 'ContainsAny', request.document_ids)}"
+            where_operands.append(
+                self._format_where(["document_id"], "ContainsAny", request.document_ids)
             )
+        where_operands.extend(self._tag_filter_operands(request.filters))
+
+        where_clause = ""
+        if len(where_operands) == 1:
+            where_clause = f"where: {where_operands[0]}"
+        elif len(where_operands) > 1:
+            joined = ", ".join(where_operands)
+            where_clause = f"where: {{ operator: And, operands: [{joined}] }}"
 
         if request.search_mode == "keyword":
             search_args = f'bm25: {{ query: "{escaped_query}" }}'
@@ -805,9 +1220,14 @@ class SearchService:
                     end_char
                     content_hash
                     source_uri
+                    source_url
                     ingested_at
+                    content_type
                     content_risk
                     content_risk_reasons
+                    tags
+                    section_heading
+                    reuse_count
                     _additional {{ id score certainty distance }}
                 }}
             }}
@@ -821,6 +1241,48 @@ class SearchService:
     # instead of being interpolated unchecked into a GraphQL query string
     # (#218 pattern sweep).
     _WHERE_OPERATORS = frozenset({"Equal", "ContainsAny", "ContainsAll"})
+
+    @staticmethod
+    def _validate_tag_filters(
+        workspace_id: str, filters: dict[str, str | list[str]] | None
+    ) -> None:
+        """Validate `filters` against the workspace's bound vertical pack.
+
+        No filters given -> no-op (the overwhelming majority of requests,
+        completely unaffected). Filters given but the workspace has no pack
+        bound, or a filter names a field the pack's tag schema doesn't
+        declare -> ``TagFilterError`` (see its docstring).
+        """
+        if not filters:
+            return
+        vertical = resolve_workspace_pack(workspace_id)
+        if vertical is None:
+            raise TagFilterError(
+                "search filters require the workspace to be bound to a vertical pack; "
+                "this workspace has none"
+            )
+        unknown = set(filters) - set(vertical.tags.fields)
+        if unknown:
+            raise TagFilterError(
+                f"unknown filter field(s) {sorted(unknown)}; "
+                f"this pack's tag schema declares {sorted(vertical.tags.fields)}"
+            )
+
+    @staticmethod
+    def _tag_filter_operands(filters: dict[str, str | list[str]] | None) -> list[str]:
+        """Render `filters` as Weaviate `where` operand strings on the `tags`
+        TEXT_ARRAY property (inherent#390 item 5's recommended representation:
+        "field=value" strings). One operand per field (ANDed together by the
+        caller); within a field, any of its given values matches (ContainsAny).
+        Assumes `_validate_tag_filters` already ran -- this never itself checks
+        field names against a schema.
+        """
+        operands = []
+        for field, value in (filters or {}).items():
+            values = value if isinstance(value, list) else [value]
+            wanted = [f"{field}={v}" for v in values]
+            operands.append(SearchService._format_where(["tags"], "ContainsAny", wanted))
+        return operands
 
     @staticmethod
     def _format_where(path: list[str], operator: str, value: str | list[str]) -> str:

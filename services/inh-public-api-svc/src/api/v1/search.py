@@ -5,7 +5,8 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
+from inh_contracts.embedding.identity import EmbeddingIdentityMismatchError
 
 from src.config import settings
 from src.models.search import (
@@ -20,10 +21,15 @@ from src.services.audit_publisher import (
     publish_audit_event,
 )
 from src.services.auth import ResolvedAuth, resolve_workspace_search
+from src.services.data_plane import data_plane_user_id, data_plane_user_ids
 from src.services.database import get_database
-from src.services.eval_capture import capture_enabled, new_event_id, record_query_event
+from src.services.eval_capture import (
+    capture_enabled,
+    capture_search_event,
+    purge_expired_events,
+)
 from src.services.quality_gate import evaluate as evaluate_quality
-from src.services.search import SearchService, get_search_service
+from src.services.search import SearchService, TagFilterError, get_search_service
 from src.utils import get_logger
 
 router = APIRouter()
@@ -93,8 +99,15 @@ def _schedule_audit(
     response: SearchResponse,
     source: str,
     workspace_id: str,
+    workspace_ids: list[str] | None = None,
 ) -> None:
-    """Build and schedule an audit event for fire-and-forget publishing."""
+    """Build and schedule an audit event for fire-and-forget publishing.
+
+    ``workspace_ids`` (#393) is the full set of workspaces this call actually
+    queried (more than one for a multi-workspace fan-out); it defaults to
+    ``[workspace_id]`` so every existing single-workspace caller gets a
+    correct list with no extra argument.
+    """
     event = build_audit_event(
         workspace_id=workspace_id,
         user_id=auth.key_info.user_id,
@@ -115,6 +128,16 @@ def _schedule_audit(
         alpha=request.alpha,
         # RAG-poisoning visibility (#44): counts of returned chunks by risk level.
         risk_counts=count_results_by_risk(response.results),
+        # Attribution (#393): REST search is always an API-key caller today
+        # (POST /v1/search has no OAuth path -- that is MCP-HTTP-only, see
+        # src/mcp_server/http_transport.py), on the "rest" surface, through
+        # this exact route.
+        principal_type="api_key",
+        principal_id=auth.key_info.key_id,
+        surface="rest",
+        tool_name="search_documents",
+        workspace_ids=workspace_ids if workspace_ids is not None else [workspace_id],
+        outcome="ok",
     )
     # Adaptive retrieval quality gate (#43): record verdict + any fallback so the
     # audit trail shows when retrieval was weak / a fallback ran.
@@ -137,8 +160,10 @@ async def _expand_context_and_total_tokens(
     error is swallowed inside ContextWindowBuilder.expand(); total_tokens is
     still computed from whatever data is available.
 
-    Cross-tenant safety (#41): ``user_id`` is threaded into the context fetch so
-    neighbour chunks are scoped to the requesting user, not just the workspace.
+    Cross-tenant safety (#41): the tenant identity (the workspace owner,
+    resolved from the caller's ``user_id`` by ``data_plane_user_id``) is
+    threaded into the context fetch so neighbour chunks are scoped to the
+    workspace's tenant, not just the workspace.
     """
     if request.include_context and response.results and ctx_workspace_id:
         from src.services.context_window import ContextWindowBuilder
@@ -148,7 +173,7 @@ async def _expand_context_and_total_tokens(
         await builder.expand(
             matches=response.results,
             workspace_id=ctx_workspace_id,
-            user_id=user_id,
+            user_id=await data_plane_user_id(database, ctx_workspace_id, user_id),
             k=request.context_window,
         )
     response.total_tokens = _compute_total_tokens(response.results)
@@ -174,6 +199,13 @@ async def _search_workspaces_concurrently(
       results; the remaining workspaces still return. The request only fails if
       every workspace fails in a way that is surfaced here — single failures
       degrade to partial results rather than a 5xx.
+    - EXCEPT a model-identity mismatch (``EmbeddingIdentityMismatchError``,
+      #311 item 4): that is a server-side misconfiguration, not a
+      per-workspace hiccup — degrading it to "this workspace returned
+      nothing" would silently turn a hard-error guard into a 200 with
+      plausible-looking partial results, exactly the failure item 4 exists
+      to prevent (PR #314 review finding 1). It propagates out of this
+      function instead, failing the whole request loudly.
 
     Returns the merged (unsorted, unlimited) results and the parallel wall-clock
     time in milliseconds (measured around the gather, NOT a sum of per-workspace
@@ -184,17 +216,36 @@ async def _search_workspaces_concurrently(
     query_vector = await asyncio.to_thread(search_service.embed_query_vector, request)
 
     semaphore = asyncio.Semaphore(settings.search_max_workspace_concurrency)
+    # Each workspace is searched in its OWNER's tenant (prime#331); `user_id`
+    # stays the caller and is only the fallback for legacy workspaces.
+    tenants = await data_plane_user_ids(await get_database(), workspace_ids, user_id)
 
     async def _search_one(ws_id: str) -> list[SearchResult]:
         async with semaphore:
             try:
                 resp = await search_service.search(
                     workspace_id=ws_id,
-                    user_id=user_id,
+                    user_id=tenants[ws_id],
                     request=request,
                     query_vector=query_vector,
                 )
                 return resp.results
+            except EmbeddingIdentityMismatchError:
+                # #311 item 4 / PR #314 review finding 1: a model-identity
+                # mismatch means THIS workspace's results would be compared
+                # against a vector space built by a DIFFERENT embedding
+                # model — plausible-looking noise, not a genuine "nothing
+                # found". That is a server-side misconfiguration, not a
+                # transient per-workspace failure, so it must NOT be
+                # swallowed by the partial-result isolation below (which
+                # exists for real per-workspace hiccups — a Weaviate blip,
+                # a missing collection, etc.). Re-raise so asyncio.gather
+                # propagates it out of _search_workspaces_concurrently and
+                # the whole request fails loudly (a 500, logged at error
+                # level by the global error handler — not a bad request,
+                # and never a 200 with degraded results) instead of a
+                # confident-looking partial answer.
+                raise
             except Exception as exc:  # noqa: BLE001 — partial-result isolation
                 logger.warning(
                     "multi_workspace_search_partial_failure",
@@ -322,10 +373,32 @@ async def search_documents(
 
     workspace_id = auth.workspace_id
 
+    # Vertical pack tag filters (inherent#390 item 5): validated up front, as
+    # a plain 400, before any workspace/Weaviate work. Multi-workspace search
+    # has no single pack's tag schema to validate against (each workspace may
+    # be bound to a different pack, or none) -- rather than guess which one,
+    # filters are simply not supported there yet.
+    if request.filters and not workspace_id:
+        raise HTTPException(
+            status_code=400,
+            detail="search filters are only supported for a single-workspace search "
+            "(set X-Workspace-Id)",
+        )
+    if request.filters and workspace_id:
+        try:
+            SearchService._validate_tag_filters(workspace_id, request.filters)
+        except TagFilterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if workspace_id:
+        # Search in the workspace OWNER's tenant so a member sees the whole
+        # workspace (prime#331). Audit/capture below keep the real caller.
+        tenant_user_id = await data_plane_user_id(
+            await get_database(), workspace_id, auth.key_info.user_id
+        )
         response = await search_service.search(
             workspace_id=workspace_id,
-            user_id=auth.key_info.user_id,
+            user_id=tenant_user_id,
             request=request,
         )
 
@@ -333,7 +406,7 @@ async def search_documents(
         async def _retrieve_single(req: SearchRequest) -> tuple[list[SearchResult], float]:
             resp = await search_service.search(
                 workspace_id=workspace_id,
-                user_id=auth.key_info.user_id,
+                user_id=tenant_user_id,
                 request=req,
             )
             return resp.results, resp.processing_time_ms
@@ -354,22 +427,36 @@ async def search_documents(
             workspace_id=workspace_id,
         )
 
-        # Evals v1: mint the capture event id and schedule the write-behind.
-        # Fire-and-forget like audit; the response carries event_id so agents
-        # can report feedback (POST /v1/evals/feedback) on exactly this search.
-        # No awaits here: the task resolves the database itself, so capture can
-        # never fail or slow the serving path (not even on a cold DB init).
+        # Evals v1: capture this search so agents can label it later via
+        # POST /v1/evals/feedback.
+        #
+        # The INSERT is awaited here, NOT deferred (#240). Unlike audit
+        # publishing above — which this originally copied — capture hands the
+        # caller a handle: the response carries event_id. BackgroundTasks run
+        # after the response is sent, so deferring the write meant returning an
+        # id that did not exist yet, and a caller posting feedback on the next
+        # round trip raced the write and got a 404.
+        #
+        # advertise the id only if the row is durable: no id means "not
+        # captured", which a caller can act on, whereas a dangling id is
+        # indistinguishable from a good one until it 404s. capture_search_event
+        # never raises, so capture still cannot fail a search.
+        #
+        # capture_search_event (#241) is the SAME helper MCP's search_documents
+        # / search_memory call for their own single-workspace search — the
+        # mint-record-stamp sequence lives in exactly one place now, so a field
+        # added to capture in the future cannot land on REST without MCP.
         if capture_enabled(workspace_id):
-            event_id = new_event_id()
-            response.event_id = event_id
-            background_tasks.add_task(
-                record_query_event,
-                event_id=event_id,
+            await capture_search_event(
+                transport="rest",
                 workspace_id=workspace_id,
                 user_id=auth.key_info.user_id,
                 request=request,
                 response=response,
             )
+            # Retention purge is the slow half and nobody holds a handle to it,
+            # so it stays write-behind.
+            background_tasks.add_task(purge_expired_events, workspace_id)
         return response
 
     # Multi-workspace: search across all user workspaces, merge results
@@ -396,6 +483,7 @@ async def search_documents(
             response=response,
             source=source,
             workspace_id="multi",
+            workspace_ids=[],  # #393: no authorised workspace to attribute this to
         )
         return response
 
@@ -446,5 +534,8 @@ async def search_documents(
         response=response,
         source=source,
         workspace_id=user_workspaces[0] if len(user_workspaces) == 1 else "multi",
+        # #393: the FULL authorised set actually fanned out over, not just the
+        # single legacy `workspace_id` label above.
+        workspace_ids=user_workspaces,
     )
     return response

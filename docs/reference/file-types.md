@@ -66,6 +66,36 @@ uses `asr` (`faster-whisper`, opt-in ? see #128): without the matching
 extra, extraction falls back to a placeholder string instead of failing the
 upload.
 
+## Structure-preserving DOCX/PDF extraction (#389)
+
+`docx` and `pdf` both stay in the `prose` chunking hint above, but their
+extractors (`services/inh-ingestion-svc/src/temporal/activities/extract.py`)
+no longer flatten the document into an unstructured blob of text:
+
+- **DOCX** walks the body in document order — paragraphs and tables
+  interleaved exactly as authored, not all paragraphs followed by all
+  tables. Heading and Title styles stay plain lines of their own (no
+  markdown `#`: DOCX is chunked as prose, and the marker measurably
+  lowered retrieval recall). Automatic list/outline
+  numbering (`w:numPr`, set directly on a paragraph or inherited from its
+  style) is resolved through `numbering.xml` and rendered inline — e.g.
+  `1.1 Scope of the service...`, `(a) the first case...` — via
+  `src/temporal/activities/docx_numbering.py`, which supports the `decimal`,
+  `lowerLetter`, `upperLetter`, `lowerRoman`, `upperRoman`, and `bullet`
+  (rendered as `-`) number formats, falling back to `decimal` for anything
+  else. Tables render as GitHub-flavoured markdown tables, with `|`
+  escaped inside cells.
+- **PDF** keeps pypdf's own per-page line breaks intact — a numbered
+  heading line (`1.1 ...`) stays on its own line rather than running
+  together with the text before or after it — and conservatively rejoins
+  words split by a line-wrap hyphen (e.g. `informa-\ntion` ->
+  `information`), without collapsing genuine line/paragraph structure.
+
+Numbered-section documents (contracts, policies, specs, ...) are the
+motivating case, but neither change is contract-specific: any DOCX using
+built-in heading styles, automatic numbering, or tables, and any PDF with
+numbered or lettered lines, benefits the same way.
+
 ## Validation at upload
 
 An upload carries three independent signals: the declared `Content-Type`,
@@ -92,12 +122,34 @@ before anything is stored:
 Between the two checks, any pairwise disagreement among {declared type,
 filename, bytes} is caught by at least one of them.
 
+**Stored `content_type` label (#211).** A validated upload's `content_type`
+is normally stored exactly as the client declared it. The one exception is a
+GENERIC or absent declared type (`application/octet-stream`, or no header at
+all) that only validated because the filename extension resolved it via the
+fallback above: that carries no real information from the client, so the
+stored label is rewritten to the resolved spec's specific MIME (e.g. a `.go`
+file uploaded as `application/octet-stream` stores `text/x-go`, not
+`application/octet-stream`) — matching what MCP's `upload_document` already
+derives when its own `content_type` argument is omitted. A SPECIFIC declared
+type is always preserved verbatim, including one the registry maps to a
+different canonical MIME for that extension.
+
 A content type reaching the ingestion extractor with no registry entry (or a
 registry entry whose extractor isn't wired up) fails the document with a
 clear `error_message` — there is no default "decode it as text and hope"
 fallback. A format whose extraction needs an optional dependency that isn't
 installed (currently only PNG OCR, via the `ocr` extra) degrades to a
 placeholder instead of failing, per that format's `degradation` setting.
+
+**Legacy formats.** Legacy `application/msword` (.doc) and Outlook
+`application/vnd.ms-outlook` (.msg) have no registry entry and are rejected
+with a `400` naming the supported replacement (.docx / .eml) instead of the
+generic allow-list. Legacy `application/vnd.ms-excel` (.xls) and
+`application/vnd.ms-powerpoint` (.ppt) likewise have no registry entry and
+also `400` — but since neither is a plain drop-in swap for its OOXML
+successor, that rejection keeps the full allow-list and adds one sentence
+naming the replacement (.xlsx / .pptx), rather than replacing the list
+outright.
 
 ## Adding a new format
 

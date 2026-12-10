@@ -16,6 +16,7 @@ from typing import Literal
 import structlog
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from inh_contracts.source_url import sanitize_source_url
 from pydantic import BaseModel, Field
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import TerminatedError, WorkflowAlreadyStartedError
@@ -29,16 +30,24 @@ from src.api.ownership import (
     resolve_owned_document,
 )
 from src.config.settings import Settings
+from src.services.database import DatabaseService
 from src.services.metrics import get_metrics
+from src.services.tenant_owner import resolve_tenant_user_id
 from src.temporal.models import (
     ChunkEditInput,
     ChunkEditResult,
     DocumentIngestionInput,
+    PurgeWorkspaceInput,
+    PurgeWorkspaceResult,
     WorkflowResult,
 )
 from src.temporal.trigger import build_ingestion_source_memo
 from src.temporal.worker import TemporalWorkerManager
-from src.temporal.workflows import ChunkEditWorkflow, DocumentIngestionWorkflow
+from src.temporal.workflows import (
+    ChunkEditWorkflow,
+    DocumentIngestionWorkflow,
+    PurgeWorkspaceWorkflow,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -82,6 +91,14 @@ class IngestRequest(BaseModel):
     storage_path: str = Field(..., min_length=1, description="Path to file in storage")
     storage_bucket: str | None = Field(None, description="Storage bucket name")
     storage_url: str | None = Field(None, description="Direct URL to the file")
+    # Source link (inherent#391): the caller's link back to the ORIGINAL file
+    # in its source system (e.g. a Drive webViewLink) — distinct from
+    # storage_url above, which points at THIS engine's own stored copy.
+    # Sanitized (http/https only, see inh_contracts.source_url) at the route
+    # below before it ever reaches DocumentIngestionInput.
+    source_url: str | None = Field(
+        None, description="Link to the original file in its source system, if any"
+    )
 
     model_config = {
         "json_schema_extra": {
@@ -169,6 +186,46 @@ class HealthResponse(BaseModel):
     version: str
 
 
+class PurgeWorkspaceRequest(BaseModel):
+    """Body for POST /admin/workspaces/{workspace_id}/purge (inherent#395)."""
+
+    operator: str = Field(
+        ..., min_length=1, description="Who requested this purge, for the receipt"
+    )
+    retain_audit_logs: bool = Field(
+        False,
+        description=(
+            "Skip deleting Mongo audit logs for this workspace. Default False "
+            "(purge) -- the data-deletion commitment this endpoint exists for "
+            "names 'index and logs' explicitly; set True only for a "
+            "retention requirement that outlives the workspace."
+        ),
+    )
+
+
+class PurgeWorkspaceAcceptedResponse(BaseModel):
+    """202 response: the purge has started, poll GET for the report."""
+
+    purge_workflow_id: str
+    workspace_id: str
+
+
+class PurgeWorkspaceReportResponse(BaseModel):
+    """GET /admin/workspaces/{workspace_id}/purge/{purge_workflow_id}: status + verification report.
+
+    ``residue``/``verified``/``receipt`` are only populated once the purge
+    workflow has completed -- while it is still running, ``status`` is
+    ``"purging"`` and those fields are ``None``.
+    """
+
+    purge_workflow_id: str
+    workspace_id: str
+    status: Literal["purging", "completed", "not_found"]
+    residue: dict[str, int] | None = None
+    verified: bool | None = None
+    receipt: dict[str, object] | None = None
+
+
 # =============================================================================
 # Application Factory
 # =============================================================================
@@ -231,7 +288,7 @@ def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(
         title="Inherent Ingestion Service",
         description="Standalone HTTP API for triggering document ingestion via Temporal.",
-        version="0.5.0",
+        version="0.6.0",
         lifespan=lifespan,
     )
 
@@ -249,7 +306,7 @@ def create_app(settings: Settings) -> FastAPI:
         return HealthResponse(
             status="healthy" if manager.is_running else "degraded",
             temporal_worker=manager.is_running,
-            version="0.5.0",
+            version="0.6.0",
         )
 
     # ------------------------------------------------------------------
@@ -325,10 +382,13 @@ def create_app(settings: Settings) -> FastAPI:
         # this module already follow (see ownership.py).
         workspace_id = require_storage_path_workspace_prefix(body.storage_path, body.workspace_id)
 
+        # Tenant = the workspace owner; the body's user is the uploader
+        # (prime#331, see src/services/tenant_owner.py).
         workflow_input = DocumentIngestionInput(
             document_id=body.document_id,
             workspace_id=workspace_id,
-            user_id=body.user_id,
+            user_id=await resolve_tenant_user_id(settings, workspace_id, body.user_id),
+            uploaded_by=body.user_id,
             filename=body.filename,
             original_filename=body.original_filename,
             content_type=body.content_type,
@@ -337,7 +397,16 @@ def create_app(settings: Settings) -> FastAPI:
             storage_path=body.storage_path,
             storage_bucket=body.storage_bucket,
             storage_url=body.storage_url,
+            # Source link (inherent#391): sanitized here, once, at the
+            # boundary — never an error, a bad value just becomes None.
+            source_url=sanitize_source_url(body.source_url),
             timestamp=datetime.now(UTC).isoformat(),
+            # Vertical pack binding (inherent#390 follow-up): resolved HERE,
+            # in plain application code, from the operator-configured
+            # WORKSPACE_VERTICAL_PACKS mapping -- never inside the workflow
+            # (Temporal determinism, #38). None (unmapped workspace) is the
+            # pre-existing, unaffected default.
+            vertical_pack=settings.workspace_vertical_packs.get(workspace_id),
         )
 
         workflow_id = f"ingest-{body.document_id}"
@@ -405,10 +474,32 @@ def create_app(settings: Settings) -> FastAPI:
                             status="superseded_by_newer_request",
                         ).model_dump(),
                     )
-                # Any other WorkflowFailureError (cancellation, timeout) is
-                # unexpected here -- the workflow normally reports its own
-                # failures via WorkflowResult(success=False, ...) rather than
-                # raising. Surface it rather than crashing without a body.
+                # #230: DocumentIngestionWorkflow raises ApplicationError
+                # type=DocumentIngestionFailed after marking the doc failed,
+                # dead-lettering, and publishing document.failed — so Temporal
+                # close status is Failed (monitorable) while wait=true callers
+                # still get a structured success=False body (not a 500).
+                from temporalio.exceptions import ApplicationError
+
+                from src.temporal.document_failure import DOCUMENT_INGESTION_FAILED_TYPE
+
+                if (
+                    isinstance(e.cause, ApplicationError)
+                    and e.cause.type == DOCUMENT_INGESTION_FAILED_TYPE
+                ):
+                    err_msg = e.cause.message or str(e.cause)
+                    return JSONResponse(
+                        status_code=200,
+                        content=IngestResultResponse(
+                            workflow_id=workflow_id,
+                            document_id=body.document_id,
+                            success=False,
+                            chunks_created=0,
+                            processing_time_ms=0,
+                            error=err_msg,
+                        ).model_dump(),
+                    )
+                # Cancellation / timeout / other unexpected close statuses.
                 logger.error(
                     "Unexpected workflow failure while waiting for result",
                     workflow_id=workflow_id,
@@ -566,20 +657,22 @@ def create_app(settings: Settings) -> FastAPI:
         # exists to close.
         document = await resolve_owned_document(db_svc, document_id, workspace_id)
 
-        # Reject an out-of-range chunk_index before doing any more work
-        # (#134 follow-up item 8): get_document_status already returned
-        # chunk_count for free, so this costs zero extra queries, and it
-        # saves a wasted embed_text round-trip (and, pre-the-#137-fix, a
-        # confusingly "successful" no-op) for a chunk that was never going
-        # to exist. NOTE: chunk_count is nullable (Column default=0, but the
-        # column itself allows NULL) and is legitimately 0 for a document
-        # that's still `pending`/`processing` -- every chunk_index 404s in
-        # that case, which is CORRECT (there is nothing to edit yet), not a
-        # symptom of the ownership guard above misfiring. This check only
-        # runs once ownership is already proven, so it is a distinct 404
-        # from the one above, not a workspace-scoping bug.
-        chunk_count = document.get("chunk_count") or 0
-        if chunk_index < 0 or chunk_index >= chunk_count:
+        # Reject a missing chunk_index before doing any more work (#134
+        # follow-up item 8): saves a wasted embed_text round-trip (and,
+        # pre-the-#137-fix, a confusingly "successful" no-op) for a chunk
+        # that was never going to exist. This check only runs once ownership
+        # is already proven, so it is a distinct 404 from the one above, not
+        # a workspace-scoping bug.
+        #
+        # NOTE (#133 follow-up): this used to compare chunk_index against
+        # chunk_count as a zero-query proxy for existence. Chunks created via
+        # the public-api chunk CRUD endpoints can leave gaps (hard-delete, no
+        # sibling re-index) or push chunk_count below max(chunk_index), so
+        # that proxy is no longer reliable in either direction -- it could
+        # both 404 a real chunk and let a stale gap index through. This does
+        # a real existence check instead.
+        if chunk_index < 0 or not await db_svc.chunk_index_exists(document_id, chunk_index):
+            chunk_count = document.get("chunk_count") or 0
             raise HTTPException(
                 status_code=404,
                 detail=(
@@ -906,7 +999,13 @@ def create_app(settings: Settings) -> FastAPI:
         db_svc = shared_services.get_db_service()
         job = await resolve_owned_dead_letter_job(db_svc, job_id, workspace_id)
 
-        if job.get("status") not in ("pending", "retrying"):
+        # "Retriable" and "not yet resolved" are the SAME set, so both read it
+        # from one constant (#287). They have to agree: the workflow's success
+        # path resolves a document's outstanding rows precisely so that this
+        # guard then rejects a replay of the stale payload. If the two lists
+        # were maintained separately, widening one without the other would
+        # quietly reopen that hole.
+        if job.get("status") not in DatabaseService.DEAD_LETTER_UNRESOLVED_STATUSES:
             raise HTTPException(
                 status_code=409,
                 detail=f"Job {job_id} has status '{job.get('status')}', cannot retry",
@@ -961,4 +1060,116 @@ def create_app(settings: Settings) -> FastAPI:
         return {"abandoned": True, "job_id": job_id}
 
     app.include_router(dl_router)
+
+    # ------------------------------------------------------------------
+    # Admin purge route (protected, inherent#395)
+    # ------------------------------------------------------------------
+    #
+    # Auth: gated by the SAME `verify_api_key` dependency as every other
+    # mutating route in this file -- the shared INGESTION_API_KEY is
+    # already this service's internal/operator secret (no per-tenant
+    # customer ever holds it; public-api-svc holds it to call ingestion
+    # service-to-service). Deliberately not a new auth mechanism -- the
+    # issue asks to reuse the existing admin/operator pattern, not invent
+    # a second, weaker one.
+
+    admin_router = APIRouter(
+        prefix="/admin/workspaces",
+        tags=["admin"],
+        dependencies=[Depends(verify_api_key)],
+    )
+
+    @admin_router.post(
+        "/{workspace_id}/purge",
+        status_code=202,
+        response_model=PurgeWorkspaceAcceptedResponse,
+    )
+    async def purge_workspace(
+        workspace_id: str,
+        body: PurgeWorkspaceRequest,
+        request: Request,
+    ):
+        """Start (or resume) an idempotent full purge of every store's data for this workspace.
+
+        Deterministic workflow id (``purge-{workspace_id}``): calling this
+        twice for the same workspace while a purge is already running
+        resumes/attaches to that SAME run rather than starting a second,
+        overlapping one -- a `WorkflowAlreadyStartedError` on the retry is
+        swallowed and the existing job id returned, matching the "idempotent
+        trigger" requirement.
+        """
+        client: Client = request.app.state.temporal_client
+        settings: Settings = request.app.state.settings
+
+        purge_workflow_id = f"purge-{workspace_id}"
+        try:
+            await client.start_workflow(
+                PurgeWorkspaceWorkflow.run,
+                PurgeWorkspaceInput(
+                    workspace_id=workspace_id,
+                    operator=body.operator,
+                    retain_audit_logs=body.retain_audit_logs,
+                ),
+                id=purge_workflow_id,
+                task_queue=settings.temporal_task_queue,
+            )
+        except WorkflowAlreadyStartedError:
+            logger.info(
+                "Purge already running/completed for workspace; returning existing job",
+                workspace_id=workspace_id,
+                purge_workflow_id=purge_workflow_id,
+            )
+
+        return PurgeWorkspaceAcceptedResponse(
+            purge_workflow_id=purge_workflow_id, workspace_id=workspace_id
+        )
+
+    @admin_router.get(
+        "/{workspace_id}/purge/{purge_workflow_id}",
+        response_model=PurgeWorkspaceReportResponse,
+    )
+    async def get_purge_status(
+        workspace_id: str,
+        purge_workflow_id: str,
+        request: Request,
+    ):
+        """Poll a purge job's status; once completed, returns the verification report + receipt."""
+        from src.temporal import shared_services
+
+        client: Client = request.app.state.temporal_client
+
+        try:
+            # result_type: without it Temporal decodes the dataclass result to a
+            # plain dict and `result.residue` below raises (HTTP 500).
+            handle = client.get_workflow_handle(purge_workflow_id, result_type=PurgeWorkspaceResult)
+            description = await handle.describe()
+        except RPCError:
+            return PurgeWorkspaceReportResponse(
+                purge_workflow_id=purge_workflow_id,
+                workspace_id=workspace_id,
+                status="not_found",
+            )
+
+        if description.status is None or description.status.name != "COMPLETED":
+            return PurgeWorkspaceReportResponse(
+                purge_workflow_id=purge_workflow_id,
+                workspace_id=workspace_id,
+                status="purging",
+            )
+
+        result = await handle.result()
+        db_svc = shared_services.get_db_service()
+        receipt = await db_svc.get_purge_receipt_by_workflow_id(purge_workflow_id)
+
+        return PurgeWorkspaceReportResponse(
+            purge_workflow_id=purge_workflow_id,
+            workspace_id=workspace_id,
+            status="completed",
+            residue=result.residue,
+            verified=result.verified,
+            receipt=receipt,
+        )
+
+    app.include_router(admin_router)
+
     return app

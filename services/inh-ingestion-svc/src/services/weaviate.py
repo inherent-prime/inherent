@@ -18,11 +18,18 @@ import weaviate
 # Weaviate naming now lives in the shared contracts package (single source of
 # truth, #12). Re-exported here so existing imports keep working:
 #   from src.services.weaviate import get_workspace_collection_name
+from inh_contracts.embedding.identity import (
+    EmbeddingIdentityMismatchError,
+    decode_identity,
+    encode_identity,
+    resolve_identity,
+)
 from inh_contracts.naming import (
     WORKSPACE_COLLECTION_PREFIX,
     get_user_tenant_name,
     get_workspace_collection_name,
 )
+from temporalio import activity
 from weaviate.classes.config import Configure, DataType, Property
 from weaviate.classes.init import Auth
 from weaviate.classes.query import Filter, MetadataQuery
@@ -43,6 +50,26 @@ logger = structlog.get_logger(__name__)
 
 # Legacy collection name (kept for backward compatibility)
 DOCUMENT_CHUNKS_COLLECTION = "DocumentChunk"
+
+
+def _heartbeat_embed_progress(completed_batches: int, total_batches: int) -> None:
+    """Heartbeat with real embedding progress (#298).
+
+    Passed as ``embed_texts_with_progress``'s ``on_batch_done`` callback in
+    ``store_chunks_with_tenant`` below. Only takes effect inside a Temporal
+    activity -- ``store_chunks_with_tenant`` is also called directly by
+    ``processor.py`` and ``reindex_from_postgres.py`` outside any activity,
+    where ``activity.heartbeat()`` raises "not in an activity". Progress is
+    a genuine batch-completion count, not a timer, so the heartbeat_timeout
+    set on the store_in_weaviate activity (see
+    ``weaviate_store_budget.weaviate_store_heartbeat_timeout``) still
+    detects a worker that has actually stopped making progress rather than
+    one that is merely slow.
+    """
+    if activity.in_activity():
+        activity.heartbeat(
+            {"chunk_batches_done": completed_batches, "chunk_batches_total": total_batches}
+        )
 
 
 class WeaviateService:
@@ -122,16 +149,130 @@ class WeaviateService:
         try:
             if self.client.collections.exists(DOCUMENT_CHUNKS_COLLECTION):
                 logger.debug("Legacy collection exists", collection=DOCUMENT_CHUNKS_COLLECTION)
+                collection = self.client.collections.get(DOCUMENT_CHUNKS_COLLECTION)
+                self._check_or_stamp_collection_identity(collection, DOCUMENT_CHUNKS_COLLECTION)
                 return
 
+            from src.services.embedder import get_active_embedding_identity
+
+            current_identity = get_active_embedding_identity()
             self.client.collections.create(
                 name=DOCUMENT_CHUNKS_COLLECTION,
                 properties=self._get_chunk_properties(),
                 vectorizer_config=Configure.Vectorizer.none(),
+                # Stamp the active embedding identity at creation time (#311
+                # item 4) so a mismatch is caught the moment a different
+                # model/provider is later pointed at this same collection.
+                description=encode_identity(current_identity),
             )
             logger.info("Created legacy collection", collection=DOCUMENT_CHUNKS_COLLECTION)
+        except EmbeddingIdentityMismatchError:
+            # Always a hard error (#311 item 4) -- never swallow into the
+            # best-effort warning below, which exists for genuine
+            # connectivity/schema failures only.
+            raise
         except Exception as e:
             logger.warning("Failed to create legacy collection", error=str(e))
+
+    def _collection_is_empty(self, collection: Any) -> bool:
+        """Best-effort, CONSERVATIVE "does this collection hold any data" check.
+
+        Used only to gate the legacy-adopt policy (#311 PR #314 review
+        finding 3): adopting an unstamped collection is safe when there is
+        nothing yet that could be wrong -- an empty collection cannot hold
+        vectors written by a different model. Errs toward "NOT empty" (the
+        conservative branch, which routes through the
+        ``EMBEDDING_ADOPT_UNSTAMPED_COLLECTIONS`` opt-in instead of adopting
+        silently) on anything this cannot definitively prove empty:
+
+        - Non-multi-tenant collections (e.g. the legacy
+          ``DOCUMENT_CHUNKS_COLLECTION``): a plain aggregate object count.
+        - Multi-tenant collections (per-workspace, #12): Weaviate's aggregate
+          endpoint needs a tenant to scope to, and checking "does ANY of
+          potentially many tenants hold an object" is not one cheap call.
+          The proxy used instead is "does at least one tenant exist" --
+          every write requires a tenant to exist first, so zero tenants is a
+          safe, EXACT "empty". Any tenant existing is conservatively treated
+          as "not proven empty", even if that specific tenant holds nothing.
+        - Anything that raises while checking (schema/tenant-list call
+          failure) is treated as NOT proven empty -- fail closed, same
+          direction as the two cases above.
+        """
+        try:
+            config = collection.config.get()
+            mt_config = config.multi_tenancy_config
+            if mt_config is not None and mt_config.enabled:
+                tenants = collection.tenants.get()
+                return not tenants
+            result = collection.aggregate.over_all(total_count=True)
+            return (result.total_count or 0) == 0
+        except Exception as exc:  # noqa: BLE001 -- best-effort, see docstring
+            logger.warning("embedding_identity_emptiness_check_failed", error=str(exc))
+            return False
+
+    def _check_or_stamp_collection_identity(self, collection: Any, collection_name: str) -> None:
+        """Assert (or adopt) a collection's persisted embedding identity (#311 item 4).
+
+        The active provider's (model_id, dimension) is persisted as the
+        collection's Weaviate ``description`` (see
+        ``inh_contracts.embedding.identity`` for the encode/decode format and
+        the full policy write-up). Outcomes:
+
+        - No persisted identity, collection is EMPTY -> ADOPT silently: stamp
+          the collection with the active identity now via ``config.update``.
+          Nothing to be wrong about yet. This is what keeps a FRESH
+          deployment working with zero manual migration.
+        - No persisted identity, collection is NOT empty -> refuse by
+          default (PR #314 review finding 3: adopting here would silently
+          CERTIFY whatever model wrote the existing vectors as the current
+          one, e.g. an operator upgrading and switching providers in the
+          same deploy). Raises ``EmbeddingIdentityAdoptionRequiredError`` (a
+          subclass of ``EmbeddingIdentityMismatchError`` -- see its
+          docstring for why) UNLESS the operator opted in via
+          ``EMBEDDING_ADOPT_UNSTAMPED_COLLECTIONS=true``, in which case it
+          adopts anyway and logs loudly that it did.
+        - Persisted identity matches -> return, nothing to do.
+        - Persisted identity does NOT match -> raise
+          ``EmbeddingIdentityMismatchError``. ALWAYS a hard error, never a
+          warning -- callers must not swallow it (see the two call sites
+          below, both of which are inside broad best-effort ``except``
+          blocks that explicitly re-raise this one exception type -- the
+          adoption-required error above is caught by the same guards, being
+          a subclass).
+        """
+        from src.services.embedder import get_active_embedding_identity
+
+        current = get_active_embedding_identity()
+        persisted = decode_identity(collection.config.get().description)
+        is_empty: bool | None = None
+        allow_adopt = self.settings.embedding_adopt_unstamped_collections
+        if persisted is None:
+            is_empty = self._collection_is_empty(collection)
+            if not is_empty and allow_adopt:
+                logger.warning(
+                    "embedding_identity_adopted_unstamped_nonempty_collection",
+                    collection=collection_name,
+                    model_id=current.model_id,
+                    dimension=current.dimension,
+                    reason="EMBEDDING_ADOPT_UNSTAMPED_COLLECTIONS=true operator opt-in -- "
+                    "existing vectors were NOT verified to match the active provider",
+                )
+        resolved = resolve_identity(
+            persisted=persisted,
+            current=current,
+            collection_name=collection_name,
+            is_empty=is_empty,
+            allow_adopt_unstamped=allow_adopt,
+        )
+        if persisted is None:
+            collection.config.update(description=encode_identity(resolved))
+            logger.info(
+                "embedding_identity_stamped",
+                collection=collection_name,
+                model_id=resolved.model_id,
+                dimension=resolved.dimension,
+                was_empty=is_empty,
+            )
 
     def _get_chunk_properties(self) -> list[Property]:
         """Get the standard properties for chunk collections."""
@@ -149,6 +290,11 @@ class WeaviateService:
             # Provenance (#41): auditable evidence trail for returned chunks.
             Property(name="content_hash", data_type=DataType.TEXT),
             Property(name="source_uri", data_type=DataType.TEXT),
+            # Source link (inherent#391): the connector's link back to the
+            # ORIGINAL file in its source system (e.g. a Drive webViewLink).
+            # Distinct from source_uri above, which is THIS engine's own
+            # stored copy. Already sanitized (http/https only) upstream.
+            Property(name="source_url", data_type=DataType.TEXT),
             # Freshness (#42): when the chunk was (re)ingested, so returned
             # evidence can be aged/flagged stale by the public API.
             Property(name="ingested_at", data_type=DataType.DATE),
@@ -174,6 +320,45 @@ class WeaviateService:
             # ("only rows-strategy chunks") is a legitimate, cheap use this
             # field should keep supporting once #196 wires it through.
             Property(name="chunking_strategy", data_type=DataType.TEXT, index_searchable=False),
+            # Pack tags (inherent#390 item 4): "field=value" strings, e.g.
+            # "section_type=pricing" -- lets the public API filter on ANY
+            # pack schema field without a per-pack Weaviate schema change.
+            # Empty list for every workspace with no bound pack (the vast
+            # majority, unchanged) or a chunk the rules tagger left untagged.
+            # `index_searchable=False`: these are exact-match filter tokens,
+            # not prose meant to be keyword/BM25-matched (same reasoning as
+            # chunking_strategy above).
+            Property(name="tags", data_type=DataType.TEXT_ARRAY, index_searchable=False),
+            # Section heading (inherent#390): the chunk's OWN heading line
+            # ("1.1 Access control") from a pack's numbered_sections chunker,
+            # so search results and pack MCP tools can show it. Persisted to
+            # Postgres chunk metadata all along, but search reads Weaviate --
+            # without this property no result could ever carry one. Display
+            # only (the heading text is already inside `content`), hence not
+            # BM25-indexed. Empty string for every chunk with no heading.
+            Property(name="section_heading", data_type=DataType.TEXT, index_searchable=False),
+            # Conversation turn attribution (#306): promoted from
+            # chunk.metadata by store_chunks_with_tenant below, same
+            # promote-from-metadata pattern as content_risk/chunking_strategy
+            # above. Absent (never set) on an ordinary document chunk -- only
+            # chunk_conversation's staged chunks carry these keys.
+            Property(name="turn_index", data_type=DataType.INT),
+            Property(name="turn_id", data_type=DataType.TEXT, index_searchable=False),
+            Property(name="role", data_type=DataType.TEXT, index_searchable=False),
+            Property(name="turn_ts", data_type=DataType.TEXT, index_searchable=False),
+            Property(name="client", data_type=DataType.TEXT, index_searchable=False),
+            # Usage-based ranking boost (inherent#394): how many times this
+            # chunk's content has been detected as reused (near-duplicated)
+            # in a NEWER document in this same workspace. Mirrors
+            # document_chunks.reuse_count in Postgres (the source of truth
+            # for the atomic increment, see database.py's
+            # record_chunk_reuse) so the public API's ranking boost
+            # (search.py) can read it without a DB join -- same
+            # store-both-keep-consistent pattern as #390's `tags`. 0 for
+            # every chunk until a later ingest's reuse-detection step
+            # (reuse_detection.py, opt-in per workspace) says otherwise.
+            Property(name="reuse_count", data_type=DataType.INT),
+            Property(name="last_reused_at", data_type=DataType.DATE),
         ]
 
     def _reconcile_collection_properties(self, collection_name: str) -> None:
@@ -252,10 +437,19 @@ class WeaviateService:
                 # properties (provenance/freshness/risk) gain them; otherwise a
                 # search selecting those fields fails on the old schema.
                 self._reconcile_collection_properties(collection_name)
+                # #311 item 4: assert (or adopt, for a legacy pre-#311
+                # collection) the persisted embedding identity BEFORE this
+                # collection is cached as usable -- a mismatch here must
+                # raise, never get cached over.
+                collection = self.client.collections.get(collection_name)
+                self._check_or_stamp_collection_identity(collection, collection_name)
                 self._collection_cache.add(collection_name)
                 logger.debug("Workspace collection exists", collection=collection_name)
                 return collection_name
 
+            from src.services.embedder import get_active_embedding_identity
+
+            current_identity = get_active_embedding_identity()
             # Create collection with multi-tenancy enabled
             self.client.collections.create(
                 name=collection_name,
@@ -267,6 +461,10 @@ class WeaviateService:
                     auto_tenant_creation=False,  # We manage tenant creation explicitly
                     auto_tenant_activation=True,  # Auto-activate on access
                 ),
+                # Stamp the active embedding identity at creation time (#311
+                # item 4) so a later mismatched provider/model is caught
+                # instead of silently writing into the same vector space.
+                description=encode_identity(current_identity),
             )
 
             self._collection_cache.add(collection_name)
@@ -277,6 +475,12 @@ class WeaviateService:
             )
             return collection_name
 
+        except EmbeddingIdentityMismatchError:
+            # Always a hard error (#311 item 4) -- must not be caught by the
+            # generic "already exists" race handling or the catch-all log+
+            # raise below (which still re-raises, but this makes the intent
+            # explicit and skips the "already exists" string-match entirely).
+            raise
         except Exception as e:
             # Handle race condition - collection might have been created by another process
             if "already exists" in str(e).lower():
@@ -441,9 +645,148 @@ class WeaviateService:
             )
             return False
 
+    def workspace_collection_object_count(self, workspace_id: str) -> int:
+        """Residue count for the purge verification report (inherent#395).
+
+        `delete_workspace_collection` removes the WHOLE collection, so the
+        only two states after a purge are "collection gone" (0) or
+        "collection still exists" (residue -- report every object still in
+        it, not just 1, so an operator can see the real remaining size).
+        """
+        if not self.client:
+            raise RuntimeError("Weaviate not connected")
+
+        collection_name = get_workspace_collection_name(workspace_id)
+        try:
+            if not self.client.collections.exists(collection_name):
+                return 0
+            collection = self.client.collections.get(collection_name)
+            agg = collection.aggregate.over_all(total_count=True)
+            return int(agg.total_count or 0)
+        except Exception as e:
+            logger.error(
+                "Failed to count workspace collection residue",
+                collection=collection_name,
+                error=str(e),
+            )
+            # Fail closed: an unknown count must never be reported as the
+            # all-zero "verified" state the receipt treats as proof of purge.
+            return -1
+
     # =========================================================================
     # Multi-Tenant Storage Methods
     # =========================================================================
+
+    @staticmethod
+    def chunk_object_uuid(
+        workspace_id: str, user_id: str, document_id: str, chunk_index: int
+    ) -> uuid.UUID:
+        """Deterministic Weaviate object UUID for one chunk.
+
+        SAME formula as the public API's ``chunk_vector_uuid``
+        (services/inh-public-api-svc/src/services/search.py) -- both MUST
+        agree since they name the same object from two different services.
+        Factored out here (inherent#394) so reuse detection can compute a
+        chunk's own UUID (to look up its near-duplicates via `near_object`)
+        without duplicating the f-string formula a second time in this file.
+        """
+        return uuid.uuid5(
+            uuid.NAMESPACE_DNS, f"{workspace_id}:{user_id}:{document_id}:{chunk_index}"
+        )
+
+    async def find_similar_chunks(
+        self,
+        *,
+        workspace_id: str,
+        user_id: str,
+        chunk_uuid: uuid.UUID,
+        exclude_document_id: str,
+        certainty_threshold: float,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        """Near-duplicate lookup for reuse detection (inherent#394).
+
+        Uses Weaviate's ``near_object`` (search by an ALREADY-STORED object's
+        vector) rather than re-embedding the chunk's text -- reuse detection
+        runs right after that object was written, so its vector already
+        exists server-side. ``certainty_threshold`` is passed straight to
+        Weaviate so the similarity filter happens server-side too (never
+        fetch-then-filter). ``limit=top_k`` bounds the cost: each chunk is
+        compared against at most ``top_k`` neighbours, never the whole
+        workspace.
+
+        Scoped to THIS user's tenant within the workspace collection --
+        Weaviate multi-tenancy (#12) isolates tenants, so a single query can
+        only ever search within one. Cross-tenant (cross-user) reuse
+        detection would need to iterate every tenant in the workspace and
+        was judged out of proportion for this first cut; see #394's design
+        notes. ``exclude_document_id`` keeps a chunk from ever matching
+        itself or another chunk of the SAME document/version.
+
+        Best-effort by contract of the caller (``reuse_detection.py``): this
+        method itself lets a Weaviate error propagate so the caller's own
+        try/except can log it -- it does not swallow anything here.
+        """
+        if not self.client:
+            return []
+
+        collection_name = get_workspace_collection_name(workspace_id)
+        tenant_name = get_user_tenant_name(user_id)
+        collection = self.client.collections.get(collection_name)
+        tenant_collection = collection.with_tenant(tenant_name)
+
+        response = tenant_collection.query.near_object(
+            near_object=chunk_uuid,
+            certainty=certainty_threshold,
+            limit=top_k,
+            filters=Filter.by_property("document_id").not_equal(exclude_document_id),
+            return_metadata=MetadataQuery(certainty=True),
+            return_properties=["document_id", "chunk_index", "content"],
+        )
+
+        candidates: list[dict[str, Any]] = []
+        for obj in response.objects:
+            certainty = obj.metadata.certainty if obj.metadata is not None else None
+            candidates.append(
+                {
+                    "uuid": obj.uuid,
+                    "certainty": certainty,
+                    "document_id": obj.properties.get("document_id"),
+                    "chunk_index": obj.properties.get("chunk_index"),
+                    "content": obj.properties.get("content"),
+                }
+            )
+        return candidates
+
+    async def set_chunk_reuse_count(
+        self,
+        *,
+        workspace_id: str,
+        user_id: str,
+        chunk_uuid: uuid.UUID,
+        reuse_count: int,
+        last_reused_at: datetime,
+    ) -> None:
+        """Mirror a reuse-count increment onto the Weaviate object (inherent#394).
+
+        Postgres (``document_chunks.reuse_count``) is the source of truth for
+        the atomic increment (``DatabaseService.record_chunk_reuse``); this
+        just PATCHes the already-computed value onto the mirrored Weaviate
+        property (same store-both-keep-consistent pattern as #390's `tags`)
+        so the public API's ranking boost can read it without a DB join.
+        """
+        if not self.client:
+            return
+
+        collection_name = get_workspace_collection_name(workspace_id)
+        tenant_name = get_user_tenant_name(user_id)
+        collection = self.client.collections.get(collection_name)
+        tenant_collection = collection.with_tenant(tenant_name)
+
+        tenant_collection.data.update(
+            uuid=chunk_uuid,
+            properties={"reuse_count": reuse_count, "last_reused_at": last_reused_at},
+        )
 
     async def store_chunks_with_tenant(
         self,
@@ -454,6 +797,7 @@ class WeaviateService:
         original_filename: str,
         content_type: str,
         source_uri: str | None = None,
+        source_url: str | None = None,
     ) -> int:
         """Store document chunks in a workspace collection with user tenant.
 
@@ -466,9 +810,25 @@ class WeaviateService:
             content_type: MIME type
             source_uri: Provenance (#41) — where the source bytes live
                 (storage_path / storage_url). Optional/backward-compatible.
+            source_url: Source link (inherent#391) — the connector's link
+                back to the ORIGINAL file in its source system (e.g. a
+                Drive webViewLink). Distinct from source_uri above.
+                Optional/backward-compatible.
 
         Returns:
             Number of chunks stored
+
+        append mode (#306): this method never deletes -- it only ever writes
+        the ``chunks`` it is given. The caller (``store_in_weaviate``,
+        activities/store.py) is what decides whether to delete existing
+        objects for this document FIRST (full-replace, the default) or skip
+        that delete entirely (``StoreDocumentInput.append=True``,
+        ConversationMemoryWorkflow's flush) -- see that activity's own
+        comment. ``chunks`` already carries GLOBAL, non-colliding
+        ``chunk_index`` values in append mode (assigned once by
+        ``chunk_conversation``, continuing from the document's current
+        chunk_count), so this method needs no append-awareness of its own to
+        stay correct either way.
         """
         if not self.client:
             raise RuntimeError("Weaviate not connected")
@@ -484,14 +844,20 @@ class WeaviateService:
             # Use tenant-scoped operations
             tenant_collection = collection.with_tenant(tenant_name)
 
-            # Compute embeddings in one batch (much faster than per-chunk).
-            # embed_texts does blocking HTTP to the TEI sidecar, so offload it to
-            # a thread — otherwise it stalls the event loop (and every other
-            # coroutine) for the whole document's embedding round-trip (#19).
-            from src.services.embedder import embed_texts
+            # Compute embeddings in batches (much faster than per-chunk). Each
+            # batch's blocking TEI HTTP call is offloaded to a thread so it
+            # never stalls the event loop (#19) -- but the batch *loop* itself
+            # runs here, on this coroutine, so store_in_weaviate can heartbeat
+            # with real per-batch progress instead of going dark for the whole
+            # document's embed (#298: a 60k-chunk document could otherwise
+            # never finish inside any activity budget short enough to also
+            # catch a genuinely wedged worker fast).
+            from src.services.embedder import embed_texts_with_progress
 
             chunk_texts = [c.content for c in chunks]
-            vectors = await asyncio.to_thread(embed_texts, chunk_texts)
+            vectors = await embed_texts_with_progress(
+                chunk_texts, on_batch_done=_heartbeat_embed_progress
+            )
 
             # Single ingest timestamp for this store call (#42): all chunks of a
             # document share one ingested_at so freshness is consistent per store.
@@ -526,6 +892,9 @@ class WeaviateService:
                         # Provenance (#41): auditable evidence trail.
                         "content_hash": hashlib.sha256(chunk.content.encode("utf-8")).hexdigest(),
                         "source_uri": source_uri,
+                        # Source link (inherent#391): distinct from source_uri
+                        # above; None when the upload had no connector link.
+                        "source_url": source_url,
                         # Freshness (#42): stamp ingest time so the public API can
                         # age returned evidence. Matches the PG document_chunks
                         # ingested_at; a refresh re-stores chunks with a new value.
@@ -534,12 +903,46 @@ class WeaviateService:
                         "content_risk": content_risk,
                         "content_risk_reasons": content_risk_reasons,
                         "chunking_strategy": chunking_strategy,
+                        # Pack tags (inherent#390 item 4): same promote-from-
+                        # metadata pattern as content_risk above. Empty list
+                        # (not omitted) so the property always reads as a
+                        # real, filterable TEXT_ARRAY.
+                        "tags": list(chunk_meta.get("tags_weaviate") or []),
+                        # Section heading (inherent#390): promoted from the
+                        # chunk metadata store.py already persists; "" (not
+                        # omitted) when the chunker recorded none.
+                        "section_heading": chunk_meta.get("section_heading") or "",
+                        # Usage-based ranking boost (inherent#394): every
+                        # (re)write of this chunk starts unreused. This is
+                        # correct even on reprocessing -- the object was just
+                        # deleted (non-append path, above) or is brand new
+                        # (append path), so there is no PRIOR reuse_count on
+                        # THIS object to preserve; a document that had been
+                        # reused by others accumulates reuse_count again as
+                        # later ingests re-detect it. `last_reused_at` is
+                        # deliberately omitted (stays unset/null) rather than
+                        # explicitly nulled -- reuse_detection.py is the only
+                        # writer that ever sets it.
+                        "reuse_count": 0,
                     }
 
+                    # Conversation turn attribution (#306): promote from
+                    # chunk.metadata, same pattern as content_risk above --
+                    # ONLY set for a chunk that actually came from
+                    # chunk_conversation (metadata carries "turn_id"). An
+                    # ordinary document chunk never gets these properties set
+                    # at all, so it reads as "not a conversation chunk"
+                    # rather than a misleading turn_index=0/role="".
+                    if chunk_meta.get("turn_id") is not None:
+                        properties["turn_index"] = chunk_meta.get("turn_index")
+                        properties["turn_id"] = chunk_meta.get("turn_id")
+                        properties["role"] = chunk_meta.get("role")
+                        properties["turn_ts"] = chunk_meta.get("turn_ts") or ""
+                        properties["client"] = chunk_meta.get("client") or ""
+
                     # Generate deterministic UUID
-                    chunk_uuid = uuid.uuid5(
-                        uuid.NAMESPACE_DNS,
-                        f"{workspace_id}:{user_id}:{document_id}:{chunk.chunk_index}",
+                    chunk_uuid = self.chunk_object_uuid(
+                        workspace_id, user_id, document_id, chunk.chunk_index
                     )
 
                     batch.add_object(
@@ -626,6 +1029,20 @@ class WeaviateService:
             f"{workspace_id}:{user_id}:{document_id}:{chunk_index}",
         )
 
+        # #311 item 4: fetch the collection and assert (or adopt) its
+        # persisted embedding identity BEFORE re-embedding -- a mismatch
+        # raises here, failing fast without wasting a network round-trip on
+        # an embed call whose result could never be safely written anyway.
+        # store_chunks_with_tenant already did this check via
+        # ensure_workspace_collection when the document was first ingested;
+        # re-checking here (cheaply short-circuited by _collection_cache) is
+        # what protects a standalone edit reaching a fresh WeaviateService
+        # instance that never called ensure_workspace_collection.
+        collection = self.client.collections.get(collection_name)
+        if collection_name not in self._collection_cache:
+            self._check_or_stamp_collection_identity(collection, collection_name)
+            self._collection_cache.add(collection_name)
+
         # Re-embed the new content. embed_text does blocking HTTP to the TEI
         # sidecar, so offload it to a thread -- same reasoning as the batch
         # embed in store_chunks_with_tenant (#19): otherwise this stalls the
@@ -634,7 +1051,6 @@ class WeaviateService:
 
         vector = await asyncio.to_thread(embed_text, content)
 
-        collection = self.client.collections.get(collection_name)
         tenant_collection = collection.with_tenant(tenant_name)
 
         tenant_collection.data.update(
@@ -873,6 +1289,7 @@ class WeaviateService:
         original_filename: str,
         content_type: str,
         source_uri: str | None = None,
+        source_url: str | None = None,
     ) -> int:
         """Store document chunks - routes to multi-tenant storage.
 
@@ -886,6 +1303,7 @@ class WeaviateService:
             original_filename=original_filename,
             content_type=content_type,
             source_uri=source_uri,
+            source_url=source_url,
         )
 
     async def delete_document_chunks(self, document_id: str) -> int:
@@ -925,19 +1343,54 @@ class WeaviateService:
         workspace_id: str | None = None,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
-        """Search for chunks in legacy collection.
+        """Search for chunks in the legacy (non-tenant-partitioned) collection.
 
-        Note: For multi-tenant search, use search_chunks_with_tenant()
+        Note: For multi-tenant search, use search_chunks_with_tenant() --
+        that method scopes to a Weaviate tenant natively and should be
+        preferred for any new caller.
+
+        Args:
+            query: Search query.
+            workspace_id: REQUIRED workspace scope (#212, follow-up to
+                #175/#177). This is the tenant-BOUNDARY filter for this
+                method -- the legacy collection has no other partitioning,
+                so a falsy value here doesn't just narrow the search, it
+                searches every workspace's chunks in one call. An earlier
+                version guarded the ``Filter.by_property("workspace_id")``
+                clause with a bare ``if workspace_id:``, which is falsy for
+                ``""`` and would silently drop the filter instead of
+                raising -- the exact fail-open shape #177 already fixed
+                elsewhere in this service. It is now mandatory and a falsy
+                value (``None`` or ``""``) RAISES rather than widening the
+                search to every tenant. Unlike ``get_documents_by_tenant``
+                or ``get_processing_stats``, there is no outer scope (a
+                ``tenant_id`` column, an already-authorized session) this
+                method's filter narrows *within* -- dropping it is a full
+                cross-tenant leak, not a convenience default.
+            limit: Maximum results.
+
+        Returns:
+            List of matching chunks with metadata, all scoped to
+            workspace_id.
+
+        Raises:
+            ValueError: if ``workspace_id`` is falsy (``None``, ``""``, or
+                whitespace-only).
         """
         if not self.client:
             raise RuntimeError("Weaviate not connected")
 
+        if not workspace_id or not workspace_id.strip():
+            raise ValueError(
+                "search_chunks requires a non-blank workspace_id -- searching "
+                "the legacy chunk collection across every workspace is not a "
+                "supported operation of this method (#212)."
+            )
+
         collection = self.client.collections.get(DOCUMENT_CHUNKS_COLLECTION)
 
         try:
-            filters = None
-            if workspace_id:
-                filters = Filter.by_property("workspace_id").equal(workspace_id)
+            filters = Filter.by_property("workspace_id").equal(workspace_id)
 
             results = collection.query.bm25(
                 query=query,

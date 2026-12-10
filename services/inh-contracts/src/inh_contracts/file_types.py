@@ -332,11 +332,11 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         # D0 CF 11 E0 A1 B1 1A E1) with NO registry entry -- it is not this
         # spec's `extensions`, so a declared `.xls` upload 400s via the
         # standard `UnknownContentTypeError` (never accept-then-garble). That
-        # message names every supported type, including this xlsx entry, so
-        # it IS actionable -- but it is the generic list, not the #118 issue
-        # body's suggested bespoke "convert to .xlsx" wording; a friendlier,
-        # legacy-format-specific message is filed as a follow-up (see
-        # surface-friction issue linked from the #118/#119 PR).
+        # message names every supported type, including this xlsx entry, AND
+        # (#192) appends the #118 issue body's suggested bespoke "convert to
+        # .xlsx" sentence -- see `_LEGACY_FORMAT_HINTS` next to
+        # `UnknownContentTypeError` above. Dispatch itself is unchanged:
+        # `.xls` still has no registry entry and still hard-fails here.
         magic=b"PK\x03\x04",
         surfaces=frozenset({"rest"}),
         extractor="xlsx",
@@ -348,7 +348,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         extensions=(".pptx",),
         # Same ZIP family as docx/xlsx -- see the docx entry's comment.
         # Legacy `.ppt` (OLE2/CFBF) has no registry entry, same reasoning as
-        # xlsx/.xls above.
+        # xlsx/.xls above -- including the #192 bespoke-message treatment.
         magic=b"PK\x03\x04",
         surfaces=frozenset({"rest"}),
         extractor="pptx",
@@ -831,16 +831,51 @@ def mime_type_for_extension(spec: FileTypeSpec, extension: str) -> str:
 GENERIC_CONTENT_TYPES = frozenset({"application/octet-stream", ""})
 
 
-def get_spec_for_upload(content_type: str, filename: str) -> FileTypeSpec | None:
+@dataclass(frozen=True)
+class UploadResolution:
+    """A resolved upload spec, plus HOW it was resolved (#211).
+
+    `get_spec_for_upload` -- kept as a thin wrapper around
+    `resolve_upload_spec` below -- collapses this down to just the `spec`
+    for its existing callers, since widening ITS return type would have
+    forced every current caller (REST/MCP validation, both services' test
+    suites) to unpack a richer value they don't need. A caller that DOES
+    need to know whether resolution went through the generic/extension
+    fallback -- #211's normalize-the-stored-label decision hinges on
+    exactly that -- gets it from here instead, where it is a plain fact
+    recorded at the point of resolution, rather than re-derived at the call
+    site via a fragile, easily-drifting re-implementation of this
+    function's own resolution order (e.g. re-checking
+    `content_type in GENERIC_CONTENT_TYPES` independently).
+    """
+
+    spec: FileTypeSpec
+
+    # True only when `content_type` itself carried no real information (was
+    # generic/absent, see `GENERIC_CONTENT_TYPES`) and `spec` was recovered
+    # from `filename`'s extension instead (resolution order step 2 below).
+    # False for a direct hit on `content_type` (step 1) -- including a
+    # SPECIFIC MIME type that happens to also match a generic-looking
+    # filename; only the CONTENT TYPE'S own genericness decides this, never
+    # the filename's.
+    via_generic_fallback: bool
+
+
+def resolve_upload_spec(content_type: str, filename: str) -> UploadResolution | None:
     """Resolve the spec for an upload, consulting the filename extension as
-    a FALLBACK only when `content_type` is generic or absent (#122).
+    a FALLBACK only when `content_type` is generic or absent (#122), and
+    report which of those two paths was actually taken.
 
     This completes the design `FileTypeSpec.extensions` was reserved for at
     #117 ("a fallback classifier for a generic/absent content-type ... not
     yet consulted") rather than working around it: the extension was always
     intended to answer "what is this file" when the declared MIME type
     can't, and this is that consultation, finally wired into the upload
-    path via `get_spec_for_upload`.
+    path. See `get_spec_for_upload` for the plain-`FileTypeSpec` wrapper
+    most callers want; use THIS function instead when the caller also needs
+    `UploadResolution.via_generic_fallback` (#211: deciding whether a
+    generic declared type may be normalized to the resolved spec's specific
+    MIME for storage).
 
     Resolution order:
     1. `content_type` maps to a registered spec directly -> that spec wins,
@@ -862,14 +897,14 @@ def get_spec_for_upload(content_type: str, filename: str) -> FileTypeSpec | None
     declares a real, WRONG, specific type is still flatly rejected; only a
     client that admits it doesn't know gets the extension consulted.
 
-    Callers that also need to sniff the bytes should pass the returned spec
-    into `sniff_content_type`'s `resolved_spec` parameter -- re-deriving a
-    spec from `content_type` alone inside that function would fail for
+    Callers that also need to sniff the bytes should pass the returned
+    spec into `sniff_content_type`'s `resolved_spec` parameter -- re-deriving
+    a spec from `content_type` alone inside that function would fail for
     exactly the generic-content-type case this function exists to resolve.
     """
     spec = get_spec_for_mime(content_type)
     if spec is not None:
-        return spec
+        return UploadResolution(spec=spec, via_generic_fallback=False)
 
     normalized = content_type.split(";", 1)[0].strip().lower()
     if normalized not in GENERIC_CONTENT_TYPES:
@@ -878,7 +913,25 @@ def get_spec_for_upload(content_type: str, filename: str) -> FileTypeSpec | None
     if "." not in filename:
         return None
     extension = "." + filename.rsplit(".", 1)[-1]
-    return get_spec_for_extension(extension)
+    fallback_spec = get_spec_for_extension(extension)
+    if fallback_spec is None:
+        return None
+    return UploadResolution(spec=fallback_spec, via_generic_fallback=True)
+
+
+def get_spec_for_upload(content_type: str, filename: str) -> FileTypeSpec | None:
+    """Resolve the spec for an upload, consulting the filename extension as
+    a FALLBACK only when `content_type` is generic or absent (#122).
+
+    A thin wrapper around `resolve_upload_spec` (see that function for the
+    full resolution-order docstring) that keeps this function's original,
+    simpler `FileTypeSpec | None` signature for every existing caller that
+    only needs "what spec does this upload resolve to", not "and did that
+    go through the fallback". Use `resolve_upload_spec` directly for the
+    latter.
+    """
+    resolution = resolve_upload_spec(content_type, filename)
+    return resolution.spec if resolution is not None else None
 
 
 def get_spec_by_key(key: str) -> FileTypeSpec | None:
@@ -926,15 +979,82 @@ def mcp_mime_types() -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
+# Legacy-format hint table (#192) -- MESSAGE TEXT ONLY, never consulted by
+# dispatch. #117 deliberately removed per-type if/elif branching from the
+# validation/extraction path in favour of one flat `FILE_TYPE_REGISTRY`; a
+# legacy MIME type has no entry there on purpose (see the xlsx/pptx specs'
+# comments above) and must keep hard-failing exactly like any other
+# unregistered type -- that contract is unchanged, only the reason string
+# gains a sentence.
+#
+# This table only answers "does the generic rejection message also deserve
+# one bespoke, actionable sentence naming the modern replacement" and is
+# consulted from nowhere else. #118/#119 asked for this sentence and it
+# never landed.
+#
+# `legacy_format_hint_for_mime` below is a PUBLIC function, not a private
+# helper of `UnknownContentTypeError` alone: REST's `document_intake.py` and
+# MCP's `server.py` each build their OWN "unsupported type" message inline
+# rather than raising/catching `UnknownContentTypeError` (that class is only
+# ever raised internally by `sniff_content_type`, whose docstring notes
+# reaching it for a resolvable spec would itself be a contract bug -- it is
+# not on either surface's actual unregistered-type rejection path). Per
+# #211 (the open cross-surface message-divergence defect), the fix belongs
+# in one function BOTH surfaces call into their own message, not only on an
+# error class neither surface's rejection path actually raises for this
+# case -- see the call sites in those two files. It is still ALSO wired into
+# `UnknownContentTypeError` below for the contract-level guarantee (and any
+# future/other caller that does raise it) even though today's REST/MCP
+# handlers reach their own string first.
+#
+# Maps a legacy MIME type -> (the legacy format's OWN extension, for the
+# "this looks like legacy X" half of the sentence -- there's no registry
+# entry to read this back from, since legacy formats are deliberately
+# unregistered, so it's spelled out here instead; the `FILE_TYPE_REGISTRY`
+# `key` of its modern replacement, for the "convert to Y" half). Adding a
+# future legacy sibling (e.g. legacy .doc) is one line here; the
+# replacement's MIME/extension text is derived from the registry via
+# `get_spec_by_key`/`mime_type_for_extension` below rather than hardcoded a
+# second time.
+_LEGACY_FORMAT_HINTS: tuple[tuple[str, str, str], ...] = (
+    ("application/vnd.ms-excel", ".xls", "xlsx"),
+    ("application/vnd.ms-powerpoint", ".ppt", "pptx"),
+)
+
+
+def legacy_format_hint_for_mime(declared_mime: str) -> str | None:
+    """One bespoke sentence naming the modern replacement for `declared_mime`
+    if it's a known legacy format, else ``None``. Message-only -- see
+    `_LEGACY_FORMAT_HINTS`.
+    """
+    normalized = declared_mime.split(";", 1)[0].strip().lower()
+    for legacy_mime, legacy_extension, replacement_key in _LEGACY_FORMAT_HINTS:
+        if normalized == legacy_mime:
+            replacement_spec = get_spec_by_key(replacement_key)
+            if replacement_spec is None:
+                return None  # pragma: no cover -- table/registry kept in sync by test
+            replacement_extension = replacement_spec.extensions[0]
+            replacement_mime = mime_type_for_extension(replacement_spec, replacement_extension)
+            return (
+                f"This looks like the legacy {legacy_extension} format -- convert to "
+                f"{replacement_extension} ({replacement_mime}) and re-upload."
+            )
+    return None
+
+
 class UnknownContentTypeError(ValueError):
     """A declared/stored content type has no matching registry entry."""
 
     def __init__(self, declared_mime: str):
         self.declared_mime = declared_mime
-        super().__init__(
+        message = (
             f"Unsupported content type '{declared_mime}'. "
             f"Supported types: {', '.join(all_mime_types())}"
         )
+        hint = legacy_format_hint_for_mime(declared_mime)
+        if hint is not None:
+            message = f"{message} {hint}"
+        super().__init__(message)
 
 
 class ContentTypeMismatchError(ValueError):

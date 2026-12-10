@@ -3,15 +3,18 @@
 import enum
 import hashlib
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Column,
     DateTime,
     Engine,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -22,6 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     func,
+    select,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -61,6 +65,30 @@ class StorageBackendType(enum.StrEnum):
     AZURE = "azure"
 
 
+@dataclass
+class StoreProcessedDocumentInfo:
+    """Mutable out-parameter for `store_processed_document` (#364).
+
+    `store_processed_document` already computes, purely internally, whether
+    its upsert INSERTed a brand-new `processed_documents` row or found one
+    already there and went through `DO UPDATE` instead (`row_was_inserted`,
+    derived from Postgres's `(xmax = 0)` idiom -- see that method's inline
+    comment) -- it only ever used the signal to keep `size_bytes` idempotent
+    on append. Passing an instance of this class as `result_info` lets a
+    caller read that SAME signal back out after the call returns, instead of
+    tracking its own "have I already created this document" flag in memory,
+    which is exactly the bug #364 fixes: ConversationMemoryWorkflow's
+    `self._document_created` went stale the moment `DELETE
+    /v1/conversations/{external_id}` removed the row out from under a still-
+    running workflow, permanently under-counting `workspace_metadata.
+    document_count` from the next flush on. Deriving the signal from what
+    the database actually did, in the SAME transaction as the write,
+    survives that interleaving by construction.
+    """
+
+    row_was_inserted: bool = False
+
+
 class DatabaseService:
     """Database service for PostgreSQL operations with document storage and multi-tenancy.
 
@@ -78,6 +106,21 @@ class DatabaseService:
     - Uses integer primary keys for performance
     - Indexes on frequently queried columns
     """
+
+    # Dead-letter statuses that a later SUCCESSFUL ingestion of the same
+    # document supersedes (#249, widened by #287) -- equivalently, the
+    # statuses from which a retry is still permitted. Those two readings
+    # MUST stay the same set: `resolve_dead_letter_jobs_for_document`
+    # narrows rows out of it on success precisely so the retry route's 409
+    # guard (`api/app.py`) then refuses to replay a stale payload over the
+    # repaired document. Public because that route reads it too.
+    #
+    # Deliberately excludes:
+    #   'abandoned' -- an operator explicitly gave up on this failure;
+    #                  resolving it would erase that decision.
+    #   'resolved'  -- already terminal; re-writing it would churn
+    #                  ``resolved_at`` to the wrong (later) timestamp.
+    DEAD_LETTER_UNRESOLVED_STATUSES = ("pending", "retrying")
 
     def __init__(self, settings: Settings):
         """Initialize database service."""
@@ -128,7 +171,16 @@ class DatabaseService:
             self.metadata,
             Column("id", BigInteger, primary_key=True, autoincrement=True),
             Column("workspace_id", String(100), nullable=False, unique=True),
-            Column("user_id", String(100), nullable=False),
+            # fk_workspace_tenant (migration 012): kept in sync with the raw
+            # SQL migration so ensure_schema() (test-only; production always
+            # provisions via scripts/migrations/*.sql, never calls this) does
+            # not silently diverge from the real, migrated schema again.
+            Column(
+                "user_id",
+                String(100),
+                ForeignKey("tenants.user_id", ondelete="CASCADE", name="fk_workspace_tenant"),
+                nullable=False,
+            ),
             Column("weaviate_collection", String(200), nullable=True),
             Column("document_count", Integer, nullable=False, default=0),
             Column("chunk_count", Integer, nullable=False, default=0),
@@ -172,6 +224,9 @@ class DatabaseService:
             Column("document_id", String(100), nullable=False, unique=True),
             Column("workspace_id", String(100), nullable=False),
             Column("user_id", String(100), nullable=False),
+            # Who actually uploaded (prime#331, migration 025); user_id is the
+            # workspace owner's tenant. Nullable: older rows have none.
+            Column("uploaded_by", String(100), nullable=True),
             Column("tenant_id", BigInteger, nullable=True),  # New: tenant reference
             Column("filename", String(500), nullable=False),
             Column("original_filename", String(500), nullable=False),
@@ -181,6 +236,11 @@ class DatabaseService:
             Column("storage_path", String(1000), nullable=False),
             Column("storage_bucket", String(255), nullable=True),
             Column("storage_url", String(2000), nullable=True),
+            # Source link (inherent#391, migration 021): the connector's link
+            # back to the ORIGINAL file in its source system (e.g. a Drive
+            # webViewLink). Distinct from storage_url above, which points at
+            # THIS engine's own stored copy. Nullable/additive.
+            Column("source_url", String(2000), nullable=True),
             Column("status", String(20), nullable=False, default="pending"),
             Column("error_message", Text, nullable=True),
             Column("chunk_count", Integer, default=0),
@@ -223,6 +283,16 @@ class DatabaseService:
             # "unclaimed OR existing claim's start time <= mine" makes the
             # claim monotonic in START order, not commit order.
             Column("active_run_claimed_at", DateTime(timezone=True), nullable=True),
+            # Conversation ingestion (#306, migration 020). document_type
+            # defaults to 'file' so every pre-existing row (and every write
+            # from DocumentIngestionWorkflow, which never sets it) is
+            # unaffected. external_id is the caller-supplied conversation
+            # identifier from POST /v1/conversations/{external_id}/turns;
+            # NULL for ordinary file documents. See migration 020's comment
+            # for why content_type/storage_path/size_bytes are NOT relaxed
+            # for conversations -- they get synthetic-but-real values instead.
+            Column("document_type", String(20), nullable=False, default="file"),
+            Column("external_id", String(255), nullable=True),
             Index("idx_processed_documents_workspace_id", "workspace_id"),
             Index("idx_processed_documents_user_id", "user_id"),
             Index("idx_processed_documents_tenant_id", "tenant_id"),
@@ -256,6 +326,10 @@ class DatabaseService:
             # Provenance (#41): nullable, additive. See migration 008.
             Column("content_hash", String(64), nullable=True),
             Column("source_uri", String(2000), nullable=True),
+            # Source link (inherent#391, migration 021): same shape/rationale
+            # as processed_documents.source_url above, denormalized onto each
+            # chunk so search results can carry it without a document join.
+            Column("source_url", String(2000), nullable=True),
             Column(
                 "created_at",
                 DateTime(timezone=True),
@@ -271,6 +345,15 @@ class DatabaseService:
                 nullable=True,
                 default=lambda: datetime.now(UTC),
             ),
+            # Usage-based ranking boost (inherent#394, migration 024): how many
+            # times this chunk's content has been detected as reused in a
+            # NEWER document in this same workspace (see
+            # src/services/reuse_detection.py). Defaults to 0 -- unreused
+            # until a later ingest says otherwise. Mirrored onto the Weaviate
+            # object so the public API's ranking boost reads it without a DB
+            # join (see weaviate.py's `reuse_count` property).
+            Column("reuse_count", Integer, nullable=False, default=0),
+            Column("last_reused_at", DateTime(timezone=True), nullable=True),
             UniqueConstraint(
                 "processed_document_id", "chunk_index", name="uq_document_chunks_doc_idx"
             ),
@@ -278,6 +361,40 @@ class DatabaseService:
             Index("idx_document_chunks_workspace_id", "workspace_id"),
             Index("idx_document_chunks_tenant_id", "tenant_id"),
             Index("idx_document_chunks_processed_document_id", "processed_document_id"),
+        )
+
+        # Chunk reuse events (inherent#394, migration 024): idempotency ledger
+        # for the reuse-detection step. One row per (source_chunk, reusing
+        # document, reusing chunk's CURRENT content) triple -- see the
+        # migration file for the full dedupe-key rationale.
+        self.chunk_reuse_events = Table(
+            "chunk_reuse_events",
+            self.metadata,
+            Column("id", BigInteger, primary_key=True, autoincrement=True),
+            Column(
+                "source_chunk_id",
+                BigInteger,
+                ForeignKey("document_chunks.id", ondelete="CASCADE"),
+                nullable=False,
+            ),
+            Column("reusing_document_id", String(100), nullable=False),
+            Column("reusing_chunk_content_hash", String(64), nullable=False),
+            Column("workspace_id", String(100), nullable=False),
+            Column("similarity", Float, nullable=False),
+            Column(
+                "created_at",
+                DateTime(timezone=True),
+                nullable=False,
+                default=lambda: datetime.now(UTC),
+            ),
+            UniqueConstraint(
+                "source_chunk_id",
+                "reusing_document_id",
+                "reusing_chunk_content_hash",
+                name="uq_chunk_reuse_dedupe",
+            ),
+            Index("idx_chunk_reuse_events_source_chunk", "source_chunk_id"),
+            Index("idx_chunk_reuse_events_workspace_id", "workspace_id"),
         )
 
         # Ingestion events table: Data lineage / audit trail for pipeline steps
@@ -353,6 +470,12 @@ class DatabaseService:
             Column("original_message", JSONB, nullable=False),
             Column("error_message", Text, nullable=False),
             Column("error_type", String(100), nullable=False),
+            # #363: distinguishes multiple dead-letter rows within the SAME
+            # (document_id, workflow_run_id) pair -- see migration 021's
+            # comment for why ConversationMemoryWorkflow needs this (one run
+            # can dead-letter more than once) while DocumentIngestionWorkflow
+            # (default '', at most one dead-letter per run) is unaffected.
+            Column("dedup_key", String(255), nullable=False, default=""),
             Column("retry_count", Integer, nullable=False, default=0),
             Column("status", String(20), nullable=False, default="pending"),
             Column(
@@ -372,13 +495,105 @@ class DatabaseService:
             Index("idx_dead_letter_jobs_document_id", "document_id"),
             Index("idx_dead_letter_jobs_workspace_id", "workspace_id"),
             Index("idx_dead_letter_jobs_status", "status"),
-            # Dedup record-retries per run (#24). NULL workflow_run_id rows stay
-            # distinct in Postgres, so pre-workflow failures aren't deduped.
+            # Dedup record-retries per run (#24), widened by #363/migration 021
+            # to include dedup_key so a workflow that can dead-letter more than
+            # once per run (ConversationMemoryWorkflow) doesn't collide across
+            # batches. NULL workflow_run_id rows stay distinct in Postgres, so
+            # pre-workflow failures aren't deduped.
             Index(
-                "ux_dead_letter_jobs_document_run",
+                "ux_dead_letter_jobs_document_run_dedup",
                 "document_id",
                 "workflow_run_id",
+                "dedup_key",
                 unique=True,
+            ),
+        )
+
+        # Redaction audit table (#307): records a per-turn redaction FAILURE
+        # (the turn was dropped rather than stored unredacted) -- deliberately
+        # narrow, see migration 019's comment. No raw turn text column exists
+        # here on purpose; record_redaction_failure below is the only writer
+        # and only accepts turn_id/detector/error class+message.
+        self.redaction_audit = Table(
+            "redaction_audit",
+            self.metadata,
+            Column("id", BigInteger, primary_key=True, autoincrement=True),
+            Column("turn_id", String(255), nullable=False),
+            Column("workflow_run_id", String(255), nullable=True),
+            Column("workspace_id", String(255), nullable=True),
+            Column("document_id", String(255), nullable=True),
+            Column("detector", String(100), nullable=False),
+            Column("error_type", String(255), nullable=False),
+            Column("error_message", Text, nullable=True),
+            Column(
+                "created_at",
+                DateTime(timezone=True),
+                nullable=False,
+                server_default=func.now(),
+            ),
+            Index("idx_redaction_audit_turn_id", "turn_id"),
+            Index("idx_redaction_audit_workflow_run_id", "workflow_run_id"),
+            Index("idx_redaction_audit_document_id", "document_id"),
+        )
+
+        # Workspace purge state (inherent#395, migration 023): the gate
+        # `ensure_workspace_ready` checks before letting new documents into a
+        # workspace, and the marker PurgeWorkspaceWorkflow's steps use to
+        # know a workspace is off-limits for new ingest while the purge is
+        # in flight. Lives in its own table (not a column on
+        # workspace_metadata) because the purge deletes that row outright
+        # (see delete_workspace_data) -- purge state has to outlive it.
+        self.workspace_purge_state = Table(
+            "workspace_purge_state",
+            self.metadata,
+            Column("workspace_id", String(100), primary_key=True),
+            Column("status", String(20), nullable=False, default="purging"),
+            Column(
+                "requested_at",
+                DateTime(timezone=True),
+                nullable=False,
+                server_default=func.now(),
+            ),
+            Column(
+                "updated_at",
+                DateTime(timezone=True),
+                nullable=False,
+                server_default=func.now(),
+                onupdate=func.now(),
+            ),
+        )
+
+        # Durable purge receipts (inherent#395): per-store row COUNTS only
+        # (before/after), never document content -- proof a data-deletion
+        # commitment was honored. Keyed by the purge workflow id so
+        # re-recording the SAME run's receipt is an idempotent upsert.
+        self.workspace_purge_receipts = Table(
+            "workspace_purge_receipts",
+            self.metadata,
+            Column("purge_workflow_id", String(255), primary_key=True),
+            Column("workspace_id", String(100), nullable=False),
+            Column("operator", String(255), nullable=False),
+            Column("retain_audit_logs", Boolean, nullable=False, default=False),
+            Column("counts_before", JSONB, nullable=False, default={}),
+            Column("counts_after", JSONB, nullable=False, default={}),
+            Column("verified", Boolean, nullable=False, default=False),
+            Column(
+                "requested_at",
+                DateTime(timezone=True),
+                nullable=False,
+                server_default=func.now(),
+            ),
+            Column("completed_at", DateTime(timezone=True), nullable=True),
+            Column(
+                "created_at",
+                DateTime(timezone=True),
+                nullable=False,
+                server_default=func.now(),
+            ),
+            Index(
+                "idx_workspace_purge_receipts_workspace_id",
+                "workspace_id",
+                "created_at",
             ),
         )
 
@@ -819,6 +1034,12 @@ class DatabaseService:
         processing_time_ms: int,
         workflow_run_id: str,
         tenant_id: int | None = None,
+        *,
+        append: bool = False,
+        document_type: str = "file",
+        external_id: str | None = None,
+        metadata: dict | None = None,
+        result_info: StoreProcessedDocumentInfo | None = None,
     ) -> int | None:
         """Store processed document and its chunks with proper FK relationship.
 
@@ -835,6 +1056,38 @@ class DatabaseService:
                 activity), the write is skipped entirely rather than
                 clobbering the newer run's content.
             tenant_id: Optional tenant_id for multi-tenancy
+            append: When False (default -- DocumentIngestionWorkflow's
+                behavior, byte-identical to before #306), this is a
+                DESTRUCTIVE full-replace: existing chunks for this document
+                are deleted and chunk_count/text_length are OVERWRITTEN with
+                this call's values. When True (ConversationMemoryWorkflow's
+                ~90s flush), existing chunks are left untouched and
+                chunk_count/text_length/size_bytes are INCREMENTED by this
+                call's values instead -- see StoreDocumentInput.append's
+                docstring for why a fork here would silently destroy
+                previously-flushed conversation history.
+            document_type: 'file' (default) or 'conversation' (migration 020).
+            external_id: Caller-supplied conversation identifier GET/DELETE
+                /v1/conversations/{external_id} resolve against. None for
+                ordinary file documents.
+            metadata: Optional document-level metadata (JSONB) to persist
+                verbatim, e.g. ConversationMemoryWorkflow's
+                {"turn_count": ..., "last_flushed_at": ...}. None (default)
+                leaves the column untouched on update, and NULL on insert --
+                no existing caller passes this, so behavior is unchanged.
+            result_info (#364): optional out-parameter. When given, this call
+                sets its `row_was_inserted` to whether the upsert below
+                actually INSERTed a brand-new `processed_documents` row
+                (True) or found one already there and went through DO UPDATE
+                instead (False) -- the same `(xmax = 0)` signal already
+                computed below for the size_bytes idempotency fix, now also
+                exposed to the caller. Added as an out-parameter rather than
+                changing the return type so every existing caller (and the
+                many tests asserting `store_processed_document(...)` returns
+                a plain `int | None`) stays byte-identical; only a caller
+                that explicitly wants the insert/update distinction (see
+                store_in_postgresql -> StoreDocumentOutput.document_row_inserted
+                -> ConversationMemoryWorkflow._flush) opts in.
 
         Returns:
             ID of the stored document record, or None if the write was
@@ -848,6 +1101,58 @@ class DatabaseService:
             try:
                 now = datetime.now(UTC)
 
+                insert_values: dict = {
+                    "document_id": message.document_id,
+                    "workspace_id": message.workspace_id,
+                    "user_id": message.user_id,
+                    "uploaded_by": message.uploaded_by,
+                    "tenant_id": tenant_id,
+                    "filename": message.filename,
+                    "original_filename": message.original_filename,
+                    "content_type": message.content_type,
+                    # size_bytes (retry-idempotency follow-up): unlike
+                    # chunk_count/text_length below, this is NOT zeroed for
+                    # append -- `chk_size_bytes CHECK (size_bytes > 0)`
+                    # (migration 001) forbids it outright, and the INSERT
+                    # would fail with a constraint violation before the
+                    # dedicated post-insert step ever got a chance to fix it
+                    # up. A brand new row's very first flush is exactly this
+                    # call's contribution, so writing the true value here is
+                    # already correct; see the post-insert step (and
+                    # `row_was_inserted` there) for how it avoids ALSO adding
+                    # it again for that same call.
+                    "size_bytes": message.size_bytes,
+                    "storage_backend": message.storage_backend,
+                    "storage_path": message.storage_path,
+                    "storage_bucket": message.storage_bucket,
+                    "storage_url": message.storage_url,
+                    # Source link (inherent#391): insert-only, same as
+                    # storage_url above -- not re-asserted in update_set.
+                    "source_url": message.source_url,
+                    "status": DocumentStatus.PROCESSED.value,
+                    # append (retry-idempotency follow-up): 0, not
+                    # len(chunks)/text_length -- for append, the dedicated
+                    # idempotent step further down (after the chunk insert,
+                    # using its ACTUAL rowcount) is the only place
+                    # chunk_count/text_length are ever incremented, for a
+                    # brand new row exactly like an existing one. Setting
+                    # these to their full values here too would double them
+                    # for a document's very first flush. append=False is
+                    # unaffected: the full values here are that branch's
+                    # only writer of these columns, unchanged from before.
+                    "chunk_count": 0 if append else len(chunks),
+                    "text_length": 0 if append else text_length,
+                    "processing_time_ms": processing_time_ms,
+                    "active_run_id": workflow_run_id,
+                    "created_at": now,
+                    "updated_at": now,
+                    "processed_at": now,
+                    "document_type": document_type,
+                    "external_id": external_id,
+                }
+                if metadata is not None:
+                    insert_values["metadata"] = metadata
+
                 # Upsert document record. The WHERE on the conflict branch is
                 # the fencing check (#110): apply the update only if this
                 # document is unclaimed (active_run_id IS NULL -- true for a
@@ -857,47 +1162,66 @@ class DatabaseService:
                 # affect zero rows instead of applying it, and unconditionally
                 # re-asserting active_run_id in SET reinforces this run's own
                 # claim for any later write in the same run (e.g. a retry).
-                stmt = pg_insert(self.processed_documents).values(
-                    document_id=message.document_id,
-                    workspace_id=message.workspace_id,
-                    user_id=message.user_id,
-                    tenant_id=tenant_id,
-                    filename=message.filename,
-                    original_filename=message.original_filename,
-                    content_type=message.content_type,
-                    size_bytes=message.size_bytes,
-                    storage_backend=message.storage_backend,
-                    storage_path=message.storage_path,
-                    storage_bucket=message.storage_bucket,
-                    storage_url=message.storage_url,
-                    status=DocumentStatus.PROCESSED.value,
-                    chunk_count=len(chunks),
-                    text_length=text_length,
-                    processing_time_ms=processing_time_ms,
-                    active_run_id=workflow_run_id,
-                    created_at=now,
-                    updated_at=now,
-                    processed_at=now,
-                )
+                stmt = pg_insert(self.processed_documents).values(**insert_values)
+
+                # append (#306): chunk_count/text_length/size_bytes are
+                # deliberately NOT set here for append. It is not safe to
+                # grow any of the three via "+ len(chunks)" / "+ text_length"
+                # / "+ message.size_bytes" in THIS statement, because that
+                # arithmetic assumes every byte/char/chunk in this call is
+                # new -- untrue on a Temporal retry replaying the same
+                # staged chunks, which conflict-skip in the chunk insert
+                # below and contribute 0 new rows. Only the chunk insert's
+                # ACTUAL rowcount (not knowable before it runs) can tell
+                # whether this call contributed anything, so all three
+                # columns are instead grown together in the dedicated step
+                # after that insert. Omitting the keys here just leaves the
+                # columns untouched by THIS UPDATE until that step corrects
+                # them.
+                update_set: dict = {
+                    "status": DocumentStatus.PROCESSED.value,
+                    "processing_time_ms": processing_time_ms,
+                    "tenant_id": tenant_id,
+                    "active_run_id": workflow_run_id,
+                    "updated_at": now,
+                    "processed_at": now,
+                    "error_message": None,
+                    "document_type": document_type,
+                    "external_id": external_id,
+                }
+                if not append:
+                    # append=False (DocumentIngestionWorkflow's path):
+                    # unchanged from before -- an absolute overwrite is
+                    # already idempotent (a retry deletes and re-inserts the
+                    # same chunks either way, see the `if not append:` delete
+                    # above), so these stay set directly in this statement.
+                    update_set["chunk_count"] = len(chunks)
+                    update_set["text_length"] = text_length
+                    update_set["size_bytes"] = message.size_bytes
+                if metadata is not None:
+                    update_set["metadata"] = metadata
 
                 stmt = stmt.on_conflict_do_update(  # type: ignore[assignment]
                     index_elements=["document_id"],
-                    set_={
-                        "status": DocumentStatus.PROCESSED.value,
-                        "chunk_count": len(chunks),
-                        "text_length": text_length,
-                        "processing_time_ms": processing_time_ms,
-                        "tenant_id": tenant_id,
-                        "active_run_id": workflow_run_id,
-                        "updated_at": now,
-                        "processed_at": now,
-                        "error_message": None,
-                    },
+                    set_=update_set,
                     where=(
                         self.processed_documents.c.active_run_id.is_(None)
                         | (self.processed_documents.c.active_run_id == workflow_run_id)
                     ),
-                ).returning(self.processed_documents.c.id)
+                ).returning(
+                    self.processed_documents.c.id,
+                    # (xmax = 0) is the standard Postgres idiom for telling
+                    # an INSERT ... ON CONFLICT DO UPDATE's two branches
+                    # apart from its RETURNING output: true only for a row
+                    # that this statement itself inserted (xmax unset,
+                    # nothing has superseded it yet), false for a row that
+                    # already existed and went through the DO UPDATE branch
+                    # instead. Needed below solely to keep `size_bytes`
+                    # idempotent on append despite it being unable to use the
+                    # zero-then-grow trick (see its CHECK constraint note in
+                    # insert_values above).
+                    text("(xmax = 0) AS row_was_inserted"),
+                )
 
                 result = session.execute(stmt)
                 row = result.first()
@@ -916,13 +1240,53 @@ class DatabaseService:
                 # Already consumed via result.first() above -- do not call
                 # .scalar_one() again on the same Result (single-use cursor).
                 doc_id: int = row[0]  # type: ignore[assignment]
+                row_was_inserted: bool = bool(row[1])
+                if result_info is not None:
+                    # #364: surface the same DB-verified insert/update signal
+                    # to the caller instead of it having to (wrongly) infer
+                    # "did this create the document" from its own in-memory
+                    # state -- see ConversationMemoryWorkflow's module
+                    # docstring / this dataclass's docstring for why that
+                    # inference goes stale across a delete-then-reflush.
+                    result_info.row_was_inserted = row_was_inserted
 
-                # Delete existing chunks for this document (for re-processing)
-                session.execute(
-                    self.document_chunks.delete().where(
-                        self.document_chunks.c.processed_document_id == doc_id
+                # append (#306): skip the destructive delete entirely -- a
+                # previous flush's chunks must survive this one. This is the
+                # crux of the fix the issue's contradiction ("reuse activities
+                # unmodified" vs "the store activities are destructive
+                # full-replace") resolves: extend, don't fork.
+                if not append:
+                    # Chunks created/edited via the public-api chunk CRUD
+                    # endpoints (#133) live in this same table with no
+                    # workflow/run marker, so the wholesale delete below
+                    # would silently discard them. There is no cross-service
+                    # lock preventing that here; at minimum make the loss
+                    # loud instead of silent so it can be
+                    # investigated/reconciled.
+                    manual_chunks = session.execute(
+                        select(func.count())
+                        .select_from(self.document_chunks)
+                        .where(
+                            self.document_chunks.c.processed_document_id == doc_id,
+                            self.document_chunks.c.metadata["chunk_source"].astext == "manual_api",
+                        )
+                    ).scalar_one()
+                    if manual_chunks:
+                        logger.critical(
+                            "Reprocessing is deleting chunks created via the "
+                            "public-api chunk CRUD endpoints; their content will "
+                            "be lost and replaced by re-chunked source content",
+                            document_id=message.document_id,
+                            workflow_run_id=workflow_run_id,
+                            manual_chunk_count=manual_chunks,
+                        )
+
+                    # Delete existing chunks for this document (for re-processing)
+                    session.execute(
+                        self.document_chunks.delete().where(
+                            self.document_chunks.c.processed_document_id == doc_id
+                        )
                     )
-                )
 
                 # Insert new chunks with foreign key and tenant_id
                 if chunks:
@@ -934,7 +1298,48 @@ class DatabaseService:
                     # source bytes live. Prefer the storage_path, fall back to a
                     # remote storage_url; NULL when neither is known.
                     source_uri = message.storage_path or message.storage_url
+                    # Source link (inherent#391): no fallback -- unlike
+                    # source_uri, there is no internal substitute for a
+                    # connector-supplied original-file link.
+                    source_url = message.source_url
 
+                    # append (#306, retry-idempotency follow-up): `chunk.
+                    # chunk_index` is used VERBATIM, never renumbered here --
+                    # it is ALREADY the global, continuing index for this
+                    # document, stamped once by chunk_conversation via
+                    # `get_document_chunk_count` (see that activity's module
+                    # docstring, "Chunk indexing (append mode)") before any
+                    # chunk in this batch was produced. Recomputing it here
+                    # from a live MAX(chunk_index) query used to be how this
+                    # continuation happened, but that made the write
+                    # NON-idempotent under Temporal's activity retry
+                    # (`store_in_postgresql`'s `retry_policy=RetryPolicy(
+                    # maximum_attempts=5)`): `store_in_postgresql` reads its
+                    # chunks from staging keyed by `workflow_run_id` (stable
+                    # across a retry), so a retry after a lost ack replays
+                    # the SAME staged chunks: with a live MAX() recompute,
+                    # attempt 2 sees attempt 1's already-committed rows and
+                    # re-inserts the identical content again at a FRESH,
+                    # non-colliding offset -- silent duplication, since the
+                    # unique constraint below never had a chance to fire.
+                    # Using the deterministic, input-derived index instead
+                    # makes a retry's insert collide with attempt 1's rows on
+                    # `uq_document_chunks_doc_idx` -- turned into a no-op by
+                    # `on_conflict_do_nothing` below rather than a hard
+                    # constraint-violation failure of the whole workflow.
+                    #
+                    # append=False (DocumentIngestionWorkflow's path) is left
+                    # byte-identical to before: chunks were just deleted
+                    # above, so `chunk.chunk_index` was already used verbatim
+                    # (unchanged by this comment update).
+
+                    # Built as new dicts (never `chunk.chunk_index = ...`) so
+                    # the caller's own DocumentChunk objects are never mutated
+                    # -- store_in_weaviate (asyncio.gather'd alongside this
+                    # store activity) reads its OWN copy built from the same
+                    # staged chunk dicts, not these objects, but callers are
+                    # free to inspect `chunks` after this call returns and
+                    # must see exactly what they passed in.
                     chunk_values = [
                         {
                             "processed_document_id": doc_id,
@@ -961,6 +1366,7 @@ class DatabaseService:
                                 chunk.content.encode("utf-8")
                             ).hexdigest(),
                             "source_uri": source_uri,
+                            "source_url": source_url,
                             "created_at": now,
                             # Freshness (#42): stamp ingest time so the API can age
                             # returned evidence. On re-ingestion (refresh path) the
@@ -970,7 +1376,108 @@ class DatabaseService:
                         }
                         for chunk in chunks
                     ]
-                    session.execute(self.document_chunks.insert(), chunk_values)
+                    # ON CONFLICT DO NOTHING (retry-idempotency follow-up):
+                    # `chunk_index` is now a deterministic function of the
+                    # input (see the comment above), so a Temporal retry that
+                    # replays the SAME staged chunks produces the SAME
+                    # `(processed_document_id, chunk_index)` pairs as the
+                    # already-committed attempt. Without this, that collision
+                    # would raise `uq_document_chunks_doc_idx`'s unique
+                    # constraint violation and fail the whole workflow
+                    # instead of silently no-op'ing the redundant rows.
+                    # `.rowcount` on the result reflects only the rows that
+                    # were ACTUALLY inserted (conflicts are skipped, not
+                    # counted) -- exactly what the chunk_count adjustment
+                    # below needs to also be idempotent under a retry.
+                    insert_result = session.execute(
+                        pg_insert(self.document_chunks).on_conflict_do_nothing(
+                            index_elements=["processed_document_id", "chunk_index"]
+                        ),
+                        chunk_values,
+                    )
+                    inserted_chunk_count = insert_result.rowcount or 0
+
+                    if append:
+                        # append (#306): chunk_count/text_length/size_bytes
+                        # must GROW by exactly how much THIS call actually
+                        # contributed, not by `len(chunks)`/`text_length`/
+                        # `message.size_bytes` unconditionally -- the
+                        # previous `chunk_count = chunk_count + len(chunks)`
+                        # (and the equivalent for text_length/size_bytes)
+                        # double-counted on a retry (attempt 2 replays the
+                        # same staged chunks, all of which conflict-skip
+                        # above, so the correct increment is 0, not
+                        # len(chunks)/text_length/size_bytes again).
+                        #
+                        # `inserted_chunk_count` is the gate for all three
+                        # because the chunk insert's ACTUAL rowcount is the
+                        # only signal, not knowable before it runs, that
+                        # distinguishes a genuinely new flush from a replayed
+                        # retry -- text_length and size_bytes have no
+                        # row-level dedup key of their own, but on the one
+                        # caller that uses append=True (ConversationMemory-
+                        # Workflow), `chunks` is derived from the very same
+                        # redacted-turn data that produces text_length/
+                        # size_bytes for that call (see chunk_conversation.py
+                        # and conversation_memory.py's flush step): the
+                        # workflow already returns before calling store at
+                        # all when a flush would yield zero chunks (empty
+                        # redacted_turns, or chunk_output.chunk_count == 0),
+                        # so `chunks` is never empty here while text_length/
+                        # size_bytes are non-zero. That makes
+                        # `inserted_chunk_count` a safe proxy for "this
+                        # call's payload is new" for text_length/size_bytes
+                        # too, not just chunk_count -- reusing it here (one
+                        # UPDATE, not three separate ones) keeps that
+                        # invariant explicit instead of inventing an
+                        # independent, unverifiable dedup signal for the
+                        # other two columns.
+                        #
+                        # Applied as its own statement, after the insert
+                        # above, because only the insert's actual rowcount
+                        # makes this idempotent; `insert_values`/`update_set`
+                        # below correspondingly never set an absolute value
+                        # for any of the three columns on append (see their
+                        # own comments), so this is the ONLY place append's
+                        # chunk_count/text_length are written -- and, for a
+                        # row that already existed before this call, the
+                        # ONLY place size_bytes is written too -- for both a
+                        # brand new document row and one already carrying
+                        # prior flushes' data.
+                        if inserted_chunk_count:
+                            session.execute(
+                                self.processed_documents.update()
+                                .where(self.processed_documents.c.id == doc_id)
+                                .values(
+                                    chunk_count=(
+                                        self.processed_documents.c.chunk_count
+                                        + inserted_chunk_count
+                                    ),
+                                    text_length=(
+                                        self.processed_documents.c.text_length + text_length
+                                    ),
+                                    # size_bytes is the one column of the
+                                    # three `insert_values` could NOT zero
+                                    # out above (chk_size_bytes CHECK forbids
+                                    # a 0 row even transiently) -- it already
+                                    # wrote this call's true message.size_bytes
+                                    # there when `row_was_inserted` (this call
+                                    # created the row from nothing), so
+                                    # growing it again here would double-count
+                                    # exactly the bug being fixed, just moved
+                                    # from "every retry" to "every document's
+                                    # first flush". Only add it when the row
+                                    # already existed (a later flush on top of
+                                    # prior ones, where `update_set` above
+                                    # deliberately left size_bytes untouched).
+                                    size_bytes=(
+                                        self.processed_documents.c.size_bytes
+                                        if row_was_inserted
+                                        else self.processed_documents.c.size_bytes
+                                        + message.size_bytes
+                                    ),
+                                )
+                            )
 
                 logger.info(
                     "Stored document in PostgreSQL",
@@ -991,6 +1498,37 @@ class DatabaseService:
                 )
                 raise
 
+    async def get_document_chunk_count(self, document_id: str) -> int:
+        """Return the current `chunk_count` for `document_id`, or 0 if the
+        document has no row yet (#306).
+
+        Used by `chunk_conversation` to compute the GLOBAL, continuing
+        `chunk_index` offset for the next flush's chunks BEFORE any chunk is
+        produced -- see that activity's module docstring ("Chunk indexing
+        (append mode)") for why the read must happen there, once, rather than
+        being recomputed independently inside `store_in_postgresql`/
+        `store_in_weaviate` (which would race under `asyncio.gather`).
+
+        Deliberately reads the denormalized `chunk_count` counter column
+        (already the source of truth `store_processed_document`'s `append`
+        path increments) rather than `SELECT MAX(chunk_index) FROM
+        document_chunks` -- one indexed point lookup instead of a per-call
+        table scan, and the two can never disagree because `append` is the
+        only writer of both.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            row = session.execute(
+                select(self.processed_documents.c.chunk_count).where(
+                    self.processed_documents.c.document_id == document_id
+                )
+            ).first()
+            if row is None or row[0] is None:
+                return 0
+            return int(row[0])
+
     async def create_pending_document(
         self,
         *,
@@ -1007,6 +1545,7 @@ class DatabaseService:
         workflow_start_time: datetime,
         storage_bucket: str | None = None,
         storage_url: str | None = None,
+        uploaded_by: str | None = None,
     ) -> bool:
         """Create a minimal 'processing' processed_documents row up front (#10)
         AND claim the fencing token for this workflow run (#110).
@@ -1056,6 +1595,7 @@ class DatabaseService:
                     document_id=document_id,
                     workspace_id=workspace_id,
                     user_id=user_id,
+                    uploaded_by=uploaded_by,
                     filename=filename,
                     original_filename=original_filename,
                     content_type=content_type,
@@ -1248,27 +1788,52 @@ class DatabaseService:
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        """Get documents for a tenant, optionally filtered by workspace.
+        """Get documents for a tenant, optionally narrowed to one workspace.
 
         Args:
-            tenant_id: The tenant identifier
-            workspace_id: Optional workspace filter
+            tenant_id: The tenant identifier. Every row returned is scoped
+                to this tenant regardless of ``workspace_id`` below -- this
+                is the actual tenant boundary for this method.
+            workspace_id: Optional workspace filter that narrows *within*
+                ``tenant_id``'s already-applied scope (#212, follow-up to
+                #175/#177). ``None`` is a deliberate, safe opt-out of the
+                extra narrowing -- e.g. "every document this tenant owns,
+                across all of its workspaces" -- and is checked with
+                ``is not None`` (not truthiness) so it is never confused
+                with ``""``. ``""`` is never a legitimate "all workspaces"
+                spelling (that's what omitting the argument/``None`` is
+                for); passing it raises rather than being silently treated
+                the same as ``None``, which is what a bare
+                ``if workspace_id:`` guard used to do -- indistinguishable
+                from "not provided" and a cross-workspace-within-tenant
+                widening bug in waiting.
             status: Optional status filter
             limit: Max documents to return
             offset: Offset for pagination
 
         Returns:
-            List of document records
+            List of document records, all belonging to tenant_id.
+
+        Raises:
+            ValueError: if ``workspace_id`` is provided but blank or
+                whitespace-only.
         """
         if not self.engine:
             raise RuntimeError("Database not connected")
+
+        if workspace_id is not None and not workspace_id.strip():
+            raise ValueError(
+                "get_documents_by_tenant's workspace_id, when provided, must "
+                "be non-blank -- pass None to omit the workspace filter "
+                "entirely, not an empty string (#212)."
+            )
 
         with self.get_session() as session:
             query = self.processed_documents.select().where(
                 self.processed_documents.c.tenant_id == tenant_id
             )
 
-            if workspace_id:
+            if workspace_id is not None:
                 query = query.where(self.processed_documents.c.workspace_id == workspace_id)
 
             if status:
@@ -1281,6 +1846,134 @@ class DatabaseService:
             ).fetchall()
 
             return [dict(row._mapping) for row in results]
+
+    async def chunk_index_exists(self, document_id: str, chunk_index: int) -> bool:
+        """Check whether a chunk row exists at ``chunk_index`` (#133 follow-up).
+
+        Chunks created via the public-api chunk CRUD endpoints can leave
+        gaps (hard-delete, no sibling re-index) or push ``chunk_count``
+        below ``max(chunk_index)``, so ``chunk_index < chunk_count`` is no
+        longer a reliable existence proxy in either direction. This is the
+        real check.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            row = session.execute(
+                select(self.document_chunks.c.id)
+                .where(
+                    self.document_chunks.c.document_id == document_id,
+                    self.document_chunks.c.chunk_index == chunk_index,
+                )
+                .limit(1)
+            ).first()
+            return row is not None
+
+    async def get_chunk_for_reuse(
+        self, document_id: str, chunk_index: int
+    ) -> dict[str, Any] | None:
+        """Look up a chunk's identity for reuse bookkeeping (inherent#394).
+
+        Called with the (document_id, chunk_index) of a candidate SOURCE
+        chunk a reuse-detection near-object query just matched, to resolve
+        it to the Postgres row ``record_chunk_reuse`` needs to update.
+        Returns ``None`` when no such row exists (e.g. the matched Weaviate
+        object is stale relative to Postgres -- best-effort, the caller
+        simply skips it).
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            row = session.execute(
+                select(
+                    self.document_chunks.c.id,
+                    self.document_chunks.c.reuse_count,
+                ).where(
+                    self.document_chunks.c.document_id == document_id,
+                    self.document_chunks.c.chunk_index == chunk_index,
+                )
+            ).first()
+            if row is None:
+                return None
+            return {"id": row[0], "reuse_count": row[1]}
+
+    async def record_chunk_reuse(
+        self,
+        *,
+        source_chunk_id: int,
+        reusing_document_id: str,
+        reusing_chunk_content_hash: str,
+        workspace_id: str,
+        similarity: float,
+    ) -> int | None:
+        """Idempotently record one reuse event and bump reuse_count (inherent#394).
+
+        Dedupe key: ``(source_chunk_id, reusing_document_id,
+        reusing_chunk_content_hash)`` -- see migration 024's docstring. A
+        second call with the SAME triple (e.g. re-ingesting an unchanged
+        document) hits ``ON CONFLICT DO NOTHING``: no new event row, no
+        double increment, and this returns ``None`` so the caller knows to
+        skip re-patching Weaviate too. A genuinely NEW triple (first time
+        this source chunk is reused by this document at this content, or a
+        previously-reused chunk edited to a new content_hash) inserts a row
+        and atomically increments ``document_chunks.reuse_count`` in the
+        same call, returning the chunk's new count.
+
+        The increment (``reuse_count = reuse_count + 1``) happens in SQL, on
+        the SAME row the just-inserted event references, so two concurrent
+        reuse detections for two different reusing documents both land
+        correctly instead of racing a read-modify-write in Python.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            insert_result = session.execute(
+                pg_insert(self.chunk_reuse_events)
+                .values(
+                    source_chunk_id=source_chunk_id,
+                    reusing_document_id=reusing_document_id,
+                    reusing_chunk_content_hash=reusing_chunk_content_hash,
+                    workspace_id=workspace_id,
+                    similarity=similarity,
+                )
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        "source_chunk_id",
+                        "reusing_document_id",
+                        "reusing_chunk_content_hash",
+                    ]
+                )
+            )
+            if (insert_result.rowcount or 0) == 0:
+                # Already recorded for this exact (source, reusing document,
+                # content) triple -- idempotent no-op, matching #394's
+                # "re-ingesting the same unchanged document must not
+                # double-count" requirement.
+                return None
+
+            now = datetime.now(UTC)
+            update_result = session.execute(
+                self.document_chunks.update()
+                .where(self.document_chunks.c.id == source_chunk_id)
+                .values(
+                    reuse_count=self.document_chunks.c.reuse_count + 1,
+                    last_reused_at=now,
+                )
+                .returning(self.document_chunks.c.reuse_count)
+            )
+            row = update_result.first()
+            new_count = int(row[0]) if row is not None else None
+            logger.info(
+                "Recorded chunk reuse",
+                source_chunk_id=source_chunk_id,
+                reusing_document_id=reusing_document_id,
+                workspace_id=workspace_id,
+                new_reuse_count=new_count,
+            )
+            return new_count
 
     async def get_document_chunks(
         self,
@@ -1431,17 +2124,349 @@ class DatabaseService:
 
             return int(count)  # type: ignore[arg-type]
 
-    async def get_processing_stats(self, workspace_id: str | None = None) -> dict[str, Any]:
-        """Get processing statistics."""
+    # =========================================================================
+    # Workspace Purge (inherent#395)
+    #
+    # Everything below supports the operator-triggered PurgeWorkspaceWorkflow:
+    # the purge-state gate, deletes for the per-workspace tables that
+    # `delete_workspace_data`/`delete_workspace_documents` above do NOT
+    # touch (they only ever covered processed_documents + its cascaded
+    # document_chunks), a residue count for the verification report, and the
+    # durable receipt. Every delete is a plain `WHERE workspace_id = ...`
+    # statement, so re-running it after it already deleted everything just
+    # deletes zero rows -- idempotent by construction, no extra bookkeeping
+    # needed.
+    # =========================================================================
+
+    async def set_workspace_purge_status(self, workspace_id: str, status: str) -> None:
+        """Upsert this workspace's purge marker (idempotent: same status twice is a no-op write).
+
+        Args:
+            workspace_id: The workspace being purged.
+            status: 'purging' (blocks new ingest, purge in progress) or
+                'purged' (terminal -- purge completed and verified).
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        if status not in ("purging", "purged"):
+            raise ValueError(f"Invalid purge status: {status!r}")
+
+        with self.get_session() as session:
+            stmt = pg_insert(self.workspace_purge_state).values(
+                workspace_id=workspace_id,
+                status=status,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["workspace_id"],
+                set_={"status": status, "updated_at": func.now()},
+            )
+            session.execute(stmt)
+
+        logger.info("Set workspace purge status", workspace_id=workspace_id, status=status)
+
+    async def get_workspace_purge_status(self, workspace_id: str) -> str | None:
+        """Return this workspace's purge status, or None if it has never been purged."""
         if not self.engine:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
-            where_clause = ""
-            params = {}
-            if workspace_id:
-                where_clause = "WHERE workspace_id = :workspace_id"
-                params["workspace_id"] = workspace_id
+            row = session.execute(
+                select(self.workspace_purge_state.c.status).where(
+                    self.workspace_purge_state.c.workspace_id == workspace_id
+                )
+            ).first()
+            return row[0] if row else None
+
+    async def get_in_flight_document_ids(self, workspace_id: str) -> list[str]:
+        """Document ids in this workspace still mid-ingestion (pending/processing).
+
+        Used by the purge workflow to cancel the corresponding Temporal
+        ingestion workflows (workflow id ``f"ingest-{document_id}"``) before
+        deleting any data, so a slow in-flight run can't write a document
+        back in after the purge has already counted it as gone.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            rows = session.execute(
+                select(self.processed_documents.c.document_id).where(
+                    self.processed_documents.c.workspace_id == workspace_id,
+                    self.processed_documents.c.status.in_(
+                        [DocumentStatus.PENDING.value, DocumentStatus.PROCESSING.value]
+                    ),
+                )
+            ).all()
+            return [r[0] for r in rows]
+
+    async def delete_workspace_side_tables(self, workspace_id: str) -> dict[str, int]:
+        """Delete the per-workspace Postgres rows outside processed_documents/chunks.
+
+        These tables have no FK cascade from processed_documents (unlike
+        document_chunks), so `delete_workspace_data` never touched them:
+        dead_letter_jobs, ingestion_events, redaction_audit, and the
+        workspace_stats_ledger idempotency ledger. Returns the count deleted
+        per table.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        deleted: dict[str, int] = {}
+        with self.get_session() as session:
+            for table in (
+                self.dead_letter_jobs,
+                self.ingestion_events,
+                self.redaction_audit,
+                self.workspace_stats_ledger,
+            ):
+                result = session.execute(table.delete().where(table.c.workspace_id == workspace_id))
+                deleted[table.name] = int(result.rowcount)  # type: ignore[arg-type]
+
+        logger.info("Deleted workspace side tables", workspace_id=workspace_id, **deleted)
+        return deleted
+
+    # eval_query_events/eval_feedback/eval_cases/eval_runs (eval_run_results
+    # cascades from eval_runs) are owned/written by inh-public-api-svc's
+    # eval_capture.py, but they live in this SAME Postgres database (see
+    # migration 015's own comment: "Workspace deletion must delete eval rows
+    # by workspace_id, app-level, like the other per-workspace tables").
+    # There is no SQLAlchemy Table object for them here (nothing in
+    # inh-ingestion-svc reads/writes eval rows outside this purge), so these
+    # are plain `text()` deletes by table name rather than duplicating
+    # public-api's ORM models into this service.
+    _EVAL_TABLES = ("eval_query_events", "eval_feedback", "eval_cases", "eval_runs")
+
+    async def delete_workspace_eval_data(self, workspace_id: str) -> dict[str, int]:
+        """Delete this workspace's rows from the (public-api-owned) eval tables."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        deleted: dict[str, int] = {}
+        with self.get_session() as session:
+            for table_name in self._EVAL_TABLES:
+                result = session.execute(
+                    # table_name comes only from the _EVAL_TABLES allowlist and
+                    # workspace_id is bound, so nothing untrusted is interpolated.
+                    text(
+                        f"DELETE FROM {table_name} WHERE workspace_id = :workspace_id"  # nosec B608
+                    ),  # noqa: S608
+                    {"workspace_id": workspace_id},
+                )
+                deleted[table_name] = int(result.rowcount)  # type: ignore[arg-type]
+
+        logger.info("Deleted workspace eval data", workspace_id=workspace_id, **deleted)
+        return deleted
+
+    async def revoke_workspace_api_keys(self, workspace_id: str) -> int:
+        """Revoke (not delete) every active API key scoped to this workspace.
+
+        Purge REVOKES rather than deletes keys: a revoked key still lets an
+        operator see who had access to a now-purged workspace and when it
+        was cut off (audit value), and `verify_api_key`/key lookups already
+        treat status != 'active' as unusable, so revoking is sufficient to
+        stop all further use. Returns the number of keys revoked.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            result = session.execute(
+                self.api_keys.update()
+                .where(
+                    self.api_keys.c.workspace_id == workspace_id,
+                    self.api_keys.c.status == "active",
+                )
+                .values(status="revoked", updated_at=func.now())
+            )
+            count = int(result.rowcount)  # type: ignore[arg-type]
+
+        logger.info("Revoked workspace API keys", workspace_id=workspace_id, count=count)
+        return count
+
+    async def count_workspace_residue(self, workspace_id: str) -> dict[str, int]:
+        """Count remaining rows per Postgres store for this workspace.
+
+        Zero everywhere means Postgres holds nothing left for this
+        workspace. Used both BEFORE a purge (the receipt's `counts_before`)
+        and AFTER (`counts_after` / the verification report).
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        counts: dict[str, int] = {}
+        with self.get_session() as session:
+            for table in (
+                self.workspace_metadata,
+                self.processed_documents,
+                self.document_chunks,
+                self.dead_letter_jobs,
+                self.ingestion_events,
+                self.redaction_audit,
+                self.workspace_stats_ledger,
+            ):
+                counts[table.name] = int(
+                    session.execute(
+                        select(func.count())
+                        .select_from(table)
+                        .where(table.c.workspace_id == workspace_id)
+                    ).scalar_one()
+                )
+
+            counts["api_keys_active"] = int(
+                session.execute(
+                    select(func.count())
+                    .select_from(self.api_keys)
+                    .where(
+                        self.api_keys.c.workspace_id == workspace_id,
+                        self.api_keys.c.status == "active",
+                    )
+                ).scalar_one()
+            )
+
+            for table_name in self._EVAL_TABLES:
+                counts[table_name] = int(
+                    session.execute(
+                        # Allowlisted table_name, bound workspace_id (see above).
+                        text(
+                            f"SELECT COUNT(*) FROM {table_name} WHERE workspace_id = :workspace_id"  # nosec B608
+                        ),  # noqa: S608
+                        {"workspace_id": workspace_id},
+                    ).scalar_one()
+                )
+
+        return counts
+
+    async def record_purge_receipt(
+        self,
+        purge_workflow_id: str,
+        workspace_id: str,
+        operator: str,
+        retain_audit_logs: bool,
+        counts_before: dict[str, int],
+        counts_after: dict[str, int],
+        verified: bool,
+    ) -> None:
+        """Upsert the durable purge receipt for one purge run (idempotent by purge_workflow_id).
+
+        Content-free by construction: every value here is either an
+        identifier/flag or a per-store integer count, never document text.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            stmt = pg_insert(self.workspace_purge_receipts).values(
+                purge_workflow_id=purge_workflow_id,
+                workspace_id=workspace_id,
+                operator=operator,
+                retain_audit_logs=retain_audit_logs,
+                counts_before=counts_before,
+                counts_after=counts_after,
+                verified=verified,
+                completed_at=func.now(),
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["purge_workflow_id"],
+                set_={
+                    "counts_before": counts_before,
+                    "counts_after": counts_after,
+                    "verified": verified,
+                    "completed_at": func.now(),
+                },
+            )
+            session.execute(stmt)
+
+        logger.info(
+            "Recorded workspace purge receipt",
+            purge_workflow_id=purge_workflow_id,
+            workspace_id=workspace_id,
+            verified=verified,
+        )
+
+    async def get_purge_receipt(self, workspace_id: str) -> dict[str, Any] | None:
+        """Return the most recent purge receipt for a workspace, or None."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            row = (
+                session.execute(
+                    select(self.workspace_purge_receipts)
+                    .where(self.workspace_purge_receipts.c.workspace_id == workspace_id)
+                    .order_by(self.workspace_purge_receipts.c.created_at.desc())
+                    .limit(1)
+                )
+                .mappings()
+                .first()
+            )
+            return dict(row) if row else None
+
+    async def get_purge_receipt_by_workflow_id(
+        self, purge_workflow_id: str
+    ) -> dict[str, Any] | None:
+        """Return the purge receipt for a specific purge workflow run, or None."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            row = (
+                session.execute(
+                    select(self.workspace_purge_receipts).where(
+                        self.workspace_purge_receipts.c.purge_workflow_id == purge_workflow_id
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            return dict(row) if row else None
+
+    async def get_processing_stats(self, workspace_id: str) -> dict[str, Any]:
+        """Get processing statistics, always scoped to a workspace.
+
+        Args:
+            workspace_id: REQUIRED workspace scope (#212, follow-up to
+                #175/#177). Unlike ``get_documents_by_tenant``, this query
+                has no other scoping column (no ``tenant_id`` filter is
+                ever applied here) -- so a falsy value wouldn't just widen
+                the result, it would return GLOBAL aggregate counts across
+                every tenant and workspace in one call. These are
+                aggregates, not raw rows, but "every customer's document
+                counts in one response" is still cross-tenant data this
+                method has no legitimate caller for today (``grep -rn
+                "get_processing_stats(" src/`` finds none -- only tests,
+                all of which already pass a workspace_id). It is now
+                mandatory and a falsy value RAISES rather than silently
+                falling back to the unfiltered/global query, matching the
+                ``if workspace_id:`` fail-open shape #177 already fixed on
+                ``get_dead_letter_jobs``. A future "global admin stats"
+                endpoint should add its own explicitly-named method (or an
+                explicit ``workspace_id: Literal[None]`` opt-in) rather
+                than reintroduce "falsy means unscoped" here.
+
+        Returns:
+            Aggregate stats dict, scoped to workspace_id.
+
+        Raises:
+            ValueError: if ``workspace_id`` is falsy (``""`` or
+                whitespace-only).
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        if not workspace_id or not workspace_id.strip():
+            raise ValueError(
+                "get_processing_stats requires a non-blank workspace_id -- "
+                "returning global processing stats across every workspace "
+                "is not a supported operation of this method (#212)."
+            )
+
+        with self.get_session() as session:
+            # `where_clause` is a single in-code string literal -- never a
+            # caller value -- and the workspace_id itself is a bound parameter,
+            # so the f-string below interpolates no untrusted input.
+            where_clause = "WHERE workspace_id = :workspace_id"
+            params = {"workspace_id": workspace_id}
 
             stats_query = text(
                 f"""
@@ -1456,7 +2481,7 @@ class DatabaseService:
                     SUM(size_bytes) as total_size_bytes
                 FROM processed_documents
                 {where_clause}
-            """
+            """  # nosec B608 -- where_clause is a literal; see comment above
             )
 
             result = session.execute(stats_query, params).fetchone()
@@ -1529,6 +2554,7 @@ class DatabaseService:
         original_message: dict,
         error_message: str,
         error_type: str,
+        dedup_key: str = "",
     ) -> int:
         """Insert a failed ingestion job into the dead-letter table.
 
@@ -1540,6 +2566,15 @@ class DatabaseService:
             original_message: The full original MQ message dict
             error_message: The final error message
             error_type: Classification of the error (e.g. 'extraction_failed')
+            dedup_key: Disambiguates multiple dead-letter rows within the
+                same (document_id, workflow_run_id) pair (#363) -- callers
+                with at most one dead-letter per run (the historical case,
+                e.g. DocumentIngestionWorkflow) leave this at the default
+                '' and get identical dedup behavior to before this
+                parameter existed; ConversationMemoryWorkflow passes a
+                per-batch value (stable across retries of the SAME failed
+                flush, distinct across different flushes) since one run can
+                dead-letter more than once. See migration 021.
 
         Returns:
             The dead-letter job id
@@ -1549,11 +2584,14 @@ class DatabaseService:
 
         with self.get_session() as session:
             now = datetime.now(UTC)
-            # Upsert-do-nothing on (document_id, workflow_run_id): a record-retry
-            # (insert commits then loses its ack) must not create a duplicate
-            # dead-letter row, which the retry API could otherwise re-ingest twice
-            # (#24). NULL workflow_run_id rows are distinct in Postgres, so
-            # pre-workflow failures aren't deduped (correct — no run to key on).
+            # Upsert-do-nothing on (document_id, workflow_run_id, dedup_key):
+            # a record-retry (insert commits then loses its ack) must not
+            # create a duplicate dead-letter row, which the retry API could
+            # otherwise re-ingest twice (#24). NULL workflow_run_id rows are
+            # distinct in Postgres, so pre-workflow failures aren't deduped
+            # (correct — no run to key on). dedup_key (#363) is what lets a
+            # long-lived run dead-letter MULTIPLE distinct batches instead of
+            # every batch after the first silently colliding with it.
             result = session.execute(
                 pg_insert(self.dead_letter_jobs)
                 .values(
@@ -1564,12 +2602,15 @@ class DatabaseService:
                     original_message=original_message,
                     error_message=error_message,
                     error_type=error_type,
+                    dedup_key=dedup_key,
                     retry_count=0,
                     status="pending",
                     created_at=now,
                     updated_at=now,
                 )
-                .on_conflict_do_nothing(index_elements=["document_id", "workflow_run_id"])
+                .on_conflict_do_nothing(
+                    index_elements=["document_id", "workflow_run_id", "dedup_key"]
+                )
                 .returning(self.dead_letter_jobs.c.id)
             )
             job_id = result.scalar_one_or_none()
@@ -1581,6 +2622,7 @@ class DatabaseService:
                     .where(
                         self.dead_letter_jobs.c.document_id == document_id,
                         self.dead_letter_jobs.c.workflow_run_id == workflow_run_id,
+                        self.dead_letter_jobs.c.dedup_key == dedup_key,
                     )
                     .limit(1)
                 ).scalar_one_or_none()
@@ -1715,6 +2757,72 @@ class DatabaseService:
             )
             return bool(result.rowcount > 0)  # type: ignore[return-value]
 
+    async def resolve_dead_letter_jobs_for_document(self, document_id: str) -> int:
+        """Mark a document's outstanding dead-letter rows resolved (#249, #287).
+
+        Before this method existed, NOTHING ever wrote status='resolved':
+        ``update_dead_letter_status`` had exactly two call sites (the retry
+        route resetting to 'pending' on a re-trigger failure, and the abandon
+        route), so a job whose retry fully succeeded sat at status='retrying'
+        forever -- indistinguishable from a retry still in flight or one that
+        silently failed.
+
+        Keyed on ``document_id`` (not the dead-letter job id): a successful
+        ingestion of document X genuinely resolves X's outstanding
+        dead-letter rows, and this avoids threading a job id through the
+        re-published message payload (the retry route re-publishes the
+        original upload-event message, which has no room for it).
+
+        Covers BOTH unresolved statuses (see
+        ``DEAD_LETTER_UNRESOLVED_STATUSES``):
+
+        * ``'retrying'`` -- the #249 case: a retry that has now succeeded.
+        * ``'pending'`` -- the #287 case: a failure nobody ever pressed Retry
+          on, superseded by a later successful run of the same document.
+          #249 scoped this out on the theory that a 'pending' row means
+          "never retried, so still outstanding", but that reasoning does not
+          survive the document actually reaching 'processed'. Two things
+          made the omission bite. First, ``GET /dead-letter`` defaults to
+          ``status='pending'``, so the rows the DEFAULT listing shows were
+          exactly the ones nothing ever resolved -- a document repaired by
+          re-upload still read as broken forever. Second, ``document_id`` is
+          STABLE across a corrective re-upload: ``document_intake`` reuses
+          the existing id on a (workspace, filename) match even when the
+          bytes changed (the #60 reindex-on-edit path), so the repaired run
+          lands on the same id as the failed one. Pressing Retry on the
+          stale row then re-published the OLD payload over the now-healthy
+          document; ``supersede_running=False`` does not help, because by
+          then nothing is in flight. Resolving the row makes the retry
+          route's own 409 guard (which admits only 'pending'/'retrying')
+          reject that replay.
+
+        A plain "set every row for this document_id to resolved" would go
+        too far in the other direction -- it would also flip 'abandoned'
+        rows. The WHERE clause is the whole point of this method existing as
+        scoped SQL rather than a bare ``update_dead_letter_status`` call.
+
+        Args:
+            document_id: The document identifier whose dead-letter rows to
+                resolve.
+
+        Returns:
+            Number of dead-letter rows updated (0 if none were outstanding).
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            now = datetime.now(UTC)
+            result = session.execute(
+                self.dead_letter_jobs.update()
+                .where(
+                    self.dead_letter_jobs.c.document_id == document_id,
+                    self.dead_letter_jobs.c.status.in_(self.DEAD_LETTER_UNRESOLVED_STATUSES),
+                )
+                .values(status="resolved", resolved_at=now, updated_at=now)
+            )
+            return int(result.rowcount)  # type: ignore[return-value]
+
     async def increment_dead_letter_retry(self, job_id: int) -> bool:
         """Increment the retry count and set status to 'retrying'.
 
@@ -1840,3 +2948,74 @@ class DatabaseService:
             ).fetchall()
 
             return [dict(row._mapping) for row in results]
+
+    async def record_redaction_failure(
+        self,
+        turn_id: str,
+        detector: str,
+        error_type: str,
+        error_message: str | None,
+        workflow_run_id: str | None = None,
+        workspace_id: str | None = None,
+        document_id: str | None = None,
+    ) -> int:
+        """Insert a redaction_audit row for a turn dropped by redact_turns (#307).
+
+        Called from src/temporal/activities/redact.py exactly once per
+        dropped turn -- never on success, only when that turn's own
+        redaction pass raised. Deliberately accepts no raw text parameter at
+        all: there is no argument this method could pass through into
+        ``error_message`` other than the caller-supplied exception's own
+        message, so a caller cannot accidentally widen this into a second
+        place a leaked credential ends up (see redact.py's module docstring
+        and migration 019's comment on the table itself).
+
+        Best-effort like ``record_ingestion_event``/``add_dead_letter_job``:
+        raises RuntimeError only when the database isn't connected at all
+        (a genuine setup bug); a normal insert failure propagates to the
+        caller, which -- per #307's "non-retryable" contract -- must not
+        turn that into a reason to retry the whole redact_turns activity.
+
+        Args:
+            turn_id: the dropped turn's identifier (never its text).
+            detector: which named detector raised (e.g. 'jwt', 'custom').
+            error_type: the exception's class name (e.g. 'ValueError').
+            error_message: str(exception) -- expected to describe the
+                failure, not quote the input; callers must not construct
+                exception messages that embed raw turn text.
+            workflow_run_id / workspace_id / document_id: optional batch
+                context for later lookups, same shape as ingestion_events.
+
+        Returns:
+            The redaction_audit row id.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            result = session.execute(
+                self.redaction_audit.insert()
+                .values(
+                    turn_id=turn_id,
+                    workflow_run_id=workflow_run_id,
+                    workspace_id=workspace_id,
+                    document_id=document_id,
+                    detector=detector,
+                    error_type=error_type,
+                    error_message=error_message,
+                )
+                .returning(self.redaction_audit.c.id)
+            )
+            audit_id: int = result.scalar_one()  # type: ignore[assignment]
+
+            logger.warning(
+                "Recorded redaction failure -- turn dropped",
+                audit_id=audit_id,
+                turn_id=turn_id,
+                detector=detector,
+                error_type=error_type,
+                # Deliberately no error_message/text in the structured log
+                # fields here -- see redact.py's module docstring: logging is
+                # the leak vector unit tests forget.
+            )
+            return audit_id
