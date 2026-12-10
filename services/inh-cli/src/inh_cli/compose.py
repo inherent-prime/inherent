@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
+from collections import deque
 from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -14,6 +16,20 @@ from inh_cli.config import home
 
 COMPOSE_PROJECT = "inherent"
 DOCKER_INSTALL_URL = "https://docs.docker.com/get-docker/"
+
+# Compose can report a missing image by digest without naming the requested tag.
+_MISSING_IMAGE_MARKERS = (
+    "manifest unknown",
+    "not found: manifest",
+    "manifest for",
+    "pull access denied",
+    "denied",
+)
+
+
+def missing_image_marker(message: str) -> str | None:
+    text = message.lower()
+    return next((marker for marker in _MISSING_IMAGE_MARKERS if marker in text), None)
 
 
 def bundled_compose_path() -> Path:
@@ -101,27 +117,64 @@ def run_compose(
     env: Mapping[str, str] | None = None,
     capture: bool = True,
     check: bool = True,
+    stream: bool = False,
+    redact: Sequence[str] = (),
 ) -> subprocess.CompletedProcess[str]:
-    """Run one compose command against the bundled file."""
+    """Run Compose, optionally streaming both child streams to stderr."""
 
     argv = compose_argv(*args, env_file=env_file)
     child_env = os.environ.copy()
     if env:
         child_env.update(env)
     try:
-        result = subprocess.run(
-            argv,
-            env=child_env,
-            text=True,
-            capture_output=capture,
-            check=False,
-        )
+        if stream:
+            child_env.update(COMPOSE_ANSI="never", COMPOSE_PROGRESS="plain")
+            result = _stream_compose(argv, child_env, tuple(secret for secret in redact if secret))
+        else:
+            result = subprocess.run(
+                argv,
+                env=child_env,
+                text=True,
+                capture_output=capture,
+                check=False,
+            )
     except FileNotFoundError as error:
         raise _missing_docker() from error
     if check and result.returncode != 0:
-        stderr = (result.stderr or result.stdout or "").strip()
+        stderr = "" if stream else (result.stderr or result.stdout or "").strip()
         raise ClientError(stderr or f"docker compose {' '.join(args)} failed")
     return result
+
+
+def _stream_compose(
+    argv: list[str], env: dict[str, str], redact: Sequence[str]
+) -> subprocess.CompletedProcess[str]:
+    tail: deque[str] = deque(maxlen=32)
+    marker = None
+    with subprocess.Popen(
+        argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+    ) as child:
+        assert child.stdout is not None
+        try:
+            for line in child.stdout:
+                for secret in redact:
+                    line = line.replace(secret, "<redacted>")
+                sys.stderr.write(line)
+                sys.stderr.flush()
+                # Keep the first registry clue even after subsequent progress fills the tail.
+                marker = marker or missing_image_marker(line)
+                tail.append(line[-2048:])
+            code = child.wait()
+        except BaseException:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            raise
+    diagnostics = (f"{marker}\n" if marker else "") + "".join(tail)
+    return subprocess.CompletedProcess(argv, code, stderr=diagnostics)
 
 
 def parse_compose_ps(payload: str) -> list[dict[str, Any]]:

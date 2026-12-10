@@ -56,8 +56,11 @@ docker compose -p inherent -f <bundled docker-compose.release.yml> \
   --env-file ~/.inherent/compose.env up -d --wait
 ```
 
-and checks `GET /v1/whoami`. Service counts come from
-`docker compose ps --format json`, not a hardcoded total. Use
+During detached startup, `up` prints a startup notice to stderr and streams
+Compose progress there as it arrives, including downloads when images are
+missing. After Compose reports readiness, `up` checks `GET /v1/whoami`, saves
+the local CLI config, and prints the readiness banner to stdout. Service
+counts come from `docker compose ps --format json`. Use
 `inherent up --registry localhost/inherent --engine-version X.Y.Z` when
 testing locally tagged service images.
 

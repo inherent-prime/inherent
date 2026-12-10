@@ -203,7 +203,26 @@ jobs:
           INHERENT_HOME: ${{ runner.temp }}/inherent-cli
         run: |
           CLI=.cli-e2e-venv/bin/inherent
-          "$CLI" up --engine-version "$CLI_VERSION" --registry localhost/inherent
+          up_stdout="$RUNNER_TEMP/inherent-up.stdout"
+          up_stderr="$RUNNER_TEMP/inherent-up.stderr"
+          up_status=0
+          "$CLI" up --engine-version "$CLI_VERSION" --registry localhost/inherent >"$up_stdout" 2>"$up_stderr" || up_status=$?
+          cat "$up_stderr" >&2
+          cat "$up_stdout"
+          if [ "$up_status" -ne 0 ]; then exit "$up_status"; fi
+
+          python - "$up_stdout" "$up_stderr" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          stdout, stderr = (Path(path).read_text() for path in sys.argv[1:])
+          starting = "Starting stack (pulling missing images if needed)…"
+          lifecycle = r"^\s*Container inherent-\S+\s+(?:Started|Running|Healthy)\s*$"
+          assert starting in stderr and starting not in stdout
+          assert re.search(lifecycle, stderr, re.MULTILINE), "Compose lifecycle output missing"
+          assert not re.search(lifecycle, stdout, re.MULTILINE)
+          assert "✓ Stack healthy" in stdout and "✓ Stack healthy" not in stderr
+          PY
           "$CLI" status --json | python -c 'import json, sys; assert all(item["state"] == "running" or item["state"] == "exited" for item in json.load(sys.stdin)["services"])'
           upload=$("$CLI" docs upload README.md)
           export DOC_ID=${upload##* → }
