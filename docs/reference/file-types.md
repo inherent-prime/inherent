@@ -61,7 +61,7 @@ type (`prose`, `tabular`, `structured`, `media`).
 **Extra required**: a pyproject optional-dependency group that must be
 installed for extraction to produce real text instead of degrading. Today
 image/png uses `ocr` (`pytesseract` + Pillow, plus the `tesseract` system
-binary) and audio (`audio/mpeg`, `audio/wav`, `audio/mp4` / `audio/x-m4a`)
+binary) and audio (`audio/mpeg` / `audio/mp3`, `audio/wav` / `audio/x-wav`, `audio/mp4` / `audio/x-m4a`)
 uses `asr` (`faster-whisper`, opt-in, see #128): without the matching
 extra, extraction falls back to a placeholder string instead of failing the
 upload.
@@ -138,7 +138,7 @@ A content type reaching the ingestion extractor with no registry entry (or a
 registry entry whose extractor isn't wired up) fails the document with a
 clear `error_message` — there is no default "decode it as text and hope"
 fallback. A format whose extraction needs an optional dependency that isn't
-installed (currently only PNG OCR, via the `ocr` extra) degrades to a
+installed (PNG OCR via the `ocr` extra, audio via the `asr` extra) degrades to a
 placeholder instead of failing, per that format's `degradation` setting.
 
 **Legacy formats.** Legacy `application/msword` (.doc) and Outlook

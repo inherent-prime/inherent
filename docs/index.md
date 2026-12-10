@@ -46,8 +46,7 @@ Use `make quickstart` when contributing from a checkout.
 
 ## How it works
 
-Two services, standard components (FastAPI, PostgreSQL, Weaviate, 
-Temporal,
+Two services, standard components (FastAPI, PostgreSQL, Weaviate, Temporal,
 Valkey, S3-compatible storage, Hugging Face TEI):
 
 - **`inh-ingestion-svc`** owns document processing: consumes upload events,
