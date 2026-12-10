@@ -18,7 +18,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Changed
 
-- `inherent up` streams Compose download and startup progress to stderr during detached startup. (#426)
+- `inherent up` streams Compose download and startup progress to stderr during detached startup. (#427, #426)
 - DOCX/PDF extraction now preserves document structure instead of flattening it: DOCX walks paragraphs and tables in document order, keeps each heading on its own line, resolves automatic outline/list numbering (decimal, letter, roman, bullet) inline, and renders tables as markdown tables; PDF extraction keeps per-page line breaks intact and conservatively rejoins line-wrap hyphenation. (#389)
 
 ### Fixed
