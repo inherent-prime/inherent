@@ -38,6 +38,10 @@ def main() -> int:
         print(f"error: {DOC_PATH} does not exist", file=sys.stderr)
         return 1
 
+    # Always UTF-8: the doc (and the em-dash column filler from
+    # render_markdown_table) is UTF-8. Bare read_text()/write_text() on
+    # Windows defaults to the locale encoding (cp1252) and corrupts the
+    # generated table.
     text = DOC_PATH.read_text(encoding="utf-8")
     if BEGIN_MARKER not in text or END_MARKER not in text:
         print(
