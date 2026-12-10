@@ -14,7 +14,9 @@ services:
   inh-ingestion-svc:
     build:
       context: .
-      dockerfile: services/inh-ingestion-svc/Dockerfile.asr
+      dockerfile: services/inh-ingestion-svc/Dockerfile
+      args:
+        WITH_ASR: "1"
     environment:
       ASR_MODEL_SIZE: ${ASR_MODEL_SIZE:-base}
       ASR_DEVICE: ${ASR_DEVICE:-cpu}

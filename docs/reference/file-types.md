@@ -44,8 +44,8 @@ the build if this table and the registry ever disagree.
 | code | `.py`, `.js`, `.ts`, `.tsx`, `.jsx`, `.go`, `.java`, `.rs`, `.c`, `.h`, `.cpp`, `.cs`, `.rb`, `.php`, `.swift`, `.kt`, `.scala`, `.sh`, `.sql`, `.r`, `.lua` | `text/x-python`, `application/javascript`, `text/javascript`, `application/typescript`, `text/x-go`, `text/x-java-source`, `text/x-rustsrc`, `text/x-csrc`, `text/x-chdr`, `text/x-c++src`, `text/x-csharp`, `text/x-ruby`, `text/x-php`, `text/x-swift`, `text/x-kotlin`, `text/x-scala`, `application/x-sh`, `text/x-sh`, `application/sql`, `text/x-sql`, `text/x-r-source`, `text/x-lua` | rest + mcp | code | — |
 | srt | `.srt` | `application/x-subrip` | rest + mcp | prose | — |
 | vtt | `.vtt` | `text/vtt` | rest + mcp | prose | — |
-| mp3 | `.mp3` | `audio/mpeg` | rest | prose | `asr` |
-| wav | `.wav` | `audio/wav` | rest | prose | `asr` |
+| mp3 | `.mp3` | `audio/mpeg`, `audio/mp3` | rest | prose | `asr` |
+| wav | `.wav` | `audio/wav`, `audio/x-wav` | rest | prose | `asr` |
 | m4a | `.m4a` | `audio/mp4`, `audio/x-m4a` | rest | prose | `asr` |
 
 <!-- END GENERATED FILE TYPES TABLE -->
@@ -62,7 +62,7 @@ type (`prose`, `tabular`, `structured`, `media`).
 installed for extraction to produce real text instead of degrading. Today
 image/png uses `ocr` (`pytesseract` + Pillow, plus the `tesseract` system
 binary) and audio (`audio/mpeg`, `audio/wav`, `audio/mp4` / `audio/x-m4a`)
-uses `asr` (`faster-whisper`, opt-in ? see #128): without the matching
+uses `asr` (`faster-whisper`, opt-in, see #128): without the matching
 extra, extraction falls back to a placeholder string instead of failing the
 upload.
 

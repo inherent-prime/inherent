@@ -314,7 +314,7 @@ why `docker-compose.asr.yml` exists, extraction behavior, and guardrails.
 docker compose -f docker-compose.yml -f docker-compose.asr.yml up --build -d
 ```
 
-This rebuilds `inh-ingestion-svc` from `services/inh-ingestion-svc/Dockerfile.asr`
+This rebuilds `inh-ingestion-svc` with build arg `WITH_ASR=1`
 (OCR + `faster-whisper`) and mounts volume `asr_hf_cache` at
 `HF_HOME=/var/cache/huggingface`.
 

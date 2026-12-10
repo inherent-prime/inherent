@@ -22,12 +22,15 @@ TestFileTypeRegistryDispatch``), never a silent lossy decode:
   so, instead of a bare ``KeyError`` crashing the Temporal worker.
 """
 
+import asyncio
 import datetime
 import email
 import io
 import re
+import threading
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from typing import Any
 from urllib.parse import unquote
@@ -150,7 +153,14 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
     # persisted by the #122 upload-time extension fallback resolves the same
     # way here that it did at intake -- see `_resolve_extractor`.
     extractor = _resolve_extractor(content_type, input.original_filename)
-    text = extractor(content, input.original_filename)
+    # Extractors are synchronous and CPU-bound; running one on the event loop
+    # stalls health checks and every other activity (#128).
+    if extractor is EXTRACTORS["audio_asr"]:
+        text = await asyncio.get_running_loop().run_in_executor(
+            _asr_executor, extractor, content, input.original_filename
+        )
+    else:
+        text = await asyncio.to_thread(extractor, content, input.original_filename)
 
     # Run data quality checks on extracted text
     from src.services.quality import DataQualityService
@@ -2149,6 +2159,13 @@ def _extract_subtitle_text(content: bytes, filename: str) -> str:
 # Cleared in tests via `extract_module._asr_model = None`.
 _asr_model = None
 _asr_model_key: tuple[str, str, str] | None = None
+_asr_model_lock = threading.Lock()
+
+# One transcription at a time: each already uses several CPU threads, and a
+# dedicated pool keeps queued audio from occupying the default to_thread pool.
+# shortcut: queue wait counts against the 60-min activity timeout; raise
+# max_workers (or add a dedicated ASR task queue) if audio backlogs form.
+_asr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
 
 # Coarse citation markers every N seconds of audio (time-based, not every
 # Whisper segment — segment count varies wildly with speaking rate, while
@@ -2214,18 +2231,19 @@ def _get_asr_model():
 
     settings = get_settings()
     key = (settings.asr_model_size, settings.asr_device, settings.asr_compute_type)
-    if _asr_model is not None and _asr_model_key == key:
+    with _asr_model_lock:
+        if _asr_model is not None and _asr_model_key == key:
+            return _asr_model
+
+        from faster_whisper import WhisperModel
+
+        _asr_model = WhisperModel(
+            settings.asr_model_size,
+            device=settings.asr_device,
+            compute_type=settings.asr_compute_type,
+        )
+        _asr_model_key = key
         return _asr_model
-
-    from faster_whisper import WhisperModel
-
-    _asr_model = WhisperModel(
-        settings.asr_model_size,
-        device=settings.asr_device,
-        compute_type=settings.asr_compute_type,
-    )
-    _asr_model_key = key
-    return _asr_model
 
 
 def _extract_audio_text(content: bytes, filename: str) -> str:

@@ -300,7 +300,9 @@ class TestLookups:
             "text/vtt",
             # #128: audio (ASR behind optional asr extra)
             "audio/mpeg",
+            "audio/mp3",
             "audio/wav",
+            "audio/x-wav",
             "audio/mp4",
             "audio/x-m4a",
         ]
@@ -1285,6 +1287,10 @@ class TestAudioAsrRegistry:
         alias = get_spec_for_mime("audio/x-m4a")
         assert canonical is not None and alias is not None
         assert canonical.key == alias.key == "m4a"
+
+    @pytest.mark.parametrize("alias,key", [("audio/mp3", "mp3"), ("audio/x-wav", "wav")])
+    def test_common_audio_aliases_resolve(self, alias, key):
+        assert get_spec_for_mime(alias).key == key
 
     def test_audio_types_are_absent_from_mcp_allow_list(self):
         mcp = set(mcp_mime_types())

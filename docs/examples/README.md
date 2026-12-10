@@ -131,8 +131,8 @@ Allowed MIME types: `text/plain`, `text/markdown`, `text/csv`, `text/html`,
 (ODT), `application/yaml`/`text/yaml`, `application/toml`,
 `application/xml`/`text/xml`, source code (`text/x-python` and other
 language-specific aliases — see the extension allowlist below),
-`application/x-subrip` (SRT), `text/vtt` (WebVTT), `audio/mpeg` (MP3),
-`audio/wav` (WAV), `audio/mp4` / `audio/x-m4a` (M4A) — see the full
+`application/x-subrip` (SRT), `text/vtt` (WebVTT), `audio/mpeg` / `audio/mp3` (MP3),
+`audio/wav` / `audio/x-wav` (WAV), `audio/mp4` / `audio/x-m4a` (M4A) — see the full
 [supported file types](../reference/file-types.md) reference for extensions,
 chunking strategy, and optional-dependency notes.
 Max size: 50 MB. Binary formats are magic-byte sniffed against the declared
@@ -319,7 +319,7 @@ curl -s -X POST "$API_BASE/v1/documents" \
   "type": "https://api.inherent.sh/errors/bad-request",
   "title": "Bad Request",
   "status": 400,
-  "detail": "Unsupported file type 'application/octet-stream'. Allowed types: text/plain, text/markdown, text/csv, text/html, application/pdf, application/json, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.openxmlformats-officedocument.presentationml.presentation, image/png, message/rfc822, application/epub+zip, application/rtf, text/rtf, application/vnd.oasis.opendocument.text, application/yaml, text/yaml, application/toml, application/xml, text/xml, text/x-python, application/javascript, text/javascript, application/typescript, text/x-go, text/x-java-source, text/x-rustsrc, text/x-csrc, text/x-chdr, text/x-c++src, text/x-csharp, text/x-ruby, text/x-php, text/x-swift, text/x-kotlin, text/x-scala, application/x-sh, text/x-sh, application/sql, text/x-sql, text/x-r-source, text/x-lua, application/x-subrip, text/vtt, audio/mpeg, audio/wav, audio/mp4, audio/x-m4a"
+  "detail": "Unsupported file type 'application/octet-stream'. Allowed types: text/plain, text/markdown, text/csv, text/html, application/pdf, application/json, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.openxmlformats-officedocument.presentationml.presentation, image/png, message/rfc822, application/epub+zip, application/rtf, text/rtf, application/vnd.oasis.opendocument.text, application/yaml, text/yaml, application/toml, application/xml, text/xml, text/x-python, application/javascript, text/javascript, application/typescript, text/x-go, text/x-java-source, text/x-rustsrc, text/x-csrc, text/x-chdr, text/x-c++src, text/x-csharp, text/x-ruby, text/x-php, text/x-swift, text/x-kotlin, text/x-scala, application/x-sh, text/x-sh, application/sql, text/x-sql, text/x-r-source, text/x-lua, application/x-subrip, text/vtt, audio/mpeg, audio/mp3, audio/wav, audio/x-wav, audio/mp4, audio/x-m4a"
 }
 ```
 

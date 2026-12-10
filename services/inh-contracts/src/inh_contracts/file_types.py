@@ -630,7 +630,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
     # (see `_id3v2_payload_offset` / `sniff_content_type`).
     FileTypeSpec(
         key="mp3",
-        mime_types=("audio/mpeg",),
+        mime_types=("audio/mpeg", "audio/mp3"),
         extensions=(".mp3",),
         magic=None,
         surfaces=frozenset({"rest"}),
@@ -641,7 +641,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
     ),
     FileTypeSpec(
         key="wav",
-        mime_types=("audio/wav",),
+        mime_types=("audio/wav", "audio/x-wav"),
         extensions=(".wav",),
         magic=b"RIFF",
         # Real WAV files put RIFF at byte 0; keep the window tight so prose

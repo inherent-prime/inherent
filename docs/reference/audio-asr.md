@@ -9,7 +9,7 @@ component table.
 
 | Item | Value |
 | --- | --- |
-| Formats | `.mp3` → `audio/mpeg`; `.wav` → `audio/wav`; `.m4a` → `audio/mp4` + `audio/x-m4a` |
+| Formats | `.mp3` → `audio/mpeg` + `audio/mp3`; `.wav` → `audio/wav` + `audio/x-wav`; `.m4a` → `audio/mp4` + `audio/x-m4a` |
 | Surface | REST only — MCP rejects audio |
 | Default behavior | Upload accepted; extract returns placeholder |
 | Real STT | Opt-in: Compose overlay or `uv sync --extra asr` |
@@ -60,6 +60,10 @@ inh-ingestion-svc (Temporal document_ingestion)
 | `MemoryError` | Propagate (never wrap as placeholder) |
 | Else | Lazy-load `WhisperModel` once per process; write temp file; PyAV duration probe; `transcribe`; join with `[t=MM:SS]` every ~30s |
 
+Transcription runs on a dedicated single-thread pool, so the worker stays
+responsive and only one file transcribes at a time. Time spent waiting for the
+slot counts against the 60-minute activity timeout.
+
 ## 3. Why optional
 
 | | Default image (OCR) | Opt-in ASR |
@@ -85,7 +89,7 @@ is overridden.**
 
 | Concern | Without overlay | With overlay |
 | --- | --- | --- |
-| Ingestion Dockerfile | `Dockerfile` (`--extra ocr`) | `Dockerfile.asr` (`--extra ocr --extra asr`) |
+| Ingestion build | `Dockerfile` (`--extra ocr`) | same `Dockerfile` with `WITH_ASR=1` (adds `--extra asr`) |
 | `faster-whisper` present | No | Yes |
 | Extract result | Placeholder | Real transcript |
 | HF model volume | No | `asr_hf_cache` → `HF_HOME=/var/cache/huggingface` |
@@ -102,10 +106,9 @@ sniff. Host equivalent of the overlay: `uv sync --extra asr` under
 | Path | Role |
 | --- | --- |
 | `docker-compose.asr.yml` | Opt-in Compose overlay (ASR image + env + HF cache) |
-| `services/inh-ingestion-svc/Dockerfile.asr` | Ingestion image with OCR + `asr` extra |
 | `services/inh-ingestion-svc/tests/test_audio_asr.py` | ASR unit tests (placeholder, markers, duration, timeout) |
 | `docs/reference/audio-asr.md` | This how-it-works page |
-| `docs/superpowers/plans/2026-08-12-audio-asr-optional-extra.md` | Sprint / implementation plan |
+| `services/inh-public-api-svc/tests/integration/test_compose_audio.py` | Live upload-to-transcript E2E |
 
 ### Modified
 
@@ -116,6 +119,7 @@ sniff. Host equivalent of the overlay: `uv sync --extra asr` under
 | `services/inh-ingestion-svc/src/temporal/activities/extract.py` | Wire `audio_asr`; `_extract_audio_text`; Whisper singleton; markers; duration guard |
 | `services/inh-ingestion-svc/src/temporal/workflows/document_ingestion.py` | `_extract_timeout_for_content_type` — 60 min for `audio/*` |
 | `services/inh-ingestion-svc/src/config/settings.py` | `ASR_MODEL_SIZE`, `ASR_DEVICE`, `ASR_COMPUTE_TYPE`, `ASR_MAX_DURATION_SECONDS` |
+| `services/inh-ingestion-svc/Dockerfile` | `WITH_ASR` build arg; default image stays OCR only |
 | `services/inh-ingestion-svc/pyproject.toml` | `[project.optional-dependencies] asr` |
 | `services/inh-ingestion-svc/uv.lock` | Lock entries for `faster-whisper` stack |
 | `services/inh-ingestion-svc/tests/test_temporal_activities.py` | Extractor / placeholder pins |
@@ -135,7 +139,6 @@ sniff. Host equivalent of the overlay: `uv sync --extra asr` under
 
 | Path | Why |
 | --- | --- |
-| `services/inh-ingestion-svc/Dockerfile` | Default image stays lean (OCR only, no Whisper) |
 | `services/inh-public-api-svc/src/services/document_intake.py` | Generic sniff path; ASR logic lives in contracts + ingestion extract |
 
 ## 6. Related links

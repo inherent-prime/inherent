@@ -171,7 +171,8 @@ Model weights live under `HF_HOME` (Compose overlay defaults to
 | `HF_HOME` | unset (library default `~/.cache/huggingface`) | Model weight cache directory | no |
 
 `extract_text` uses a **60-minute** Temporal activity timeout for `audio/*`
-content types (5 minutes for everything else).
+content types (5 minutes for everything else). Each worker transcribes one file
+at a time; queued audio waits inside that timeout.
 
 ### MQ
 
