@@ -19,7 +19,8 @@ All notable changes to Inherent are documented here. The format follows
   (`RIFF` at bytes 0-3 plus `WEBP` at bytes 8-11), so prose mentioning
   `WEBP` and non-WebP RIFF files such as WAV/AVI are both rejected.
   REST-only; GIF remains out of scope. Docs regenerated from
-  `FILE_TYPE_REGISTRY`. (#233, #120) Also: EXIF orientation is applied before OCR, MPO JPEGs are read, and a TIFF over the page cap says it was truncated.
+  `FILE_TYPE_REGISTRY`. EXIF orientation is applied before OCR, MPO JPEGs
+  are read, and a TIFF over the page cap says it was truncated. (#233, #120)
 
 ### Fixed
 
