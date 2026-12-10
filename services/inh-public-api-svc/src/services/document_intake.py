@@ -17,8 +17,9 @@ from inh_contracts.file_types import (
     ExtensionMismatchError,
     check_extension_consistency,
     explicitly_unsupported_message_for_mime,
-    get_spec_for_upload,
     legacy_format_hint_for_mime,
+    mime_type_for_extension,
+    resolve_upload_spec,
     sniff_content_type,
 )
 
@@ -27,6 +28,7 @@ from src.config.constants import ALLOWED_MIME_TYPES, MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.models.document import DocumentUploadResponse
 from src.services.compensation import mark_document_failed_with_retry
+from src.services.data_plane import data_plane_user_id
 from src.services.database import DatabaseService
 from src.services.mq import get_mq_service
 from src.services.storage import get_storage_service
@@ -46,6 +48,11 @@ async def intake_document(
 ) -> DocumentUploadResponse:
     """Validate, dedup, store and enqueue a document for ingestion.
 
+    ``user_id`` is the CALLER. The document is stored in the workspace
+    OWNER's tenant (``data_plane_user_id``, prime#331) so every member sees
+    it, and the caller is recorded as ``uploaded_by`` on the row and the MQ
+    message so member uploads stay attributable.
+
     Mirrors (byte for byte) the former inline body of POST /v1/documents,
     plus the #117 validation steps that close real validation holes -- three
     independent signals describe an upload (declared content type, filename,
@@ -59,11 +66,14 @@ async def intake_document(
        (#124/#126) -- before falling through to the generic registry lookup.
        A GENERIC or absent content type (``application/octet-stream``, the
        REST route's own fallback for a missing header) additionally
-       consults `filename`'s extension via ``get_spec_for_upload`` (#122) --
+       consults `filename`'s extension via ``resolve_upload_spec`` (#122) --
        completing the design ``FileTypeSpec.extensions`` was reserved for at
        #117. This never widens acceptance of a SPECIFIC-but-unregistered
        declared type -- see that function's docstring for the security
-       rationale.
+       rationale. When resolution DID go through this fallback, the stored
+       ``content_type`` is normalized to the resolved spec's specific MIME
+       before it is threaded onward (#211) -- see the normalization block
+       below step 4 for the full rationale.
     2. Cross-check the filename's extension against the declared type
        (#117). A known BINARY-format extension (e.g. ``.pdf``, ``.docx``,
        ``.png``) registered to a DIFFERENT type than the one declared is a
@@ -110,13 +120,17 @@ async def intake_document(
     if rejection_message is not None:
         raise BadRequestError(detail=rejection_message)
 
-    # `get_spec_for_upload` resolves the declared MIME type directly when
+    # `resolve_upload_spec` resolves the declared MIME type directly when
     # it's registered (the common case, filename never inspected); it only
     # falls back to `filename`'s extension when `content_type` is generic/
     # absent (#122) -- see that function's docstring for why a SPECIFIC but
     # unregistered MIME type is deliberately NOT widened by this fallback.
-    spec = get_spec_for_upload(content_type, filename)
-    if spec is None:
+    # Unlike the plain `get_spec_for_upload` lookup, this also reports
+    # WHETHER resolution went through that fallback (`via_generic_fallback`)
+    # -- needed below (#211) to decide whether the stored `content_type`
+    # label may be rewritten.
+    resolution = resolve_upload_spec(content_type, filename)
+    if resolution is None:
         detail = (
             f"Unsupported file type '{content_type}'. "
             f"Allowed types: {', '.join(ALLOWED_MIME_TYPES)}"
@@ -130,6 +144,7 @@ async def intake_document(
         if legacy_hint is not None:
             detail = f"{detail} {legacy_hint}"
         raise BadRequestError(detail=detail)
+    spec = resolution.spec
 
     # --- 2. Cross-check the filename extension against the declared type ----
     # (#117). Independent of the byte-level sniff below: this catches a file
@@ -170,6 +185,47 @@ async def intake_document(
         sniff_content_type(content_bytes, content_type, resolved_spec=spec)
     except ContentTypeMismatchError as exc:
         raise BadRequestError(detail=str(exc)) from exc
+
+    # --- 4b. Normalize a GENERIC declared type to the resolved spec's
+    # specific MIME (#211) ----------------------------------------------------
+    # #197 made `mime_type_for_extension` resolve a source file's specific
+    # MIME (e.g. "text/x-go") instead of the "code" spec's arbitrary
+    # `mime_types[0]` ("text/x-python") -- but only for MCP, whose
+    # `upload_document` tool has no declared Content-Type to defer to at
+    # all. REST always has SOME declared string, so it kept storing that
+    # string verbatim even when it was `application/octet-stream` -- the
+    # exact "wrong/uninformative label on a retrieved chunk" integrity
+    # problem #197 itself was about, just reintroduced on the surface #197
+    # didn't touch.
+    #
+    # The fix is narrow, not "always trust the resolved spec over the
+    # client": `application/octet-stream` is not an assertion about the
+    # file -- it is the ABSENCE of one, the default a client sends when it
+    # genuinely doesn't know what it's uploading (see `GENERIC_CONTENT_TYPES`).
+    # "Preserve what the client declared" protects zero information in that
+    # case, so there is nothing lost by replacing it with the specific MIME
+    # `resolve_upload_spec` already had to derive from the filename to
+    # validate this upload at all. A SPECIFIC declared type (including a
+    # WRONG one that happened to still resolve, or one this registry
+    # doesn't consider "the" canonical alias for its extension) IS a real
+    # client assertion and keeps flowing through untouched -- only
+    # `resolution.via_generic_fallback` (never resolved as a rejection: see
+    # `resolve_upload_spec`'s docstring) marks the "carried no information"
+    # case, so this can't accidentally start overwriting a real assertion.
+    #
+    # Rewritten HERE, once, before `content_type` is threaded to every
+    # downstream consumer -- the persisted document row
+    # (`create_or_reset_pending_document`), the S3 object's own stored
+    # content type (`storage.upload_file`), and the `document.uploaded` MQ
+    # message that ingestion's `extract_text` ultimately reads its content
+    # type from -- rather than normalizing only the DB row. The three are
+    # meant to describe the exact same upload; leaving any of them on the
+    # generic label while the others carry the specific one would just
+    # relocate the disagreement #211 exists to close from "REST vs MCP" to
+    # "this row vs its own MQ message / S3 metadata".
+    if resolution.via_generic_fallback:
+        extension = "." + filename.rsplit(".", 1)[-1]
+        content_type = mime_type_for_extension(spec, extension)
 
     content_hash = hashlib.sha256(content_bytes).hexdigest()
 
@@ -241,6 +297,9 @@ async def intake_document(
             filename=filename,
         )
 
+    # Whose tenant the vectors go to: the workspace owner's (prime#331).
+    tenant_user_id = await data_plane_user_id(database, workspace_id, user_id)
+
     # --- 6. Upload to S3 ----------------------------------------------------
     try:
         storage = get_storage_service()
@@ -263,7 +322,8 @@ async def intake_document(
         await database.create_or_reset_pending_document(
             document_id=document_id,
             workspace_id=workspace_id,
-            user_id=user_id,
+            user_id=tenant_user_id,
+            uploaded_by=user_id,
             filename=s3_key.rsplit("/", 1)[-1],
             original_filename=filename,
             content_type=content_type,
@@ -291,7 +351,8 @@ async def intake_document(
         "event_type": "document.uploaded",
         "document_id": document_id,
         "workspace_id": workspace_id,
-        "user_id": user_id,
+        "user_id": tenant_user_id,
+        "uploaded_by": user_id,
         "filename": s3_key.rsplit("/", 1)[-1],
         "original_filename": filename,
         "content_type": content_type,

@@ -127,15 +127,24 @@ two implementations (`document_intake.py:1-9`). In order:
 2. **Three-signal type validation.** An upload carries three independent
    signals — declared `Content-Type`, filename extension, and actual bytes —
    and any pairwise disagreement is caught:
-   - `get_spec_for_upload` (`document_intake.py:118`) resolves the declared
+   - `resolve_upload_spec` (`document_intake.py:126`) resolves the declared
      MIME type against `FILE_TYPE_REGISTRY`; falls back to the filename
-     extension only when the declared type is generic/absent.
-   - `check_extension_consistency` (`document_intake.py:140`) — a filename
+     extension only when the declared type is generic/absent, and reports
+     which of those two paths fired.
+   - `check_extension_consistency` (`document_intake.py:149`) — a filename
      extension registered to a *different* type than the declared one is
      rejected (a real contradiction); text extensions never trigger this
      (`text/plain` is a truthful `Content-Type` for `.md`/`.csv`/etc).
-   - `sniff_content_type` (`document_intake.py:170`) — the bytes' magic
+   - `sniff_content_type` (`document_intake.py:179`) — the bytes' magic
      signature must agree with the declared type.
+   - **Stored label normalization (#211).** When resolution went through the
+     generic/extension fallback above, the STORED `content_type` (the
+     document row, the S3 object metadata, and the `document.uploaded` MQ
+     message ingestion reads from) is rewritten to the resolved spec's
+     specific MIME (via `mime_type_for_extension`, `document_intake.py:222`)
+     — `application/octet-stream` carries no real information, so nothing is
+     lost by replacing it with the answer already derived to validate the
+     upload. A SPECIFIC declared type is never rewritten, fallback or not.
    See [Supported file types](../reference/file-types.md#validation-at-upload)
    for the full validation table; this page's contribution is *why* three
    signals: any single check leaves a gap the other two close (a mislabeled
@@ -432,7 +441,8 @@ this page does not redraw it. What matters for the end-to-end picture:
   expense. Set `ENABLE_DIVERSIFICATION=false` to restore the prior ranking.
 - A **citation** is built purely from the matched chunk's own returned
   fields — `chunk_id`, `document_id`, `content`, `start_char`/`end_char`,
-  `score`, `source_uri` (`services/inh-public-api-svc/src/services/search.py:602-616`)
+  `score`, `source_uri`, `source_url`
+  (`services/inh-public-api-svc/src/services/search.py:602-616`)
   — so evidence is verifiable without a second lookup. `start_char`/`end_char`
   are the same offsets the chunker computed at ingestion time (§6) against
   the *original extracted text* — they are what makes a citation an
@@ -593,6 +603,23 @@ the review follow-up, and `TestPdfFailurePaths`/`TestEpubFailurePaths`/
 `TestRtfFailurePaths`/`TestOdtFailurePaths`/`TestSubtitleFailurePaths` in
 `test_extraction_by_type.py` each pin that this stays true for their own
 extractor.
+
+> **Status update (2026-09-28): DOCX/PDF extraction structure (#389).**
+> `_extract_docx_text` and `_extract_pdf_text` line numbers above predate
+> #389 and have shifted; the *construction-only wrap / MemoryError-stays-
+> retryable* contract described in this section is unchanged and still pins
+> both extractors (`TestDocxFailurePaths`/`TestPdfFailurePaths` in
+> `test_extraction_by_type.py`). What changed is what happens AFTER
+> construction succeeds: `_extract_docx_text` now walks `doc.element.body`
+> in document order (paragraphs and tables interleaved) via
+> `_docx_body_to_text`, rendering heading/title styles as markdown and
+> automatic list/outline numbering inline (see
+> `src/temporal/activities/docx_numbering.py`) instead of returning
+> `doc.paragraphs`' bare text; `_extract_pdf_text` now runs each page's text
+> through `_normalize_pdf_page_text` (conservative hyphenation/whitespace
+> cleanup, never touching pypdf's own line breaks) before joining pages. See
+> `docs/reference/file-types.md`'s "Structure-preserving DOCX/PDF
+> extraction" section for the full behavior.
 
 **The dead-letter path.** A terminal workflow failure — after retries are
 exhausted, or immediately for a non-retryable error — is recorded via

@@ -91,7 +91,7 @@ LOADTEST_SKIP_REASON=""
 # never outlives the run that needed it.
 PF_PID=""
 BOOTSTRAP_SECRET=""
-# shellcheck disable=SC2317  # invoked indirectly via `trap ... EXIT`, not a dead call
+# shellcheck disable=SC2317,SC2329  # invoked indirectly via `trap ... EXIT`, not a dead call
 cleanup() {
   if [[ -n "$PF_PID" ]]; then
     kill "$PF_PID" >/dev/null 2>&1 || true

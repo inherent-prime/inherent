@@ -108,13 +108,13 @@ async def test_list_workspaces_scoped_key_sees_only_bound_workspace() -> None:
     """Workspace-scoped key returns exactly its bound workspace, not the owner's full set.
 
     The authorization rule (#138): a workspace-scoped key is validated against
-    user_owns_workspace_in_mongo for its one workspace only.
+    user_can_access_workspace_in_mongo for its one workspace only.
     """
     workspace_id = "ws-bound"
     scoped_key = _scoped_key(workspace_id)
 
     mock_db = AsyncMock()
-    mock_db.user_owns_workspace_in_mongo = AsyncMock(return_value=True)
+    mock_db.user_can_access_workspace_in_mongo = AsyncMock(return_value=True)
 
     # Mock session
     mock_session = AsyncMock()
@@ -304,6 +304,36 @@ async def test_list_workspaces_missing_metadata_row() -> None:
 
     # Order preserved from authorized list
     assert [ws["workspace_id"] for ws in payload["workspaces"]] == authorized_ws
+
+
+@pytest.mark.asyncio
+async def test_list_workspaces_uses_mongo_name_over_empty_metadata() -> None:
+    """Mongo ``workspaces.name`` fills the name when metadata JSONB is empty.
+
+    Regression: the tool returned bare UUIDs because it only read metadata.
+    """
+    mock_db = AsyncMock()
+    mock_db.get_user_workspace_ids = AsyncMock(return_value=["ws-a", "ws-b"])
+    mock_db.get_workspace_names_in_mongo = AsyncMock(
+        return_value={"ws-a": "Sales", "ws-b": "Legal"}
+    )
+    mock_session = AsyncMock()
+    mock_db.session = MagicMock(return_value=mock_session.__aenter__.return_value)
+    mock_db.session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_db.session.return_value.__aexit__ = AsyncMock(return_value=None)
+    mock_result = MagicMock()
+    # ws-a: empty metadata; ws-b: no metadata row at all
+    mock_result.fetchall = MagicMock(return_value=[_mock_workspace_row("ws-a", 3, None)])
+    mock_session.execute = AsyncMock(return_value=mock_result)
+
+    with patch.object(mcp_server, "get_database", AsyncMock(return_value=mock_db)):
+        result = await mcp_server._handle_list_workspaces(_key(), {})
+
+    ws_by_id = {w["workspace_id"]: w for w in _structured_payload(result)["workspaces"]}
+    assert ws_by_id["ws-a"]["name"] == "Sales"
+    assert ws_by_id["ws-a"]["document_count"] == 3
+    assert ws_by_id["ws-b"]["name"] == "Legal"
+    assert "(Sales)" in result[0].text
 
 
 @pytest.mark.asyncio

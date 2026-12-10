@@ -29,14 +29,17 @@ claude mcp add --transport http inherent https://api.inherent.sh/mcp \
   a tool argument removes that surface entirely. Missing/invalid/expired
   keys get the same 401 REST returns, before any JSON-RPC request is even
   parsed.
-- **Tool surface: 15 of 19.** `verify_claim`, `search_memory`,
+- **Tool surface: 16 of 20.** `verify_claim`, `search_memory`,
   `get_citations`, and `report_feedback` are not advertised and cannot be
   called by name over HTTP
   (see [Surface difference](#surface-difference-http-vs-stdio) below) —
   unchanged on stdio.
 - Rides the REST app's existing middleware stack — CORS, security headers,
-  audit logging, and **rate limiting** all apply to `/mcp` the same way they
-  apply to `/v1/*`, by construction (no second copy to keep in sync).
+  request-level audit logging, and **rate limiting** all apply to `/mcp` the
+  same way they apply to `/v1/*`, by construction (no second copy to keep in
+  sync). Separately, every retrieval-returning tool call (both API-key and
+  OAuth callers, stdio and HTTP alike) also publishes its own query-level
+  audit event — see [Audit log](audit-log.md) (#393).
 - Stateless: every call (`initialize`, `tools/list`, `tools/call`) is one
   independent HTTP request; the key is re-validated on every call.
 - Tool errors set `isError: true` with a machine-branchable `error_class` in
@@ -155,13 +158,147 @@ With `OAUTH_ENABLED=true`:
   field docs.
 - **Scope of #295**: this issue is the resource-server contract only
   (discovery + the 401 challenge shape + the insufficient-scope JSON-RPC
-  shape + token verification). A
-  verified OAuth caller with sufficient scope for a tool still gets a
-  clearly-labeled "not yet available" rejection on `tools/call` --
-  executing a tool needs mapping the token's `sub` to an Inherent
-  user/workspace, which needs the identity link the commercial platform
-  owns, not this repo (see issue #295's "Scope" section). `tools/list`
-  works today for an OAuth caller since it needs no workspace resolution.
+  shape + token verification) -- it deliberately shipped with NO way for a
+  verified OAuth caller to execute a tool, since mapping the token's `sub`
+  to an Inherent user/workspace was explicitly out of scope ("the identity
+  link the commercial platform owns, not this repo"). The inherent#392
+  follow-up below closes that gap with a minimal, generic, config-first
+  version in the engine, so read that section before assuming `tools/call`
+  is still a permanent "not yet available" for every OAuth caller -- it no
+  longer is, once an operator links an identity.
+
+### Per-workspace tool profiles (#392)
+
+A caller whose request resolves to EXACTLY ONE authorized workspace, and
+that workspace is bound to a vertical pack declaring `tools:` (see
+[vertical-packs.md](./vertical-packs.md#mcp-tool-profiles-inherent392)), gets
+those tool profiles listed and callable alongside the built-in surface above
+-- HTTP only, never on stdio (no per-connection caller identity there to
+resolve a workspace from). This applies to BOTH an API-key caller and an
+OAuth caller whose token resolved to an Inherent user (see "OAuth callers
+can execute tools" below) -- identical rule, identical workspace resolution,
+once identity is known. A caller with no bound pack, authorized for
+zero/several workspaces, or (for OAuth) with no resolved identity, sees the
+built-in list completely unchanged, byte for byte. See that page for the
+full workspace-resolution rule, the name-collision policy, and the
+friendly-error contract for an invalid filter.
+
+### OAuth callers can execute tools (inherent#392 follow-up)
+
+#295 left every OAuth-authenticated `tools/call` permanently rejected with
+"not yet available", since it deliberately deferred the identity link
+("mapping the token's `sub` to an Inherent user/workspace") to "the
+commercial platform". That made an OAuth caller -- which is how claude.ai's
+custom connectors ALWAYS connect -- unable to execute a single tool,
+unusable for #392's actual point. Three GENERIC, config-first identity links
+(a claim, a Mongo lookup, a static map) close this in the engine, with a clean seam for the platform to take over
+later without any further engine change:
+
+| Setting | Env var | Checked | Value |
+| --- | --- | --- | --- |
+| Claim carrying the Inherent user id | `OAUTH_USER_ID_CLAIM` | first | e.g. `inherent_user_id` -- if the verified token itself carries a non-empty string under this claim name, it is used directly. This is the seam: the day the authorization server is configured to mint tokens carrying the platform's own user id under this claim, resolution needs no further engine change at all. |
+| Mongo user lookup (prime#329) | `OAUTH_SUBJECT_LOOKUP_COLLECTION` + `OAUTH_SUBJECT_LOOKUP_FIELD` (+ `OAUTH_SUBJECT_LOOKUP_ID_FIELD`, default `_id`; `OAUTH_SUBJECT_LOOKUP_DELETED_FIELD`, default `deleted_at`) | if (1) didn't resolve | e.g. `users` / `clerk_id` / `_id`: finds the user document in the same Mongo database (`MONGODB_DB_NAME`) whose field equals the token's `sub` and uses its id (an ObjectId is stringified). See the rules below. All unset = step skipped. |
+| Static subject -> user mapping | `OAUTH_SUBJECT_USERS` | if (1) and (2) didn't decide | `"sub_1=user_1,sub_2=user_2"` -- a hand-onboarded pilot's operator-maintained mapping, the same shape as `WORKSPACE_VERTICAL_PACKS` (#390). Malformed values fail the service to start, like that setting. |
+
+Rules of the Mongo lookup (step 2):
+
+- **Exactly one live match resolves.** No match at all falls through to the
+  static map. More than one live match is ambiguous and does NOT resolve (and
+  the static map is not consulted -- an identity is never guessed).
+- **Soft-deleted users never resolve.** A user document whose
+  `OAUTH_SUBJECT_LOOKUP_DELETED_FIELD` (default `deleted_at`, matching the
+  platform's user model) is set to a non-null value is treated as deleted;
+  if that is the only match, the caller resolves to nothing and the static map
+  is not consulted, so a deleted account cannot come back through it. Set the
+  variable to an empty string to disable the check. A cancelled subscription
+  is not a deletion.
+- **No cache.** One indexed read per `/mcp` request, so a user deleted (or a
+  `clerk_id` changed) in Mongo stops resolving on the very next request. The
+  platform must keep the lookup field indexed (`users.clerk_id` is
+  `index: true, unique, sparse`).
+- **Fails closed.** If Mongo cannot be reached the request gets `503` (the
+  token is fine; retry) -- it does NOT fall through to the static map, because
+  during an outage the map could name a different user than the lookup would.
+  A token that carries `OAUTH_USER_ID_CLAIM` never needs Mongo.
+- **Names are validated at startup**: collection and field names must be
+  simple identifiers (letters, digits, `_`); the collection and field must be
+  set together.
+
+> **Security:** `OAUTH_USER_ID_CLAIM` grants that user's full data access to
+> whoever holds the token. Only point it at a claim the authorization server
+> sets from **server-controlled** data (e.g. an admin-set user attribute). Never
+> use a claim the end user can edit themselves (e.g. self-service profile
+> metadata), or any user could impersonate any other.
+
+Both default empty, so an unconfigured deployment is completely unaffected
+-- every OAuth caller resolves to no identity, byte-for-byte the
+pre-follow-up "not yet available" behaviour.
+
+Once a token's subject resolves to an Inherent `user_id`, that caller runs
+through the exact same shape a request from an API key does:
+
+- **Workspace access**: unscoped (like a user-scoped API key) --
+  `get_authorized_workspace_ids` for the resolved user_id, never a
+  workspace baked into the token itself. The user's workspace **role**
+  applies too: a viewer's token cannot reach a write tool on that
+  workspace even with `kb:write` (see `docs/access-control.md`).
+- **Permissions**: derived from the token's OWN granted scopes
+  (`kb:read`/`kb:search`/`kb:write` -> `read`/`search`/`write`, the inverse
+  of the scope map above) -- a read-only token cannot reach a
+  write-permission tool through this identity, the exact same rule the
+  `insufficient_scope` gate already enforces before dispatch, never a
+  second, independently-maintained rule.
+- **Tool profiles**: the same single-authorized-workspace rule "Per-workspace
+  tool profiles" above describes, using the resolved user's authorized
+  workspaces.
+
+An authorized-but-unresolvable token (scope check passes, no
+`OAUTH_USER_ID_CLAIM`/`OAUTH_SUBJECT_USERS` match) still gets a clear,
+honest rejection -- distinct from `insufficient_scope` -- naming the two
+settings that would close the gap, never a fabricated or guessed identity.
+
+### Connecting claude.ai (remote MCP connector)
+
+A claude.ai custom connector speaks the MCP authorization spec
+(2025-06-18) end to end -- discovery via RFC 9728, then a browser
+OAuth 2.1 sign-in against the discovered authorization server. Everything
+below is configuration on THIS repo's side; the authorization server itself
+(Clerk, for the hosted deployment) is configured on the platform side and is
+out of scope here. To add `https://<your-deployment>/mcp` as a connector in
+claude.ai, the operator sets, before pointing claude.ai at it:
+
+| Setting | Env var | Value |
+| --- | --- | --- |
+| Turn OAuth on | `OAUTH_ENABLED` | `true` |
+| This resource's own identifier | `OAUTH_RESOURCE_IDENTIFIER` | `https://<your-deployment>/mcp` -- must equal what every issued token's `aud` claim carries (RFC 8707); checked with exact-match, never merely logged about on mismatch |
+| The trusted authorization server | `OAUTH_AUTHORIZATION_SERVER` | the AS's issuer URL (e.g. your Clerk instance) -- published verbatim in `authorization_servers` and checked against every token's `iss` |
+| Advertised scopes | `OAUTH_SCOPES_SUPPORTED` | default `["kb:read", "kb:search"]` is fine for most deployments; write access arrives via a per-tool `insufficient_scope` step-up, never advertised upfront |
+| JWKS override (optional) | `OAUTH_JWKS_URL` | only if the AS does not publish JWKS at `<OAUTH_AUTHORIZATION_SERVER>/.well-known/jwks.json` |
+| **Identity link** (required to execute tools) | `OAUTH_USER_ID_CLAIM`, the `OAUTH_SUBJECT_LOOKUP_*` Mongo lookup (e.g. `users` / `clerk_id` for Clerk `sub`), or `OAUTH_SUBJECT_USERS` | see "OAuth callers can execute tools" above -- first one that resolves wins; without any, claude.ai can authenticate and list tools but every `tools/call` is rejected |
+
+With that set, claude.ai's discovery handshake finds:
+
+- `GET /.well-known/oauth-protected-resource` (and the path-suffixed
+  `GET /.well-known/oauth-protected-resource/mcp`, served identically --
+  some clients probe the resource-path-suffixed form directly per RFC 9728
+  sec 3.1 / the MCP spec, without waiting to be told) -- the RFC 9728
+  protected-resource metadata document naming the authorization server and
+  the minimal scope catalogue.
+- A `401` on `/mcp` with no credential carries
+  `WWW-Authenticate: ApiKey, Bearer resource_metadata="...", scope="..."` --
+  claude.ai's client follows the `Bearer` challenge's `resource_metadata`
+  URL to the document above, then runs its own OAuth 2.1 flow against
+  `OAUTH_AUTHORIZATION_SERVER`.
+- The resulting access token is verified against the AS's JWKS (signature,
+  `iss`, `exp`, and non-negotiably `aud == OAUTH_RESOURCE_IDENTIFIER` per RFC
+  8707) before any tool call is dispatched; an expired token comes back as
+  `401` (never `403`) so claude.ai's silent-refresh path works unmodified.
+
+`tools/list` needs no identity link at all. `tools/call` DOES -- see "OAuth
+callers can execute tools" above for `OAUTH_USER_ID_CLAIM` /
+`OAUTH_SUBJECT_LOOKUP_*` / `OAUTH_SUBJECT_USERS`; without one of those configured (and matching this
+caller's token), every `tools/call` still gets a clear, honest rejection
+naming the two settings, never a fabricated identity.
 
 ### stdio (self-hosters / internal development)
 
@@ -178,14 +315,14 @@ With `OAUTH_ENABLED=true`:
   exactly its one workspace — a `workspace_id` naming any other workspace
   is rejected, even one the key's owner also owns. A user-scoped key
   (`workspace_id` unset on the key) may use any workspace its owner owns.
-- **All 19 tools** are advertised and callable, including the 4 excluded
+- **All 20 tools** are advertised and callable, including the 4 excluded
   from HTTP (below) — unaffected by the HTTP transport's existence.
 
 ## Surface difference: HTTP vs stdio
 
 | | stdio | Streamable HTTP |
 | --- | --- | --- |
-| Tool count | 19 | 15 |
+| Tool count | 20 | 16 |
 | API key | `api_key` schema argument | `X-API-Key` / `Authorization` header |
 | `verify_claim` | ✅ | ❌ excluded |
 | `search_memory` | ✅ | ❌ excluded |
@@ -216,7 +353,7 @@ name list maintained separately):
 
 ## Tools
 
-The full, stdio-side catalogue (all 19 tools). The **HTTP** column marks
+The full, stdio-side catalogue (all 20 tools). The **HTTP** column marks
 whether a tool is also on the Streamable HTTP surface (see
 [Surface difference](#surface-difference-http-vs-stdio) above). On
 stdio every tool requires `api_key` (string) as a schema argument; on HTTP
@@ -238,7 +375,7 @@ parameters below.
 | Tool | HTTP | Parameters | Purpose | REST twin |
 | --- | --- | --- | --- | --- |
 | `whoami` | ✅ | none | Return the authenticated key's identity, binding, authoritative workspace set, engine version, and endpoint | `GET /v1/whoami` |
-| `list_workspaces` | ✅ | (none — uses authorized workspaces only) | List caller's authorized workspaces with metadata. Response includes top-level `is_scoped_binding` flag (true for workspace-scoped keys, false for user-scoped) and array of workspaces, each with `workspace_id`, `name` (null if not set), and `document_count`. A workspace-scoped key sees exactly its bound workspace; a user-scoped key sees every workspace its owner owns | No direct REST twin; closest: `GET /v1/documents` |
+| `list_workspaces` | ✅ | (none — uses authorized workspaces only) | List caller's authorized workspaces with metadata. Response includes top-level `is_scoped_binding` flag (true for workspace-scoped keys, false for user-scoped) and array of workspaces, each with `workspace_id`, `name` (the workspace's name from the control plane, falling back to the metadata name; null only if neither is set), and `document_count`. A workspace-scoped key sees exactly its bound workspace; a user-scoped key sees every workspace its owner owns | No direct REST twin; closest: `GET /v1/documents` |
 | `list_documents` | ✅ | `workspace_id`, `page` (1), `page_size` (20) | Paginated document listing | `GET /v1/documents` |
 | `get_document` | ✅ | `document_id` (required) | Single document's metadata | `GET /v1/documents/{id}` |
 | `list_chunks` | ✅ | `document_id` (required) | All chunks for a document. `chunk_index` may have gaps after deletes (#133 Option A) | `GET /v1/chunks/{document_id}` |
@@ -251,6 +388,7 @@ parameters below.
 | Tool | HTTP | Parameters | Purpose | REST twin |
 | --- | --- | --- | --- | --- |
 | `upload_document` | ✅ | `filename`, `content` (required); `content_type` (optional — omit it: derived from `filename`'s extension, see below), `workspace_id` | **Text-only** ingestion sharing REST's validate/dedup/store/enqueue pipeline. Binary formats (PDF/DOCX/PNG) and JSON are REST-only — use `POST /v1/documents`. If the key owns several workspaces, `workspace_id` is required | `POST /v1/documents` |
+| `create_workspace` | ✅ | `name` (required); `description` | Create a workspace owned by the signed-in user. **OAuth only** (needs the user's Clerk id, the token `sub`) and `kb:write`; workspace-scoped keys and plain API keys are refused. Delegates to the host app (`POST $INTG_SVC_URL/internal/workspaces`, `X-Service-Secret`) because ownership and plan limits live there. Returns `workspace_id`, `name`, `description`, `role: "owner"`. Host plan-limit/entitlement messages pass through; an unknown user, invalid input, or host outage return a plain error (outage: "try again later"). Unset `INTG_SVC_URL`/`ENGINE_SERVICE_SECRET` = "not available on this deployment" | None (host-app feature) |
 | `create_chunk` | ✅ | `document_id`, `content` (required) | Append a chunk at `max(chunk_index)+1`; PG then Weaviate (compensated on vector failure) | `POST /v1/chunks/{document_id}` |
 | `edit_chunk` | ✅ | `document_id`, `chunk_index`, `content` (required) | Edit by stable `chunk_index`; re-embeds. Vector failure restores prior PG content | `PATCH /v1/chunks/{document_id}/index/{chunk_index}` |
 | `delete_chunk` | ✅ | `document_id`, `chunk_index` (required) | Hard-delete one chunk (vector first); leaves gaps | `DELETE /v1/chunks/{document_id}/index/{chunk_index}` |

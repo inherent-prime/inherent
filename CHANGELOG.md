@@ -19,7 +19,43 @@ All notable changes to Inherent are documented here. The format follows
   (`RIFF` at bytes 0-3 plus `WEBP` at bytes 8-11), so prose mentioning
   `WEBP` and non-WebP RIFF files such as WAV/AVI are both rejected.
   REST-only; GIF remains out of scope. Docs regenerated from
-  `FILE_TYPE_REGISTRY`. (#233, #120)
+  `FILE_TYPE_REGISTRY`. (#233, #120) Also: EXIF orientation is applied before OCR, MPO JPEGs are read, and a TIFF over the page cap says it was truncated.
+
+### Fixed
+
+- **OAuth identity: an unlinked subject is now diagnosable (#424).** The `tools/call` error for a token whose `sub` maps to no user now names `OAUTH_SUBJECT_LOOKUP_FIELD` (the production path) alongside `OAUTH_USER_ID_CLAIM` and `OAUTH_SUBJECT_USERS`, and a lookup that matches nothing logs `oauth_identity_not_found` (no subject in the log). Behaviour is unchanged otherwise.
+
+## [0.9.0] — 2026-11-01
+
+### Added
+
+- **MCP `create_workspace` tool: create a workspace from Claude.** Takes `name` and optional `description`; needs OAuth sign-in (the token `sub` is the Clerk user id) and `kb:write`. Workspace-scoped keys and plain API keys are refused. The engine delegates to the host app (`POST $INTG_SVC_URL/internal/workspaces` with `X-Service-Secret`), which owns ownership and plan limits; plan-limit messages pass through, host outages become "try again later". New settings `INTG_SVC_URL`, `ENGINE_SERVICE_SECRET` (masked), `INTG_SVC_TIMEOUT_SECONDS`; unset = tool unavailable. Tool counts: 20 on stdio, 16 on HTTP. See `docs/reference/mcp-tools.md` (#418).
+
+## [0.8.0] — 2026-10-24
+
+### Added
+
+- **Workspace members and roles: a user can act on a workspace they own or belong to (prime#331).** `inh-public-api-svc` now reads an optional `members: [{user_id, role, added_at, added_by}]` list on the Mongo `workspaces` document. Owner (`workspaces.user_id`) and members can list/read/search the workspace; roles are `owner`/`admin`/`member` (read + search + write) and `viewer` (read + search only). The role narrows the credential: a `viewer` whose API key or OAuth token has `write` is still refused on every write (upload, delete/edit documents and chunks, conversation and eval writes) on REST (`403`) and MCP (all six write tools), enforced in one place, `get_authorized_workspace_ids(..., permission="write")` (REST: `resolve_workspace_write`). A workspace-scoped key bound to a workspace its user is only a member of works, under the same role rule. Nothing is cached, so removing a member in Mongo revokes access on the next request, and the Postgres upload-history fallback does not re-admit a removed member of a workspace that has a `members` field. Workspaces without `members` behave exactly as before; an unknown role grants nothing. `DatabaseService.user_owns_workspace_in_mongo` is renamed `user_can_access_workspace_in_mongo(user_id, workspace_id, *, write=False)` (still Mongo-only, still raises on Mongo failure, #138), with new `get_workspace_role_in_mongo` and `get_read_only_workspace_ids_in_mongo`. `inh-ingestion-svc` has no per-user ownership check and needed no change. **The workspace owner's user id is the data-plane identity**, so every member sees the whole workspace: uploads (document and conversation intake), search on REST and MCP (including vertical-pack tool profiles), context expansion and eval replays use the owner's Weaviate tenant (`src/services/data_plane.py`, resolved live from `workspaces.user_id`; workspaces with no Mongo record keep the caller's id). The caller stays the identity for audit events, eval capture/feedback, quotas, `whoami` and the new additive `uploaded_by`: `processed_documents.uploaded_by` (migration 025), and an optional `uploaded_by` on `DocumentUploadMessage` and `ConversationTurnMessage` in `inh-contracts`. `inh-ingestion-svc` now resolves the tenant owner from Mongo for every `document.uploaded` event and `POST /ingest` (carrying the event's `user_id` as `uploaded_by`), so the platform's own events land in the owner's tenant too; a workspace missing from Mongo keeps the event's `user_id`, and `WORKSPACE_OWNER_LOOKUP_ENABLED=false` turns the lookup off for Mongo-less deployments. See `docs/access-control.md`. (prime#331)
+- **OAuth subject to Inherent user via a Mongo lookup (prime#329).** A verified OAuth token's `sub` (e.g. a Clerk user id) can now be mapped to an Inherent user by looking it up in a Mongo collection: `OAUTH_SUBJECT_LOOKUP_COLLECTION` (e.g. `users`), `OAUTH_SUBJECT_LOOKUP_FIELD` (e.g. `clerk_id`), `OAUTH_SUBJECT_LOOKUP_ID_FIELD` (default `_id`, ObjectId stringified), `OAUTH_SUBJECT_LOOKUP_DELETED_FIELD` (default `deleted_at`). Resolution order is now claim (`OAUTH_USER_ID_CLAIM`) > Mongo lookup > static map (`OAUTH_SUBJECT_USERS`) > none. Exactly one live match resolves; more than one, or only a soft-deleted match, does not resolve (and does not fall through to the static map); no match falls through. Uncached, one indexed read per `/mcp` request, so a deleted user stops resolving on the next request. A Mongo failure fails closed with `503` instead of falling through to the static map. Names are validated as simple identifiers at startup; all unset keeps today's behaviour. `resolve_oauth_user` and `Principal.from_oauth_claims` are now async. See `docs/reference/mcp-tools.md` ("Connecting claude.ai") and `docs/reference/configuration.md`. (prime#329)
+- **Usage-based ranking boost: reused chunks rank higher, per-workspace opt-in (#394).** When a newly ingested or re-ingested document contains a section that closely matches an existing chunk from an OLDER document in the same workspace, `inh-ingestion-svc` now detects that near-duplicate (cosine similarity ≥ 0.92 by default, confirmed by a cheap text-similarity check) and bumps the OLDER chunk's `reuse_count` — idempotently: re-ingesting the same unchanged document never double-counts (dedupe key: source chunk × reusing document × reusing chunk's own content hash). Off by default; a workspace opts in via `WORKSPACE_REUSE_DETECTION=ws_a,ws_b`. `document_chunks` gains `reuse_count`/`last_reused_at` (migration 024) mirrored onto a Weaviate `reuse_count` numeric property (same additive-property pattern as #390's `tags`). `inh-public-api-svc`'s `SearchService` applies a bounded boost after fusion — `score * min(1.5, 1 + weight * log1p(reuse_count))` — for semantic/hybrid/keyword alike, re-sorting afterward; `weight` is configured per workspace via `WORKSPACE_REUSE_BOOST=ws_a=0.1,...` (same shape as #391's `WORKSPACE_HYBRID_ALPHA`). Unset (the default) means zero boost and byte-for-byte identical ranking to before this feature existed. `SearchResult.reuse_count` is now exposed for transparency. See `docs/reference/search-ranking.md` and `docs/reference/configuration.md`. (#394)
+- **Full workspace purge, operator-triggered and idempotent (#395).** `POST /admin/workspaces/{id}/purge` (guarded by the existing `INGESTION_API_KEY`, the same secret every other mutating ingestion route already requires) starts a Temporal `PurgeWorkspaceWorkflow` that stops new writes first (marks the workspace `purging` — `ensure_workspace_ready` now refuses ingest for it — then cancels any in-flight ingestion), then deletes the workspace's data from every store: PostgreSQL (`processed_documents`+cascaded chunks, `dead_letter_jobs`, `ingestion_events`, `redaction_audit`, `workspace_stats_ledger`, the eval_* tables, `workspace_metadata`), the whole Weaviate collection, and — by default — Mongo `audit_logs` (skippable per-run via `retain_audit_logs: true` for a compliance hold; see the runbook for the trade-off). API keys scoped to the workspace are revoked, not deleted, so access history stays visible. Every step is independently idempotent; `GET /admin/workspaces/{id}/purge/{purge_workflow_id}` returns a `{store: remaining_count}` verification report plus a durable, content-free receipt (counts and identifiers only, never document text) proving the purge. See `docs/maintainers/workspace-purge-runbook.md`. (#395)
+- **Every retrieval-returning query attributed to its caller, on every surface (#393).** Before this, only REST's `POST /v1/search` published an audit event — every MCP tool call (stdio, HTTP API-key, HTTP OAuth) published nothing at all. Every MCP tool that returns retrieved chunk content (`search_documents`, `search_memory`, `get_citations`, `get_document_context`, `list_chunks`, and every vertical-pack profile tool) now publishes one audit event per call, for both API-key and OAuth callers, including denied and errored calls — wired at one choke point per transport (`src/mcp_server/audit.py`'s `dispatch_and_audit`/`audit_denied`) rather than one publish call per tool handler, so a new retrieval tool is covered by marking its registry entry rather than editing its handler. The audit event gains additive attribution fields — `principal_type` (`api_key`|`oauth`), `principal_id` (the key id or OAuth subject, never the token), `surface` (`rest`|`mcp`), `tool_name`, `workspace_ids`, `outcome` (`ok`|`error`|`denied`) — present on every new event and simply absent on any event published before this change; every existing field keeps its exact prior meaning. `inh-ingestion-svc`'s Mongo writer persists the new fields additively. See `docs/reference/audit-log.md` for the full field list. (#393)
+- **Per-workspace MCP tool profiles + claude.ai OAuth discovery audit + OAuth tool execution (#392).** A vertical pack's `tools:` profiles (#390) are now served as real MCP tools on the Streamable HTTP transport: for a caller whose authorized workspace set has exactly one member and that workspace is bound to a pack, each `ToolProfile` becomes a named tool with a generated `inputSchema` (required `query`, optional `limit` bounded by `default_limit`/`max_limit`, one optional parameter per `filters` field — an `enum` tag field gets a JSON Schema `enum`), dispatched through the same search path `search_documents` uses and returning the same structured shape (text, section heading, tags, `source_url`, document id/title, score). A caller authorized for zero or several workspaces (even sharing one pack) gets no profile tools — the documented "simplest safe" rule, since there is no single workspace a bare call would unambiguously mean; a caller with no bound pack sees exactly today's tool list, byte for byte. HTTP only — stdio has no per-connection caller identity to resolve a workspace from. A profile tool name colliding with a built-in tool name is skipped with a logged warning, never registered and never a load-time error. `search_documents`/`search_memory` now also accept the `filters` shape REST's `SearchRequest` has had since #390 (previously silently dropped). `TagFilterError` (an unbound workspace, or an unknown filter field) surfaces as a plain `"Error: ..."` tool result on every affected surface, never an unhandled exception. Spec audit against the MCP authorization spec (2025-06-18): added the RFC 9728 path-suffixed metadata document (`/.well-known/oauth-protected-resource/mcp`, serving the identical document, same `OAUTH_ENABLED` gate) that some clients (including claude.ai's custom connectors) probe directly; everything else audited (resource/audience exact-match, `WWW-Authenticate` challenge shape, expired/wrong-issuer/wrong-audience/`alg=none` token rejection, CORS) was already compliant. **OAuth callers can now execute tools, including tool profiles** — #295 shipped OAuth authentication with every `tools/call` permanently answering "not yet available"; two new settings, `OAUTH_USER_ID_CLAIM` (a claim on the token itself, checked first) and `OAUTH_SUBJECT_USERS` (a static `sub=user_id` operator mapping, the same config-first shape as `WORKSPACE_VERTICAL_PACKS`), link a verified token's subject to an Inherent user — both default empty, so an unconfigured deployment is completely unaffected. Once linked, the OAuth caller runs through the exact same identity-shaped path an API key does: unscoped workspace access via `get_authorized_workspace_ids`, permissions derived from the token's own granted scopes (a read-only token cannot reach a write-permission tool), and the same tool-profile workspace-resolution rule. An unmapped subject still gets a clear, honest rejection (distinct from `insufficient_scope`) rather than a fabricated identity. See `docs/reference/vertical-packs.md`'s "MCP tool profiles" section and `docs/reference/mcp-tools.md`'s "Connecting claude.ai" section for the operator-facing setup. (#392)
+- **Source links on every search result + a dataset-driven retrieval eval harness (#391).** Every search result, citation, and MCP `search_documents`/`get_citations`/`explain_lineage` output now carries `source_url` — the connector-supplied link to the ORIGINAL file in its source system (e.g. a Drive `webViewLink`), distinct from the existing `source_uri` (this engine's own stored copy). Threaded end to end: `inh-contracts`' `DocumentUploadMessage` gains `source_url` (sanitized — http/https only, length-capped, `javascript:`/etc. rejected — via the new `inh_contracts.source_url` module; a bad value degrades to `None`, it never fails an upload), accepted at both `inh-ingestion-svc` entry points (REST `POST /ingest` and the MQ `document.uploaded` event), persisted on `processed_documents`/`document_chunks` (migration 022) and denormalized onto each Weaviate chunk, and surfaced on `SearchResult`/`Citation`/`LineageResponse` in `inh-public-api-svc`. A new `inherent eval run --dataset <file> [--k N] [--min-hit-rate F] [--workspace <id>] [--json]` CLI command (see `docs/reference/retrieval-evals.md`) runs a YAML dataset of `{query, expected_ids, filters?}` cases against `POST /v1/search` on any deployment and reports hit@k + MRR, exiting non-zero below `--min-hit-rate` — CI-runnable, and usable by any vertical pack. `hit_at_k`/`mrr` (and the pre-existing `recall_at_k`/`ndcg_at_k`) moved to `inh_contracts.ranking_metrics` so the CLI (which cannot import a service's private `src` package) and `inh-public-api-svc`'s own eval runner share one implementation; `inh-public-api-svc/src/services/ranking_metrics.py` re-exports it unchanged. Hybrid search's fusion weight `alpha` can now also be set per workspace via `WORKSPACE_HYBRID_ALPHA=ws_a=0.3,ws_b=0.5` (same config-based shape as `WORKSPACE_VERTICAL_PACKS`); a request's own explicit `alpha` always overrides it, and an unconfigured workspace is unaffected (global default 0.7, unchanged). (#391)
+- **Vertical packs: generic core, domain config supplied by a separate pack repo (#390).** Core has no domain terms baked in anywhere — a "vertical pack" supplies chunking rules, a tag schema (with optional per-value keyword/regex `rules`), tagger examples, and MCP tool profiles via a `vertical.yaml` manifest. `inh-contracts` gains the pack contract/loader (`load_vertical`) and discovery (`discover_packs` off a `VERTICAL_PACKS_DIR`, `discover_entry_point_packs` off the `inherent.verticals` entry-point group) — both feature-off by default. `inh-ingestion-svc` gains a `numbered_sections` chunking strategy (a new, pack-driven precedence level below the explicit per-document override) and a pluggable `Tagger`/`RulesTagger` chunk-tagging activity that writes tags into chunk metadata and a filterable Weaviate `tags` TEXT_ARRAY property. `inh-public-api-svc`'s `SearchRequest` gains `filters` (field → value/values) applied on top of `document_ids` across all search modes, validated against the workspace's bound pack. Workspace → pack binding for a hand-onboarded pilot is now wired end-to-end via one operator setting, `WORKSPACE_VERTICAL_PACKS` (`ws_abc=support,ws_def=handbook`), read identically by both services and resolved outside workflow code (Temporal determinism, #38); malformed entries fail the service to start. Every existing workspace/document/collection with no pack bound is completely unaffected. See `docs/reference/vertical-packs.md`. (#390)
+
+### Changed
+
+- DOCX/PDF extraction now preserves document structure instead of flattening it: DOCX walks paragraphs and tables in document order, keeps each heading on its own line, resolves automatic outline/list numbering (decimal, letter, roman, bullet) inline, and renders tables as markdown tables; PDF extraction keeps per-page line breaks intact and conservatively rejoins line-wrap hyphenation. (#389)
+
+### Fixed
+
+- **MCP `list_workspaces` returned `name: null` (bare UUIDs) for workspaces.** The tool only read `workspace_metadata.metadata.name`, which is usually empty; the canonical name is Mongo `workspaces.name`. It now reads Mongo first (new best-effort `DatabaseService.get_workspace_names_in_mongo`, falls back to the metadata name, then `null`; a Mongo failure degrades to ids instead of failing the listing). Authorization is unchanged.
+- **`GET /admin/workspaces/{id}/purge/{job}` returned HTTP 500 for every completed purge (#395, #399).** The route read the workflow result through an untyped Temporal handle, which decodes the result to a plain dict, so `result.residue` raised; it now requests `PurgeWorkspaceResult`. Found by the pilot-flow compose E2E.
+- **Search results and pack MCP profile tools never carried a section heading (#390, #392, #399).** The chunker's per-chunk `section_heading` reached Postgres only; `inh-ingestion-svc` now also writes it to a new Weaviate `section_heading` property (added to existing collections by the existing reconcile step) and `inh-public-api-svc` selects it, so `metadata.section_heading` and the profile tool's `section_heading` are populated. Upgrade `inh-ingestion-svc` before `inh-public-api-svc`, as with every earlier chunk property.
+- **Audit events dropped `returned_chunk_ids` on the way into Mongo `audit_logs` (#41, #393, #399).** The public API publishes the ids on every retrieval event, but the ingestion-side writer never stored them; they are now persisted (empty list when absent).
+
+## [0.7.1] — 2026-09-28
 
 ### Security
 
@@ -35,9 +71,33 @@ All notable changes to Inherent are documented here. The format follows
   tenant-wide opt-out and rejects only `""`. None of the three was reachable
   from an HTTP route, so this closes a latent shape rather than an active
   vulnerability.
+- **Per-identity entitlement quotas (#309) now also enforced on REST v1
+  writes, not just MCP (#365).** `check_quota` previously had exactly two
+  call sites, both in the MCP dispatcher; `POST /v1/documents` and
+  `POST /v1/conversations/{id}/turns` went straight from auth to intake, so a
+  principal with `max_documents`/`writes_per_day` configured was unrestricted
+  over REST. Both routes now call `check_quota` before intake and render a
+  denial as REST's existing 429 `RateLimitError` contract. No-op for the
+  shipped default (`NullEntitlementsProvider` = unlimited for everyone).
+- **`max_documents`'s check-then-act race documented and pinned by test
+  (#366).** `_check_max_documents`'s unlocked `SELECT COUNT(*)` and the
+  later, separate write that increments it are not atomic; concurrent
+  callers at the boundary can both pass. Left unfixed by design (moving
+  enforcement past the S3 upload in `document_intake.py` is a real,
+  out-of-scope design change) but now documented at the check site with its
+  bound (overshoot <= concurrent racing callers) and pinned by
+  `TestMaxDocumentsRace`. Unreachable in the shipped default, same as #365.
 
 ### Fixed
 
+- **Helm chart pulls MinIO from quay.io (#384, #383).** MinIO removed the
+  `minio/minio` and `minio/mc` repositories from Docker Hub, so a fresh
+  `helm install`/upgrade or pod reschedule on the Azure prod profile hit
+  `ImagePullBackOff` on the MinIO StatefulSet and bucket-init Job.
+  `charts/inherent/values.yaml` now points both at `quay.io/minio/*` (same
+  pinned tags). Clusters overriding `minio.image.repository` /
+  `minio.mcImage.repository` must update the override. docker-compose is
+  unaffected (it runs `s3rver`, not MinIO).
 - **`_delivery_count` and five sibling Redis MQ guards survive `python -O`
   (#256).** Bare `assert self._redis is not None` statements are stripped
   under `-O`/`PYTHONOPTIMIZE=1`, moving the failure from a clear assertion to
@@ -57,6 +117,35 @@ All notable changes to Inherent are documented here. The format follows
   wrong token budget for anyone reasoning about chunk sizing from it. It now
   points at `EMBEDDING_MAX_TOKENS` as the source of truth, and a test pins
   that default against the default model's limit so the two cannot drift.
+- **`workspace_metadata.document_count` no longer drifts permanently low
+  after a conversation is deleted and re-ingested (#364).**
+  `ConversationMemoryWorkflow` decided `document_delta` from workflow-local
+  `self._document_created`, which stayed `True` forever once set -- a
+  `DELETE /v1/conversations/{external_id}` removes the `processed_documents`
+  row without terminating the still-running workflow, so the next flush's
+  `INSERT ... ON CONFLICT` inserted a brand-new row but the stale flag still
+  produced `document_delta=0`, under-counting the workspace's document total
+  for good. `document_delta` is now derived from the database's own
+  insert-vs-update signal (`(xmax = 0)` on the upsert, threaded out via
+  `StoreDocumentOutput.document_row_inserted`), mirroring the #110 fencing
+  check's shape of pushing the decision into the transaction that can see
+  it.
+- **`ConversationMemoryWorkflow` no longer loses buffered turns when a flush
+  activity fails (#363).** `_flush` cleared the turn buffer before running
+  redact/chunk/store/stats with nothing catching a failure, and with no
+  `retry_policy` on `start_workflow` an exhausted activity retry (e.g.
+  `redact_turns`, `maximum_attempts=1` by design) put the whole workflow
+  execution into a terminal Failed state -- silently discarding every
+  buffered turn after the caller had already received `202 Accepted`. A
+  failed flush is now dead-lettered into the existing `dead_letter_jobs`
+  table (`record_dead_letter`, widened by a per-batch `dedup_key` -- see
+  migration 021 -- so one long-lived conversation run can dead-letter more
+  than once without colliding with itself) with enough identifiers and, when
+  safe, already-redacted text to replay the batch by hand; a failure at
+  `redact_turns` itself stores no raw text (see `redact.py`'s "ONE AND ONLY
+  place" invariant) and points at Temporal's own signal history instead. If
+  the dead-letter write itself also fails, the workflow logs CRITICAL rather
+  than crashing, and keeps running so later turns still flush normally.
 
 ### Changed
 
@@ -67,6 +156,8 @@ All notable changes to Inherent are documented here. The format follows
   CI, and skipped the Test and coverage steps behind it. A parity guard test
   now fails if a package CI typechecks is absent from the target.
 - Legacy `.xls`/`.ppt` upload rejections now add a bespoke sentence naming the modern replacement (`.xlsx`/`.pptx`) on top of the existing generic supported-types message, on both REST and MCP (#192).
+- REST uploads declaring the generic `application/octet-stream` now store the resolved spec's specific `content_type` label (e.g. `text/x-go` for a `.go` file) instead of the generic string verbatim, matching what MCP already stores for the identical file; a specific declared type is still preserved verbatim on both surfaces (#211).
+- `inherent` CLI ships as `0.7.1` on PyPI via the per-package Trusted Publisher environments, after the `0.7.1rc1` TestPyPI dry run (#398, #397, #388, #386).
 
 ### Removed
 
