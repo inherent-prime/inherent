@@ -281,7 +281,12 @@ class TestActivityImageOCR:
         from PIL import Image, ImageDraw, ImageFont
 
         image = Image.new("RGB", (600, 200), "white")
-        font = ImageFont.load_default(size=48)
+        # `size=` needs Pillow >= 10.1; the `ocr` extra allows 10.0. The
+        # default bitmap font is too small to OCR reliably, so skip there.
+        try:
+            font = ImageFont.load_default(size=48)
+        except TypeError:
+            pytest.skip("Pillow < 10.1: load_default(size=) unavailable")
         ImageDraw.Draw(image).text((40, 70), "INHERENT OCR", fill="black", font=font)
 
         buffer = io.BytesIO()
