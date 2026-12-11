@@ -2277,7 +2277,11 @@ def _probe_audio_duration_seconds(path: str) -> float | None:
             if container.duration is None:
                 return None
             # container.duration is in av.time_base units (microseconds).
+            # av.time_base is the int 1_000_000, so divide (not multiply).
             return float(container.duration) / av.time_base
+    except MemoryError:
+        # OOM must stay visible/retryable, never look like "unknown duration" (#206).
+        raise
     except Exception:
         return None
 
@@ -2318,7 +2322,10 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
 
     Duration over ``ASR_MAX_DURATION_SECONDS`` raises a non-retryable
     ``ApplicationError`` (document fails with an actionable message) — never
-    accept-then-garble a multi-hour recording.
+    accept-then-garble a multi-hour recording. The cap is a compute guard, so
+    it applies only when the ``asr`` extra is installed: without it nothing is
+    decoded (PyAV ships with faster-whisper), and any length gets the
+    placeholder.
 
     ``MemoryError`` is deliberately NOT caught -- an OOM must stay retryable
     / visible rather than look like a successful empty transcript (#206).

@@ -167,7 +167,7 @@ Model weights live under `HF_HOME` (Compose overlay defaults to
 | `ASR_MODEL_SIZE` | `base` | faster-whisper model (`tiny` / `base` / `small` / `*.en`) | no |
 | `ASR_DEVICE` | `cpu` | `cpu` (default) or `cuda` when a GPU is available | no |
 | `ASR_COMPUTE_TYPE` | `int8` | CTranslate2 compute type (`int8` on CPU; `float16` typical on CUDA) | no |
-| `ASR_MAX_DURATION_SECONDS` | `7200` | Reject longer audio with a non-retryable extraction error | no |
+| `ASR_MAX_DURATION_SECONDS` | `7200` | Reject longer audio with a non-retryable extraction error (only when the `asr` extra is installed; otherwise any length gets the placeholder) | no |
 | `HF_HOME` | unset (library default `~/.cache/huggingface`) | Model weight cache directory | no |
 
 `extract_text` uses a **60-minute** Temporal activity timeout for `audio/*`

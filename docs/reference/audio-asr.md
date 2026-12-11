@@ -56,7 +56,8 @@ inh-ingestion-svc (Temporal document_ingestion)
 | --- | --- |
 | `import faster_whisper` fails | Return `[audio: <name>, transcription unavailable]`; doc continues to `processed` |
 | Model load soft-fails | Same placeholder |
-| Duration > `ASR_MAX_DURATION_SECONDS` (7200) | Raise non-retryable error → document `failed` |
+| Duration > `ASR_MAX_DURATION_SECONDS` (7200), `asr` extra installed | Raise non-retryable error → document `failed` |
+| Any duration, `asr` extra absent | Placeholder (nothing decoded, so no cap needed) |
 | `MemoryError` | Propagate (never wrap as placeholder) |
 | Else | Lazy-load `WhisperModel` once per process; write temp file; PyAV duration probe; `transcribe`; join with `[t=MM:SS]` every ~30s |
 

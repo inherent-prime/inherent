@@ -32,6 +32,10 @@ FILENAME = "meeting.mp3"
 PLACEHOLDER = f"[audio: {FILENAME}, transcription unavailable]"
 
 
+# The autouse fixture below stubs the probe; keep the real one for probe tests.
+_REAL_PROBE = extract_module._probe_audio_duration_seconds
+
+
 @pytest.fixture(autouse=True)
 def cleanup_test_data(monkeypatch):
     """Keep these offline (no Postgres) and reset the ASR model singleton."""
@@ -197,6 +201,33 @@ class TestExtractAudioText:
         # transcribe must not have been reached
         instance = model_cls.return_value
         instance.transcribe.assert_not_called()
+
+    def test_probe_memory_error_propagates(self, monkeypatch, tmp_path):
+        """An OOM inside the PyAV duration probe is not swallowed as None (#206)."""
+        fake_av = types.ModuleType("av")
+        fake_av.time_base = 1_000_000
+
+        def _open(_path):
+            raise MemoryError("oom")
+
+        fake_av.open = _open
+        monkeypatch.setitem(sys.modules, "av", fake_av)
+        with pytest.raises(MemoryError):
+            _REAL_PROBE(str(tmp_path / "a.wav"))
+
+    def test_probe_other_errors_return_none(self, monkeypatch, tmp_path):
+        fake_av = types.ModuleType("av")
+        fake_av.time_base = 1_000_000
+        fake_av.open = MagicMock(side_effect=ValueError("bad container"))
+        monkeypatch.setitem(sys.modules, "av", fake_av)
+        assert _REAL_PROBE(str(tmp_path / "a.wav")) is None
+
+    def test_duration_cap_not_enforced_without_asr_extra(self, monkeypatch):
+        """Contract: the cap guards ASR compute; without the extra, any length
+        degrades to the placeholder (nothing is decoded)."""
+        _block_asr_imports(monkeypatch)
+        monkeypatch.setattr(extract_module, "_probe_audio_duration_seconds", lambda _p: 99999.0)
+        assert _extract_audio_text(AUDIO_BYTES, FILENAME) == PLACEHOLDER
 
     def test_placeholder_string_is_stable(self):
         """Pin the exact issue-#128 placeholder shape agents can grep for."""
