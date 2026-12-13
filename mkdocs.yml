@@ -90,6 +90,7 @@ nav:
       - MCP tools: reference/mcp-tools.md
       - Configuration: reference/configuration.md
       - Supported file types: reference/file-types.md
+      - Optional audio ASR: reference/audio-asr.md
       - Vertical packs: reference/vertical-packs.md
       - Retrieval evals: reference/retrieval-evals.md
       - Search ranking: reference/search-ranking.md

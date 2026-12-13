@@ -22,12 +22,15 @@ TestFileTypeRegistryDispatch``), never a silent lossy decode:
   so, instead of a bare ``KeyError`` crashing the Temporal worker.
 """
 
+import asyncio
 import datetime
 import email
 import io
 import re
+import threading
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from typing import Any
 from urllib.parse import unquote
@@ -150,7 +153,14 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
     # persisted by the #122 upload-time extension fallback resolves the same
     # way here that it did at intake -- see `_resolve_extractor`.
     extractor = _resolve_extractor(content_type, input.original_filename)
-    text = extractor(content, input.original_filename)
+    # Extractors are synchronous and CPU-bound; running one on the event loop
+    # stalls health checks and every other activity (#128).
+    if extractor is EXTRACTORS["audio_asr"]:
+        text = await asyncio.get_running_loop().run_in_executor(
+            _asr_executor, extractor, content, input.original_filename
+        )
+    else:
+        text = await asyncio.to_thread(extractor, content, input.original_filename)
 
     # Run data quality checks on extracted text
     from src.services.quality import DataQualityService
@@ -293,6 +303,9 @@ EXTRACTORS: dict[str, Callable[[bytes, str], str]] = {
     # #127: SRT and WebVTT share one cue parser (see `_extract_subtitle_text`).
     "srt": lambda content, filename: _extract_subtitle_text(content, filename),
     "vtt": lambda content, filename: _extract_subtitle_text(content, filename),
+    # #128: mp3/wav/m4a share one ASR extractor (optional `asr` extra;
+    # missing faster-whisper → placeholder, same shape as OCR).
+    "audio_asr": lambda content, filename: _extract_audio_text(content, filename),
 }
 
 
@@ -1303,19 +1316,39 @@ def _extract_pptx_text(content: bytes) -> str:
     return "\n\n".join(slide_parts)
 
 
-def _extract_image_text(content: bytes, original_filename: str) -> str:
-    """Extract text from a PNG image via Tesseract OCR with graceful fallback.
+# Soft cap on multi-page image OCR (#120). Pathological multi-page TIFFs
+# (scanner dumps, fax archives) can be thousands of pages; OCR is CPU-
+# expensive, so stop after this many frames. Single-frame images are
+# unaffected. Parallel to `_MAX_PPTX_SLIDES` / `_MAX_XLSX_CELLS`.
+_MAX_IMAGE_OCR_PAGES = 50
 
-    OCR is an optional capability (requires the ``ocr`` extra plus the
-    ``tesseract`` system binary). When OCR is unavailable -- the libraries
-    are not installed, the tesseract binary is missing, or the image simply
-    contains no readable text -- this returns a minimal placeholder instead
-    of raising. The placeholder keeps the document flowing through the
-    pipeline (0 useful chunks, but not a hard failure) so a missing OCR
-    install never crashes ingestion.
+
+def _extract_image_text(content: bytes, original_filename: str) -> str:
+    """Extract text from an image via Tesseract OCR with graceful fallback (#61, #120).
+
+    Accepts any Pillow-decodable still image the registry routes to
+    ``image_ocr`` (PNG, JPEG, WebP, TIFF, BMP). OCR is an optional
+    capability (requires the ``ocr`` extra plus the ``tesseract`` system
+    binary). When OCR is unavailable -- the libraries are not installed, the
+    tesseract binary is missing, or the image simply contains no readable
+    text -- this returns a minimal placeholder instead of raising. The
+    placeholder keeps the document flowing through the pipeline (0 useful
+    chunks, but not a hard failure) so a missing OCR install never crashes
+    ingestion.
+
+    Multi-page TIFF (#120): only when Pillow reports ``format == "TIFF"``
+    and ``n_frames > 1``. Iterates frames via ``PIL.ImageSequence``, OCRs
+    each page up to ``_MAX_IMAGE_OCR_PAGES``, and joins non-empty results
+    with ``## Page N`` markers (same section-marker style as PPTX slides),
+    followed by a truncation notice when pages were dropped by the cap.
+    Animated non-TIFF formats (APNG, animated WebP) deliberately stay on
+    the single-frame path -- frame iteration is for document pages, not
+    animation frames. Single-frame images (PNG/JPEG/WebP/BMP, or a 1-page
+    TIFF) keep the original bare-text return shape so existing PNG
+    behavior is unchanged.
 
     Args:
-        content: Raw PNG bytes.
+        content: Raw image bytes.
         original_filename: Original filename, used in the fallback placeholder.
 
     Returns:
@@ -1326,7 +1359,7 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
 
     try:
         import pytesseract
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         logger.warning(
             "OCR libraries not available (install the 'ocr' extra: pytesseract, pillow); "
@@ -1337,7 +1370,48 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
 
     try:
         image = Image.open(io.BytesIO(content))
-        text = pytesseract.image_to_string(image)
+        n_frames = getattr(image, "n_frames", 1)
+        # Gate multipage OCR to TIFF only. Pillow also sets n_frames > 1 for
+        # animated WebP/APNG; OCRing those frames would burn CPU and emit
+        # misleading ``## Page N`` markers for animation, not document pages.
+        # getattr: test fakes (and odd Pillow objects) may omit ``format``.
+        is_multipage_tiff = getattr(image, "format", None) == "TIFF" and n_frames > 1
+        if is_multipage_tiff:
+            from PIL import ImageSequence
+
+            page_parts: list[str] = []
+            any_text = False
+            for page_num, page in enumerate(ImageSequence.Iterator(image), start=1):
+                if page_num > _MAX_IMAGE_OCR_PAGES:
+                    logger.warning(
+                        "Image OCR page cap reached; stopping further pages",
+                        filename=original_filename,
+                        page_cap=_MAX_IMAGE_OCR_PAGES,
+                        total_frames=n_frames,
+                    )
+                    break
+                page_text = pytesseract.image_to_string(ImageOps.exif_transpose(page)).strip()
+                if page_text:
+                    any_text = True
+                    page_parts.append(f"## Page {page_num}\n{page_text}")
+                else:
+                    page_parts.append(f"## Page {page_num}")
+            notice = ""
+            if n_frames > _MAX_IMAGE_OCR_PAGES:
+                notice = (
+                    f"\n\n[truncated: only the first {_MAX_IMAGE_OCR_PAGES} "
+                    f"of {n_frames} pages were OCR'd]"
+                )
+            if not any_text:
+                logger.warning(
+                    "OCR produced no text for multi-page image; returning placeholder",
+                    filename=original_filename,
+                )
+                return placeholder + notice
+            return "\n\n".join(page_parts) + notice
+
+        # Applies EXIF rotation; the copy also drops format "MPO", which pytesseract rejects.
+        text = pytesseract.image_to_string(ImageOps.exif_transpose(image))
     except pytesseract.TesseractNotFoundError:
         logger.warning(
             "Tesseract binary not found; install the 'tesseract-ocr' system package. "
@@ -2135,3 +2209,218 @@ def _extract_subtitle_text(content: bytes, filename: str) -> str:
             parts.append(_timestamp_to_marker(start_timestamp))
         parts.append(cue_text)
     return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# #128: audio ASR behind optional `asr` extra (faster-whisper)
+# ---------------------------------------------------------------------------
+
+# Process-level singleton so every audio file does not re-download / re-load
+# the Whisper weights (Sprint 0: warm load ~2s vs cold ~30s + download).
+# Cleared in tests via `extract_module._asr_model = None`.
+_asr_model = None
+_asr_model_key: tuple[str, str, str] | None = None
+_asr_model_lock = threading.Lock()
+
+# One transcription at a time: each already uses several CPU threads, and a
+# dedicated pool keeps queued audio from occupying the default to_thread pool.
+# shortcut: queue wait counts against the 60-min activity timeout; raise
+# max_workers (or add a dedicated ASR task queue) if audio backlogs form.
+_asr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
+
+# Coarse citation markers every N seconds of audio (time-based, not every
+# Whisper segment — segment count varies wildly with speaking rate, while
+# wall-clock buckets stay citable the same way #127's [t=MM:SS] markers are).
+_ASR_MARKER_EVERY_SECONDS = 30
+
+
+def _seconds_to_asr_marker(seconds: float) -> str:
+    """Format a Whisper segment start (seconds) as ``[t=MM:SS]`` (#128).
+
+    Matches #127's MM:SS shape: hours fold into minutes (90 min → ``90:00``).
+    """
+    total = max(0, int(seconds))
+    minutes = total // 60
+    secs = total % 60
+    return f"[t={minutes:02d}:{secs:02d}]"
+
+
+def _format_asr_transcript(segments) -> str:
+    """Join segment texts with a ``[t=MM:SS]`` marker every ~30s of audio."""
+    parts: list[str] = []
+    last_bucket = -1
+    for seg in segments:
+        text = (getattr(seg, "text", None) or "").strip()
+        if not text:
+            continue
+        start = float(getattr(seg, "start", 0.0) or 0.0)
+        bucket = int(start // _ASR_MARKER_EVERY_SECONDS)
+        if bucket != last_bucket:
+            parts.append(_seconds_to_asr_marker(start))
+            last_bucket = bucket
+        parts.append(text)
+    return " ".join(parts)
+
+
+def _probe_audio_duration_seconds(path: str) -> float | None:
+    """Best-effort duration via PyAV before Whisper runs (early cost guard).
+
+    Returns None when duration cannot be read — caller falls back to
+    ``TranscriptionInfo.duration`` after ``transcribe`` returns.
+    """
+    try:
+        import av
+    except ImportError:
+        return None
+    try:
+        with av.open(path) as container:
+            if container.duration is None:
+                return None
+            # container.duration is in av.time_base units (microseconds).
+            # av.time_base is the int 1_000_000, so divide (not multiply).
+            return float(container.duration) / av.time_base
+    except MemoryError:
+        # OOM must stay visible/retryable, never look like "unknown duration" (#206).
+        raise
+    except Exception:
+        return None
+
+
+def _get_asr_model():
+    """Lazy-load ``faster_whisper.WhisperModel`` once per process.
+
+    Reloads if ``ASR_MODEL_SIZE`` / device / compute_type change (rare).
+    """
+    global _asr_model, _asr_model_key
+    from src.config.settings import get_settings
+
+    settings = get_settings()
+    key = (settings.asr_model_size, settings.asr_device, settings.asr_compute_type)
+    with _asr_model_lock:
+        if _asr_model is not None and _asr_model_key == key:
+            return _asr_model
+
+        from faster_whisper import WhisperModel
+
+        _asr_model = WhisperModel(
+            settings.asr_model_size,
+            device=settings.asr_device,
+            compute_type=settings.asr_compute_type,
+        )
+        _asr_model_key = key
+        return _asr_model
+
+
+def _extract_audio_text(content: bytes, filename: str) -> str:
+    """Extract text from audio via optional ASR, or return a placeholder (#128).
+
+    Mirrors ``_extract_image_text`` (OCR): the ``asr`` extra
+    (``faster-whisper``) is optional. When the library is missing, the model
+    cannot load, or transcription yields nothing usable, return
+    ``[audio: <name>, transcription unavailable]`` so the document still
+    flows through the pipeline instead of hard-failing.
+
+    Duration over ``ASR_MAX_DURATION_SECONDS`` raises a non-retryable
+    ``ApplicationError`` (document fails with an actionable message) — never
+    accept-then-garble a multi-hour recording. The cap is a compute guard, so
+    it applies only when the ``asr`` extra is installed: without it nothing is
+    decoded (PyAV ships with faster-whisper), and any length gets the
+    placeholder.
+
+    ``MemoryError`` is deliberately NOT caught -- an OOM must stay retryable
+    / visible rather than look like a successful empty transcript (#206).
+
+    Successful transcripts include coarse ``[t=MM:SS]`` markers every
+    ``_ASR_MARKER_EVERY_SECONDS`` of audio.
+    """
+    placeholder = f"[audio: {filename}, transcription unavailable]"
+
+    try:
+        from faster_whisper import WhisperModel  # noqa: F401 — presence check
+    except ImportError:
+        logger.warning(
+            "ASR libraries not available (install the 'asr' extra: faster-whisper); "
+            "returning placeholder for audio",
+            filename=filename,
+        )
+        return placeholder
+
+    try:
+        model = _get_asr_model()
+    except MemoryError:
+        raise
+    except Exception as e:
+        logger.warning(
+            "ASR model load failed; returning placeholder for audio",
+            filename=filename,
+            error=str(e),
+        )
+        return placeholder
+
+    from src.config.settings import get_settings
+
+    max_duration = get_settings().asr_max_duration_seconds
+
+    # faster-whisper wants a filesystem path (or ndarray). Write a temp file
+    # so we never require callers to stage audio themselves.
+    import tempfile
+    from pathlib import Path
+
+    suffix = Path(filename).suffix.lower() or ".bin"
+    tmp_path: str | None = None
+    parts: list[str] = []
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+
+        probed = _probe_audio_duration_seconds(tmp_path)
+        if probed is not None and probed > max_duration:
+            raise ApplicationError(
+                f"Audio duration ({probed:.0f}s) exceeds the "
+                f"{max_duration}s limit for '{filename}'. "
+                f"Trim the recording or raise ASR_MAX_DURATION_SECONDS.",
+                type="AudioDurationExceeded",
+                non_retryable=True,
+            )
+
+        try:
+            segments, info = model.transcribe(tmp_path, beam_size=1)
+            duration = getattr(info, "duration", None)
+            if duration is not None and float(duration) > max_duration:
+                raise ApplicationError(
+                    f"Audio duration ({float(duration):.0f}s) exceeds the "
+                    f"{max_duration}s limit for '{filename}'. "
+                    f"Trim the recording or raise ASR_MAX_DURATION_SECONDS.",
+                    type="AudioDurationExceeded",
+                    non_retryable=True,
+                )
+            transcript = _format_asr_transcript(segments)
+            if transcript:
+                parts = [transcript]
+        except ApplicationError:
+            raise
+        except MemoryError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "ASR transcription failed; returning placeholder for audio",
+                filename=filename,
+                error=str(e),
+            )
+            return placeholder
+    finally:
+        if tmp_path is not None:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Failed to remove ASR temp file", path=tmp_path)
+
+    if not parts:
+        logger.warning(
+            "ASR produced no text for audio; returning placeholder",
+            filename=filename,
+        )
+        return placeholder
+
+    return parts[0]

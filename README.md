@@ -44,6 +44,7 @@ https://github.com/user-attachments/assets/c01c0e25-c995-4e70-b07c-ce6da2ff393d
 | Outdated content outranking current content | Re-upload a file under the same name and it is reindexed in place; the old text stops being retrievable. See [Keeping content current](docs/keeping-content-current.md). |
 | Sensitive data and who can see it | Self-host it. Each workspace is a security boundary, and API keys can be scoped to a single workspace. See the [access-control model](docs/access-control.md). |
 | Content in many formats | Text, Markdown, PDF, DOCX, source code, and [more](docs/reference/file-types.md) are extracted, chunked, embedded, and indexed for you. |
+| Audio and image content | PNG OCR (`ocr` extra) and [MP3/WAV/M4A transcription](docs/reference/audio-asr.md) (`asr` extra) are opt-in; without the extra the file indexes as a placeholder. |
 | Not knowing if search is any good | Run your own test queries with `inherent eval run` to measure hit rate, and check a per-workspace retrieval scorecard. See [retrieval evals](docs/reference/retrieval-evals.md). |
 
 ## Quickstart

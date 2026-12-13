@@ -197,6 +197,26 @@ class TestIntakeDocumentValidation:
                 content_type="text/plain",
             )
 
+    async def test_oversized_audio_inherits_global_50mb_cap(self, mock_db, mock_storage, mock_mq):
+        """#128: audio specs leave max_size_bytes=None so they inherit the
+        global 50 MiB cap — must not silently raise the upload limit.
+        Size is checked before magic sniff, so any payload over the cap is
+        enough to pin the gate."""
+        big_content = b"x" * (50 * 1024 * 1024 + 1)
+        p1, p2 = _patches(mock_storage, mock_mq)
+        with p1, p2, pytest.raises(BadRequestError) as exc_info:
+            await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=big_content,
+                filename="long.wav",
+                content_type="audio/wav",
+            )
+        assert "50 MB" in exc_info.value.detail
+        mock_storage.upload_file.assert_not_awaited()
+        mock_db.create_or_reset_pending_document.assert_not_awaited()
+
 
 class TestIntakeDocumentExplicitlyRejectedLegacyFormats:
     """#124/#126: legacy .doc and Outlook .msg are intentionally NOT in
@@ -427,6 +447,49 @@ class TestIntakeDocumentMagicByteSniffing:
                 content_type="application/pdf",
             )
         assert "empty" in str(exc_info.value).lower()
+
+    @pytest.mark.parametrize(
+        ("content", "filename", "content_type"),
+        [
+            (b"\xff\xd8\xff fake jpeg", "scan.jpg", "image/jpeg"),
+            (b"RIFF\x00\x00\x00\x00WEBP fake", "scan.webp", "image/webp"),
+            (b"II*\x00 fake tiff", "scan.tiff", "image/tiff"),
+            (b"MM\x00* fake tiff be", "scan.tif", "image/tiff"),
+            (b"BM fake bmp", "scan.bmp", "image/bmp"),
+        ],
+        ids=["jpeg", "webp", "tiff-le", "tiff-be", "bmp"],
+    )
+    async def test_image_ocr_siblings_accepted(
+        self, mock_db, mock_storage, mock_mq, content, filename, content_type
+    ):
+        """#120: JPEG/WebP/TIFF/BMP pass intake (REST OCR path)."""
+        p1, p2 = _patches(mock_storage, mock_mq)
+        with p1, p2:
+            result = await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=content,
+                filename=filename,
+                content_type=content_type,
+            )
+        assert result.status == "pending"
+        assert result.mime_type == content_type
+
+    async def test_jpeg_bytes_declared_as_text_plain_rejected(self, mock_db, mock_storage, mock_mq):
+        """#120: mislabeled JPEG is rejected at sniff, same as PNG."""
+        p1, p2 = _patches(mock_storage, mock_mq)
+        with p1, p2, pytest.raises(BadRequestError) as exc_info:
+            await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=b"\xff\xd8\xff fake jpeg",
+                filename="notes.txt",
+                content_type="text/plain",
+            )
+        detail = str(exc_info.value).lower()
+        assert "jpeg" in detail or "mismatch" in detail or "signature" in detail
 
 
 class TestIntakeDocumentExtensionConsistency:
