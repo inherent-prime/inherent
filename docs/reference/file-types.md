@@ -48,6 +48,9 @@ the build if this table and the registry ever disagree.
 | code | `.py`, `.js`, `.ts`, `.tsx`, `.jsx`, `.go`, `.java`, `.rs`, `.c`, `.h`, `.cpp`, `.cs`, `.rb`, `.php`, `.swift`, `.kt`, `.scala`, `.sh`, `.sql`, `.r`, `.lua` | `text/x-python`, `application/javascript`, `text/javascript`, `application/typescript`, `text/x-go`, `text/x-java-source`, `text/x-rustsrc`, `text/x-csrc`, `text/x-chdr`, `text/x-c++src`, `text/x-csharp`, `text/x-ruby`, `text/x-php`, `text/x-swift`, `text/x-kotlin`, `text/x-scala`, `application/x-sh`, `text/x-sh`, `application/sql`, `text/x-sql`, `text/x-r-source`, `text/x-lua` | rest + mcp | code | — |
 | srt | `.srt` | `application/x-subrip` | rest + mcp | prose | — |
 | vtt | `.vtt` | `text/vtt` | rest + mcp | prose | — |
+| mp3 | `.mp3` | `audio/mpeg`, `audio/mp3` | rest | prose | `asr` |
+| wav | `.wav` | `audio/wav`, `audio/x-wav` | rest | prose | `asr` |
+| m4a | `.m4a` | `audio/mp4`, `audio/x-m4a` | rest | prose | `asr` |
 
 <!-- END GENERATED FILE TYPES TABLE -->
 
@@ -61,10 +64,13 @@ type (`prose`, `tabular`, `structured`, `media`).
 
 **Extra required**: a pyproject optional-dependency group that must be
 installed for extraction to produce real text instead of degrading. Today
-only the image OCR formats (`image/png`, `image/jpeg`, `image/webp`,
-`image/tiff`, `image/bmp`) share one (`ocr` — pytesseract + Pillow, plus the
-`tesseract` system binary): without it, OCR falls back to a placeholder
-string instead of failing the upload.
+the image OCR formats (`image/png`, `image/jpeg`, `image/webp`,
+`image/tiff`, `image/bmp`) use `ocr` (pytesseract + Pillow, plus the
+`tesseract` system binary) and audio (`audio/mpeg` / `audio/mp3`,
+`audio/wav` / `audio/x-wav`, `audio/mp4` / `audio/x-m4a`) uses `asr`
+(`faster-whisper`, opt-in, see #128): without the matching extra,
+extraction falls back to a placeholder string instead of failing the
+upload.
 
 ## Structure-preserving DOCX/PDF extraction (#389)
 
@@ -147,9 +153,9 @@ A content type reaching the ingestion extractor with no registry entry (or a
 registry entry whose extractor isn't wired up) fails the document with a
 clear `error_message` — there is no default "decode it as text and hope"
 fallback. A format whose extraction needs an optional dependency that isn't
-installed (currently image OCR via the `ocr` extra — PNG/JPEG/WebP/TIFF/BMP)
-degrades to a placeholder instead of failing, per that format's `degradation`
-setting.
+installed (image OCR via the `ocr` extra — PNG/JPEG/WebP/TIFF/BMP; audio
+via the `asr` extra) degrades to a placeholder instead of failing, per that
+format's `degradation` setting.
 
 **Legacy formats.** Legacy `application/msword` (.doc) and Outlook
 `application/vnd.ms-outlook` (.msg) have no registry entry and are rejected

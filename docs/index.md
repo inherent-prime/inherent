@@ -9,7 +9,8 @@ and retrieval layer for a private RAG system, exposed over REST and MCP.
 You connect sources — plain text, Markdown, CSV, HTML, PDF, JSON, DOCX,
 XLSX, PPTX, images via OCR (PNG/JPEG/WebP/TIFF/BMP), EML, EPUB, RTF, ODT,
 YAML/TOML/XML, source code
-(Python, JS/TS, Go, Java, Rust, and more), SRT/WebVTT transcripts — see the
+(Python, JS/TS, Go, Java, Rust, and more), SRT/WebVTT transcripts, audio
+(MP3/WAV/M4A via optional ASR) — see the
 full [supported file types](reference/file-types.md) list — and Inherent
 extracts, chunks, embeds, stores, and serves retrieval with citations,
 permissions, and freshness signals.
@@ -39,6 +40,7 @@ Use `make quickstart` when contributing from a checkout.
 | Call the API — every endpoint, with curl examples | [API examples](examples/README.md) · [REST API reference](reference/rest-api.md) |
 | Wire an agent over MCP | [MCP tools reference](reference/mcp-tools.md) |
 | Configure the services | [Configuration reference](reference/configuration.md) |
+| Understand optional audio ASR (STT) | [Optional audio ASR](reference/audio-asr.md) |
 | See what changed in each release | [Release notes](release-notes.md) |
 | Understand the design decisions | [ADR index](adr/README.md) |
 | Contribute, report a vulnerability, get help | [Contributing](community/contributing.md) · [Security](community/security.md) · [Support](community/support.md) |

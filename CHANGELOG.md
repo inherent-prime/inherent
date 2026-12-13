@@ -21,6 +21,7 @@ All notable changes to Inherent are documented here. The format follows
   REST-only; GIF remains out of scope. Docs regenerated from
   `FILE_TYPE_REGISTRY`. EXIF orientation is applied before OCR, MPO JPEGs
   are read, and a TIFF over the page cap says it was truncated. (#233, #120)
+- **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
 
 ### Fixed
 
