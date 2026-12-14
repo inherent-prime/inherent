@@ -4,7 +4,7 @@ services:
     container_name: inherent-oss-postgres
     restart: unless-stopped
     ports:
-      - "15432:5432"
+      - "127.0.0.1:15432:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
@@ -73,7 +73,7 @@ services:
     container_name: inherent-oss-mongodb
     restart: unless-stopped
     ports:
-      - "27018:27017"
+      - "127.0.0.1:27018:27017"
     volumes:
       - mongodb_data:/data/db
     healthcheck:
@@ -89,8 +89,8 @@ services:
     container_name: inherent-oss-weaviate
     restart: unless-stopped
     ports:
-      - "18080:8080"
-      - "15051:50051"
+      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:15051:50051"
     environment:
       QUERY_DEFAULTS_LIMIT: 25
       # API-key auth (#3). Dev defaults the key for convenience; both services
@@ -120,7 +120,7 @@ services:
     container_name: inherent-oss-valkey
     restart: unless-stopped
     ports:
-      - "16379:6379"
+      - "127.0.0.1:16379:6379"
     command: valkey-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
     volumes:
       - valkey_data:/data
@@ -145,7 +145,7 @@ services:
     container_name: inherent-oss-s3rver
     restart: unless-stopped
     ports:
-      - "19000:9000"
+      - "127.0.0.1:19000:9000"
     command: ["-d", "/data", "-a", "0.0.0.0", "-p", "9000", "--no-vhost-buckets", "--configure-bucket", "inherent-documents"]
     volumes:
       - s3_data:/data
@@ -166,7 +166,7 @@ services:
     container_name: inherent-oss-tei
     restart: unless-stopped
     ports:
-      - "18088:80"
+      - "127.0.0.1:18088:80"
     command:
       - "--model-id"
       - "${EMBEDDING_MODEL_ID:-BAAI/bge-small-en-v1.5}"
@@ -188,7 +188,7 @@ services:
     container_name: inherent-oss-temporal
     restart: unless-stopped
     ports:
-      - "17233:7233"
+      - "127.0.0.1:17233:7233"
     environment:
       DB: postgres12
       DB_PORT: 5432
@@ -213,7 +213,7 @@ services:
     container_name: inherent-oss-temporal-ui
     restart: unless-stopped
     ports:
-      - "18233:8080"
+      - "127.0.0.1:18233:8080"
     environment:
       TEMPORAL_ADDRESS: temporal:7233
     depends_on:
@@ -270,8 +270,8 @@ services:
     container_name: inherent-oss-ingestion
     restart: unless-stopped
     ports:
-      - "18002:8000"
-      - "19090:9090"
+      - "127.0.0.1:18002:8000"
+      - "127.0.0.1:19090:9090"
     environment:
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-knowledge_base}
       WEAVIATE_URL: http://weaviate:8080

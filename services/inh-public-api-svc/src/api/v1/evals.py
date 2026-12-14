@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
 from src.models.evals import (
@@ -20,7 +20,12 @@ from src.models.evals import (
     ScorecardResponse,
     StartRunRequest,
 )
-from src.services.auth import ResolvedAuth, resolve_workspace_search, resolve_workspace_write
+from src.services.auth import (
+    ResolvedAuth,
+    resolve_workspace_search,
+    resolve_workspace_write,
+    viewer_write_denial,
+)
 from src.services.data_plane import data_plane_user_id
 from src.services.database import DatabaseService, get_database
 from src.services.eval_feedback import EventNotFoundError, submit_feedback
@@ -58,6 +63,9 @@ async def report_feedback(
     Requires an API key with 'search' permission.
     """
     workspace_id = _require_workspace(auth)
+    denial = await viewer_write_denial(auth.key_info, workspace_id, database)
+    if denial:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=denial)
     try:
         return await submit_feedback(database, workspace_ids=[workspace_id], req=request)
     except EventNotFoundError:

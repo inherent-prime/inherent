@@ -22,7 +22,21 @@ async def require_admin_api() -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
 
-router = APIRouter(prefix="/admin", dependencies=[Depends(require_admin_api)])
+async def require_unscoped_key(
+    key_info: Annotated[APIKeyInfo, Depends(get_api_key_info)],
+) -> None:
+    """A workspace-scoped key must not see other workspaces or their keys."""
+    if key_info.workspace_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Workspace-scoped keys cannot access admin views",
+        )
+
+
+router = APIRouter(
+    prefix="/admin",
+    dependencies=[Depends(require_admin_api), Depends(require_unscoped_key)],
+)
 
 
 @router.get("/workspaces", response_model=list[AdminWorkspace])

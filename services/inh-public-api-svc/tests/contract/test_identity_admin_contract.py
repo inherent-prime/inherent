@@ -126,7 +126,10 @@ async def test_admin_routes_are_hidden_when_disabled(client, monkeypatch, path):
     assert (await client.get(path)).status_code == 404
 
 
-async def test_enabled_admin_routes_are_paginated_safe_projections(client, database, monkeypatch):
+async def test_enabled_admin_routes_are_paginated_safe_projections(
+    client, database, monkeypatch, key_info
+):
+    key_info.workspace_id = None
     monkeypatch.setattr(settings, "admin_api_enabled", True)
 
     workspaces = await client.get("/v1/admin/workspaces?page=2&page_size=999")
@@ -152,7 +155,8 @@ async def test_enabled_admin_routes_are_paginated_safe_projections(client, datab
     assert "ink_b-secret" not in keys.text
 
 
-async def test_admin_default_page_size(client, database, monkeypatch):
+async def test_admin_default_page_size(client, database, monkeypatch, key_info):
+    key_info.workspace_id = None
     monkeypatch.setattr(settings, "admin_api_enabled", True)
     await client.get("/v1/admin/workspaces")
     database.list_admin_workspaces.assert_awaited_once_with(offset=0, limit=20)
@@ -209,3 +213,11 @@ async def test_whoami_rejects_auth_failures(case, monkeypatch):
     ) as client:
         response = await client.get("/v1/whoami", headers=headers)
     assert response.status_code == 401
+
+
+async def test_workspace_scoped_key_cannot_read_admin_views(client, database, monkeypatch):
+    monkeypatch.setattr(settings, "admin_api_enabled", True)
+
+    for path in ("/v1/admin/workspaces", "/v1/admin/keys"):
+        assert (await client.get(path)).status_code == 403
+    database.list_admin_keys.assert_not_awaited()
