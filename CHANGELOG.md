@@ -23,15 +23,15 @@ All notable changes to Inherent are documented here. The format follows
   are read, and a TIFF over the page cap says it was truncated. (#233, #120)
 - **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
 
-### Fixed
-
-- **OAuth identity: an unlinked subject is now diagnosable (#424).** The `tools/call` error for a token whose `sub` maps to no user now names `OAUTH_SUBJECT_LOOKUP_FIELD` (the production path) alongside `OAUTH_USER_ID_CLAIM` and `OAUTH_SUBJECT_USERS`, and a lookup that matches nothing logs `oauth_identity_not_found` (no subject in the log). Behaviour is unchanged otherwise.
-
 ## [0.9.0] — 2026-11-01
 
 ### Added
 
 - **MCP `create_workspace` tool: create a workspace from Claude.** Takes `name` and optional `description`; needs OAuth sign-in (the token `sub` is the Clerk user id) and `kb:write`. Workspace-scoped keys and plain API keys are refused. The engine delegates to the host app (`POST $INTG_SVC_URL/internal/workspaces` with `X-Service-Secret`), which owns ownership and plan limits; plan-limit messages pass through, host outages become "try again later". New settings `INTG_SVC_URL`, `ENGINE_SERVICE_SECRET` (masked), `INTG_SVC_TIMEOUT_SECONDS`; unset = tool unavailable. Tool counts: 20 on stdio, 16 on HTTP. See `docs/reference/mcp-tools.md` (#418).
+
+### Fixed
+
+- **OAuth identity: an unlinked subject is now diagnosable (#424).** The `tools/call` error for a token whose `sub` maps to no user now names `OAUTH_SUBJECT_LOOKUP_FIELD` (the production path) alongside `OAUTH_USER_ID_CLAIM` and `OAUTH_SUBJECT_USERS`, and a lookup that matches nothing logs `oauth_identity_not_found` (no subject in the log). Behaviour is unchanged otherwise.
 
 ## [0.8.0] — 2026-10-24
 
