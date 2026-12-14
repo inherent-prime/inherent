@@ -15,6 +15,10 @@ or hashes. MCP exposes no admin tools; agents use `whoami` for their own scope.
 Read this before you design a clearance, tenancy, or need-to-know scheme on
 top of Inherent.
 
+Workspace-scoped keys get `403` on these routes. Any unscoped key still sees the
+whole stack, so do not enable the flag where untrusted users hold keys. Compose
+publishes only the public API (`18000`) beyond loopback.
+
 ## What is enforced
 
 | Layer | Mechanism | Where |
@@ -51,7 +55,7 @@ document. A user may act on a workspace when they are its owner OR appear in
 `members`. Workspace documents written before members existed have no
 `members` field and behave exactly as before (owner only).
 
-| Role | read | search | write (upload, delete/edit documents and chunks, conversation turns, eval writes) |
+| Role | read | search | write (upload, delete/edit documents and chunks, conversation turns, eval writes including feedback) |
 | --- | --- | --- | --- |
 | `owner` | yes | yes | yes |
 | `admin` | yes | yes | yes |

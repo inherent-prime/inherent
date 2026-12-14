@@ -1330,11 +1330,9 @@ class DatabaseService:
         would keep saying yes. Use ``user_can_access_workspace_in_mongo`` for
         that).
 
-        The PG fallback is for OWNERS of legacy data only. A workspace whose
-        Mongo document HAS a ``members`` field is membership-managed, so a
-        user removed from it must not be re-admitted by the uploads they made
-        while they were a member (prime#331: removal revokes on the next
-        request) — those PG-only ids are dropped.
+        The PG fallback covers only workspaces with NO Mongo document. Once
+        Mongo knows a workspace, a former owner or removed member is not
+        re-admitted by the uploads they once made.
         """
         from src.services.mongo_client import get_mongo_client
 
@@ -1389,28 +1387,24 @@ class DatabaseService:
 
         pg_only = pg_ids - mongo_ids
         if pg_only and mongo_ok:
-            pg_only -= await self._membership_managed_workspace_ids(pg_only)
+            pg_only -= await self._mongo_known_workspace_ids(pg_only)
 
         return list(mongo_ids | pg_only)
 
-    async def _membership_managed_workspace_ids(self, workspace_ids: set[str]) -> set[str]:
-        """The subset of ``workspace_ids`` whose Mongo document has a
-        ``members`` field, i.e. workspaces where Mongo (not legacy upload
-        history) decides who has access. Log-and-swallow like the listing it
-        serves: on failure nothing is dropped (today's behaviour)."""
+    async def _mongo_known_workspace_ids(self, workspace_ids: set[str]) -> set[str]:
+        """The subset of ``workspace_ids`` that has a Mongo document. For those,
+        Mongo (not upload history) decides who has access. Fails closed: if the
+        lookup fails, every id is treated as known."""
         from src.services.mongo_client import get_mongo_client
 
         try:
             collection = get_mongo_client()[settings.mongodb_db_name]["workspaces"]
-            cursor = collection.find(
-                {"_id": {"$in": _id_variants(workspace_ids)}, "members": {"$exists": True}},
-                {"_id": 1},
-            )
+            cursor = collection.find({"_id": {"$in": _id_variants(workspace_ids)}}, {"_id": 1})
             return {str(doc["_id"]) async for doc in cursor}
         except Exception as exc:
-            logger.warning("mongo_membership_managed_lookup_failed", error=str(exc))
+            logger.warning("mongo_known_workspace_lookup_failed", error=str(exc))
             record_workspace_ownership_lookup_degraded(source="mongo")
-            return set()
+            return set(workspace_ids)
 
     async def get_workspace_owners_in_mongo(self, workspace_ids: Iterable[str]) -> dict[str, str]:
         """``{workspace_id: owner user_id}`` from Mongo ``workspaces.user_id``,

@@ -283,11 +283,28 @@ async def test_removed_member_is_not_readmitted_by_their_upload_history():
         assert await world.database.get_user_workspace_ids(MEMBER) == []
 
 
-async def test_legacy_workspace_keeps_the_postgres_fallback_for_its_owner():
-    """A document with no ``members`` at all is legacy data: unchanged."""
-    world = _World([{"_id": "ws-legacy", "user_id": "someone-else"}], {"rows": ["ws-legacy"]})
+async def test_former_owner_is_not_readmitted_after_a_transfer():
+    """No ``members`` field, owner changed, old uploads remain in Postgres."""
+    world = _World([{"_id": "ws-1", "user_id": "new-owner"}], {"rows": ["ws-1"]})
+    with world.active():
+        assert await world.database.get_user_workspace_ids(OWNER) == []
+
+
+async def test_workspace_unknown_to_mongo_keeps_the_postgres_fallback():
+    world = _World([], {"rows": ["ws-legacy"]})
     with world.active():
         assert await world.database.get_user_workspace_ids(OWNER) == ["ws-legacy"]
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["user-key", "scoped-key"])
+async def test_viewer_cannot_write_eval_feedback_over_mcp(scoped):
+    world = _team_world()
+    key = _key(VIEWER, workspace_id="ws-1" if scoped else None)
+    with world.active():
+        result = await mcp_server._handle_report_feedback(
+            key, {"event_id": "evt-1", "verdict": "answered"}
+        )
+    assert "role does not allow" in result[0].text
 
 
 async def test_mongo_failure_on_a_binding_or_write_check_raises_not_grants():
