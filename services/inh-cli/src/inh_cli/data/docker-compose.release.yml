@@ -196,7 +196,7 @@ services:
     container_name: inherent-oss-tei
     restart: unless-stopped
     ports:
-      - "18088:80"
+      - "127.0.0.1:18088:80"
     command:
       - "--model-id"
       - "${EMBEDDING_MODEL_ID:-BAAI/bge-small-en-v1.5}"
@@ -218,7 +218,7 @@ services:
     container_name: inherent-oss-temporal
     restart: unless-stopped
     ports:
-      - "17233:7233"
+      - "127.0.0.1:17233:7233"
     environment:
       DB: postgres12
       DB_PORT: 5432
@@ -243,7 +243,7 @@ services:
     container_name: inherent-oss-temporal-ui
     restart: unless-stopped
     ports:
-      - "18233:8080"
+      - "127.0.0.1:18233:8080"
     environment:
       TEMPORAL_ADDRESS: temporal:7233
     depends_on:
@@ -296,8 +296,8 @@ services:
     container_name: inherent-oss-ingestion
     restart: unless-stopped
     ports:
-      - "18002:8000"
-      - "19090:9090"
+      - "127.0.0.1:18002:8000"
+      - "127.0.0.1:19090:9090"
     environment:
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}
       WEAVIATE_URL: http://weaviate:8080

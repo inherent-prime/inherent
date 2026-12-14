@@ -1070,7 +1070,10 @@ async def _handle_report_feedback(key_info: APIKeyInfo, arguments: dict) -> list
     workspace, matching REST's ``[auth.workspace_id]`` (src/api/v1/evals.py).
     """
     database = await get_database()
-    workspace_ids = await get_authorized_workspace_ids(key_info, database)
+    # Feedback is an eval write: viewer workspaces are excluded (role rule).
+    workspace_ids = await get_authorized_workspace_ids(key_info, database, permission="write")
+    if not workspace_ids:
+        return [TextContent(type="text", text="Error: your role does not allow eval writes")]
     req = FeedbackRequest(
         event_id=arguments["event_id"],
         verdict=arguments["verdict"],
