@@ -84,7 +84,7 @@ Both accept `page` (default 1) and `page_size` (default 20, capped at 100).
 | POST | `/v1/documents` | `write` | Upload (multipart `file`) for async ingestion. `201` with `document_id`, `status: "pending"`. Workspace required. Identical content dedupes to the existing document |
 | GET | `/v1/documents` | `read` | List documents. Query: `page`, `page_size` (1–100, default 20) |
 | GET | `/v1/documents/{id}` | `read` | Document metadata (`status`, `chunk_count`, `mime_type`, timestamps). `404` if not found |
-| DELETE | `/v1/documents/{id}` | `write` | Delete document + vectors + chunks + stored bytes. `204`; `404` if already gone; `503` on vector-store outage (document left intact, retry safe) |
+| DELETE | `/v1/documents/{id}` | `write` | Delete document + vectors + chunks + stored bytes. `204`; `404` if already gone; `503` if vector cleanup fails or stalls (metadata retained, retry safe even after partial cleanup) |
 | GET | `/v1/documents/{id}/lineage` | `read` | Provenance + freshness: `source_uri` (this engine's stored copy), `source_url` (the original file's link in its source system, `null` when none), `content_hash`, `ingested_at`, `is_stale`. Optional `chunk_id` query param |
 | POST | `/v1/documents/{id}/refresh` | `write` + `read` | Re-ingest an uploaded document to clear staleness. `404` if missing; `503` on DB/MQ failure. On MQ failure a retried compensation marks the document `failed`; if retries exhaust it can remain `pending` (CRITICAL log + `document_compensation_exhausted_total` metric) — check document status before retrying |
 

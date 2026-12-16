@@ -277,47 +277,61 @@ class SearchService:
         _require_safe_name(tenant_name, "tenant")
 
         client = await self._get_client()
-        response = await client.request(
-            "DELETE",
-            "/v1/batch/objects",
-            params={"tenant": tenant_name},
-            json={
-                "match": {
-                    "class": collection_name,
-                    "where": {
-                        "path": ["document_id"],
-                        "operator": "Equal",
-                        "valueText": document_id,
+        deleted = 0
+        remaining = None
+        while True:
+            response = await client.request(
+                "DELETE",
+                "/v1/batch/objects",
+                params={"tenant": tenant_name},
+                json={
+                    "match": {
+                        "class": collection_name,
+                        "where": {
+                            "path": ["document_id"],
+                            "operator": "Equal",
+                            "valueText": document_id,
+                        },
                     },
+                    "output": "minimal",
                 },
-                "output": "minimal",
-            },
-        )
+            )
 
-        if response.status_code != 200:
-            body = response.text
-            # Nothing was ever ingested for this workspace → no collection to
-            # clean. Weaviate phrases this as "could not find class <name>".
-            if collection_name in body and "could not find class" in body.lower():
-                logger.info(
-                    "No Weaviate collection for workspace; nothing to delete",
-                    workspace_id=workspace_id,
-                    document_id=document_id,
+            if response.status_code != 200:
+                body = response.text
+                # Nothing was ever ingested for this workspace → no collection to
+                # clean. Weaviate phrases this as "could not find class <name>".
+                if collection_name in body and "could not find class" in body.lower():
+                    logger.info(
+                        "No Weaviate collection for workspace; nothing to delete",
+                        workspace_id=workspace_id,
+                        document_id=document_id,
+                    )
+                    return deleted
+                raise RuntimeError(
+                    f"Weaviate batch delete failed ({response.status_code}): {body[:500]}"
                 )
-                return 0
-            raise RuntimeError(
-                f"Weaviate batch delete failed ({response.status_code}): {body[:500]}"
-            )
 
-        results = response.json().get("results", {}) or {}
-        deleted = int(results.get("successful", 0) or 0)
-        failed = int(results.get("failed", 0) or 0)
-        if failed:
-            # Partial cleanup is NOT success — surviving vectors would keep
-            # surfacing in search for a document about to be deleted.
-            raise RuntimeError(
-                f"Weaviate batch delete left {failed} objects for document {document_id}"
-            )
+            # Weaviate can report zero failures even when its batch limit left matches (#413).
+            results = response.json().get("results") or {}
+            matches = results.get("matches")
+            successful = results.get("successful")
+            failed = results.get("failed")
+            if (
+                any(type(n) is not int or n < 0 for n in (matches, successful, failed))
+                or failed
+                or successful > matches
+            ):
+                raise RuntimeError(f"Unconfirmed Weaviate batch delete for document {document_id}")
+
+            deleted += successful
+            pending = matches - successful
+            if not pending:
+                break
+            if not successful or (remaining is not None and pending >= remaining):
+                raise RuntimeError(f"Weaviate delete made no progress for document {document_id}")
+            remaining = pending
+
         logger.info(
             "Deleted document vectors from Weaviate",
             document_id=document_id,
