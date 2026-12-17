@@ -172,6 +172,16 @@ the retrieval-eval hard gate and both services' benchmarks. See the
 [retrieval-eval gate](#retrieval-eval-gate-baseline-ratchet-and-trend-history-139)
 section below.
 
+Two Compose checks depend on the seeded workspace and search settings.
+
+- The seeded key can read `/v1/whoami`. Both admin lists must return `403`
+  because the key is workspace-scoped. The admin contract tests
+  cover successful reads with an unscoped key.
+- The deletion test passes `document_ids` to search before and after deletion.
+  This keeps other documents from crowding out the probe's second chunk
+  when diversification is enabled. The test also checks that fetching the
+  deleted document returns `404`.
+
 **PR-blocking smoke lane:** `.github/workflows/e2e-smoke.yml` — the `E2E
 smoke` required check, and the only live end-to-end signal a PR gets before
 merge. It boots the identical Compose stack `integration.yml` does, then runs
