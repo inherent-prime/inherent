@@ -199,8 +199,8 @@ async def delete_document(
     can't see returns ``404`` — existence never leaks across workspaces.
 
     Returns ``204`` on success. Repeating the delete returns ``404`` (the
-    document is already gone). A vector-store outage returns ``503`` and
-    leaves the document intact — safe to retry.
+    document is already gone). If vector cleanup fails or stalls, the API
+    returns ``503`` and retains metadata so you can retry the delete.
 
     Requires an API key with **write** permission.
     Workspace can be specified via ``X-Workspace-Id`` header.
@@ -215,10 +215,9 @@ async def delete_document(
     try:
         outcome = await delete_document_everywhere(database, document_id, workspace_id)
     except Exception as exc:
-        # Vectors (or the row) survived — nothing user-visible was half-deleted,
-        # so surface a retryable failure instead of a silent partial delete.
+        # Earlier batches may already be gone. Retrying targets the remaining vectors.
         logger.error(
-            "Document deletion failed; document left intact",
+            "Document deletion failed",
             document_id=document_id,
             workspace_id=workspace_id,
             error=str(exc),

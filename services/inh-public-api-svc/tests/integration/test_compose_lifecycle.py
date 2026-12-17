@@ -153,13 +153,16 @@ def _upload_bytes(client: httpx.Client, content: bytes, filename: str, content_t
     return document_id
 
 
-def _await_searchable(client: httpx.Client, document_id: str, query: str, label: str) -> dict:
-    """Poll ``/v1/search`` until ``document_id`` is returned; return the last body."""
+def _await_searchable(
+    client: httpx.Client, document_id: str, query: str, label: str, *, min_chunks: int = 1
+) -> dict:
+    """Wait for distinct chunks of this document to appear in search."""
     deadline = time.monotonic() + TIMEOUT
     last: dict = {}
     while time.monotonic() < deadline:
         last = _search(client, query)
-        if document_id in {r["document_id"] for r in last["results"]}:
+        hits = {r["chunk_id"] for r in last["results"] if r["document_id"] == document_id}
+        if len(hits) >= min_chunks:
             return last
         time.sleep(3)
     pytest.fail(
@@ -194,7 +197,10 @@ def _delete(client: httpx.Client, document_id: str) -> None:
     ), f"DELETE of {document_id} returned {resp.status_code}, expected 204: {resp.text}"
 
 
-def test_upload_delete_gone_from_search_and_404(client: httpx.Client) -> None:
+@pytest.mark.parametrize(("records", "min_chunks"), [(1, 1), (40, 2)])
+def test_upload_delete_gone_from_search_and_404(
+    client: httpx.Client, records: int, min_chunks: int
+) -> None:
     """A deleted document disappears from BOTH the metadata store and search.
 
     The two assertions are not redundant -- they interrogate two different
@@ -214,16 +220,18 @@ def test_upload_delete_gone_from_search_and_404(client: httpx.Client) -> None:
     query = f"delete lifecycle probe {sentinel}"
     document_id = _upload_bytes(
         client,
-        (
-            f"# Delete lifecycle probe {sentinel}\n\n"
-            f"This document exists to be deleted. Sentinel: {sentinel}.\n"
+        # Repeat the sentinel across chunks so any surviving batch is searchable (#413).
+        "".join(
+            f"Delete lifecycle probe {sentinel}. Record {i} must disappear after deletion.\n\n"
+            for i in range(records)
         ).encode("utf-8"),
         f"delete-probe-{sentinel}.md",
         "text/markdown",
     )
 
     # Positive control: it has to be findable before "it is gone" means anything.
-    before = _await_searchable(client, document_id, query, "delete probe")
+    _await_status(client, document_id, "processed", "delete probe")
+    before = _await_searchable(client, document_id, query, "delete probe", min_chunks=min_chunks)
     assert any(
         sentinel in (r.get("content") or "") for r in before["results"]
     ), f"probe indexed but its sentinel is absent from the retrieved content: {before}"

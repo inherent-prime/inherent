@@ -159,7 +159,7 @@ async def delete_conversation(
         outcome = await delete_document_everywhere(database, document_id, workspace_id)
     except Exception as exc:
         logger.error(
-            "Conversation deletion failed; document left intact",
+            "Conversation deletion failed",
             external_id=external_id,
             document_id=document_id,
             workspace_id=workspace_id,

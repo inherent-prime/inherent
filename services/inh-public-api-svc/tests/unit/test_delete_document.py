@@ -15,7 +15,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 
 from src.main import create_app
 from src.models.api_key import APIKeyInfo
@@ -503,6 +503,55 @@ class TestDeleteDocumentVectors:
         assert where["path"] == ["document_id"]
         assert where["operator"] == "Equal"
         assert where["valueText"] == "doc-001"
+
+    async def test_repeats_limited_batch_until_all_vectors_are_deleted(self):
+        # Weaviate counts all matches but only deletes up to the batch limit (#413).
+        service = self._service()
+        client = AsyncMock()
+        client.request.side_effect = [
+            Response(
+                200, json={"results": {"matches": 3, "successful": 2, "failed": 0, "limit": 2}}
+            ),
+            Response(
+                200, json={"results": {"matches": 1, "successful": 1, "failed": 0, "limit": 2}}
+            ),
+        ]
+        service._client = client
+
+        assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 3
+        first, second = client.request.await_args_list
+        assert first == second
+
+    @pytest.mark.parametrize(
+        "results",
+        [
+            {"matches": 2, "successful": 0, "failed": 0},
+            {"matches": 2, "successful": 1, "failed": 1},
+            {"matches": 1, "successful": 2, "failed": 0},
+            {"matches": 1, "successful": "invalid", "failed": 0},
+            {"successful": 1, "failed": 0},
+            {"matches": 1, "failed": 0},
+            {"matches": 1, "successful": 1},
+        ],
+    )
+    async def test_unconfirmed_batch_aborts_deletion(self, results):
+        service = self._service()
+        client = AsyncMock()
+        client.request.side_effect = [Response(200, json={"results": results})]
+        service._client = client
+
+        with pytest.raises(RuntimeError):
+            await service.delete_document_vectors(WS, "test-user-id", "doc-001")
+
+    async def test_repeated_batch_with_unchanged_remainder_aborts(self):
+        service = self._service()
+        client = AsyncMock()
+        batch = Response(200, json={"results": {"matches": 3, "successful": 2, "failed": 0}})
+        client.request.side_effect = [batch, batch]
+        service._client = client
+
+        with pytest.raises(RuntimeError, match="no progress"):
+            await service.delete_document_vectors(WS, "test-user-id", "doc-001")
 
     async def test_missing_collection_treated_as_already_clean(self):
         """A workspace whose collection was never created (nothing ingested yet)
