@@ -699,6 +699,7 @@ see the runbook for the resolved detail.
 | Single-region serving | Only one region serves traffic at a time; DR is restore-based (RPO ≤ 1h / RTO ≤ 4h), not active-active | See [Azure DR Runbook](azure-dr-runbook.md) |
 | No in-cluster TLS | weaviate/minio/temporal/api pod-to-pod traffic is plaintext, guarded by NetworkPolicy + the VNet boundary, not encryption — see [§7 compliance notes](#7-enterprise-vnet-integration) | — |
 | App connects to Postgres as the server admin | No least-privilege, application-scoped PG role exists yet | [epic #320](https://github.com/inherent-prime/inherent/issues/320) |
+| `TRUSTED_PROXIES` does exact-IP matching, not CIDR | The app's trusted-proxy check can't express the ingress controller's pod CIDR as a range; per-client rate limiting behind ingress is a known limitation until the app gains CIDR support | — |
 
 ## See Also
 
