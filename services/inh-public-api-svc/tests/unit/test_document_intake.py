@@ -341,6 +341,23 @@ class TestIntakeDocumentExtensionFallback:
                 content_type="application/octet-stream",
             )
 
+    async def test_octet_stream_unregistered_binary_with_code_extension_rejected(
+        self, mock_db, mock_storage, mock_mq
+    ):
+        """#194: binary that matches NO registered signature (here an ELF-like
+        blob with NULs) must not pass just because the extension resolves a
+        signature-less text type."""
+        p1, p2 = _patches(mock_storage, mock_mq)
+        with p1, p2, pytest.raises(BadRequestError):
+            await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64,
+                filename="payload.py",
+                content_type="application/octet-stream",
+            )
+
 
 class TestIntakeDocumentMagicByteSniffing:
     """#117: MIME type is entirely client-supplied and, before this, was

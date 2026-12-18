@@ -1643,3 +1643,33 @@ class TestOOXMLSiblingsSharedMagicFollowups:
             check_extension_consistency("workbook.xlsx", docx_spec)
         assert "xlsx" in str(exc_info.value)
         assert "docx" in str(exc_info.value)
+
+
+class TestTextContentCheck:
+    """#194: text-family uploads must look like text (bounded prefix)."""
+
+    @pytest.mark.parametrize("mime", ["text/plain", "application/json", "text/x-python"])
+    def test_nul_bytes_rejected(self, mime):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(b"MZ\x90\x00\x03\x00\x00\x00 not text", mime)
+
+    def test_high_control_ratio_rejected(self):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(bytes(range(1, 9)) * 100, "text/plain")
+
+    def test_nul_beyond_prefix_not_inspected(self):
+        assert sniff_content_type(b"a" * 9000 + b"\x00", "text/plain").key == "txt"
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            "héllo wörld\n\ttab".encode(),
+            b"\xef\xbb\xbfutf8 bom text",
+            "hello".encode("utf-16"),  # BOM + NULs
+            "hello".encode("utf-32"),
+            "caf\xe9 latin-1".encode("latin-1"),
+            b"",
+        ],
+    )
+    def test_legitimate_text_accepted(self, data):
+        assert sniff_content_type(data, "text/plain").key == "txt"

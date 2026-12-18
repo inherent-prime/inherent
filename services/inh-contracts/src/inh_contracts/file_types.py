@@ -1303,6 +1303,39 @@ def _specs_share_magic_family(a: FileTypeSpec, b: FileTypeSpec) -> bool:
     return False
 
 
+# Bounded prefix inspected by the text-content check (#194), and the share of
+# control bytes in it above which a "text" upload is treated as binary.
+_TEXT_SNIFF_PREFIX = 8192
+_TEXT_MAX_CONTROL_RATIO = 0.10
+# Control bytes that legitimately occur in text: BS, TAB, LF, FF, CR, ESC.
+_TEXT_OK_CONTROLS = frozenset(b"\b\t\n\f\r\x1b")
+# UTF-32 LE BOM starts with the UTF-16 LE BOM, so list it first. UTF-8 BOM
+# needs no entry: UTF-8 text has no NULs and is judged by the ratio alone.
+_WIDE_TEXT_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")
+
+
+def _is_text_family(spec: FileTypeSpec) -> bool:
+    """Signature-less formats whose bytes must be text (everything but audio)."""
+    return spec.magic is None and spec.chunking_hint != "media" and spec.extractor != "audio_asr"
+
+
+def _looks_like_text(content: bytes) -> bool:
+    """Heuristic: is the bounded prefix plausibly text? (#194)
+
+    Rejects NUL bytes and a high share of control bytes -- what unregistered
+    binary (executables, archives, databases) looks like. BOM-marked UTF-16/32
+    is exempt because it legitimately contains NULs. Legacy 8-bit encodings
+    pass: bytes >= 0x80 are not counted.
+    """
+    head = content[:_TEXT_SNIFF_PREFIX]
+    if not head or head.startswith(_WIDE_TEXT_BOMS):
+        return True
+    if b"\x00" in head:
+        return False
+    bad = sum(1 for b in head if (b < 0x20 and b not in _TEXT_OK_CONTROLS) or b == 0x7F)
+    return bad / len(head) <= _TEXT_MAX_CONTROL_RATIO
+
+
 def sniff_content_type(
     content: bytes, declared_mime: str, *, resolved_spec: FileTypeSpec | None = None
 ) -> FileTypeSpec:
@@ -1327,7 +1360,10 @@ def sniff_content_type(
 
     Formats with no magic signature (every current text/* format) skip
     check 1 -- there is nothing to compare against -- but remain subject to
-    check 2, so a binary file mislabeled as text is still caught.
+    check 2, so a binary file mislabeled as text is still caught. Text-family
+    formats additionally get check 3 (#194): the first 8 KiB must not contain
+    NUL bytes or a high share of control bytes (BOM-marked UTF-16/32 exempt),
+    which catches unregistered binary that matches no signature.
 
     For ``audio/mpeg`` (mp3), check 2 scans only the post-ID3v2 payload when
     the file begins with an ``ID3`` tag -- see ``_id3v2_payload_offset``.
@@ -1384,6 +1420,15 @@ def sniff_content_type(
                 declared_mime,
                 f"the bytes match the '{other.key}' file signature instead",
             )
+
+    # Check 3 (#194): no registered signature matched, but a text format must
+    # still look like text -- otherwise unregistered binary passes via the
+    # extension fallback.
+    if _is_text_family(spec) and not _looks_like_text(content):
+        raise ContentTypeMismatchError(
+            declared_mime,
+            "the bytes contain binary data (NUL or control characters) but a text format was declared",
+        )
 
     return spec
 
