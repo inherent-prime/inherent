@@ -260,7 +260,9 @@ curl -s -X POST "$API_BASE/v1/documents" \
 
 Accepted image MIME types: `image/png`, `image/jpeg`, `image/webp`,
 `image/tiff`, `image/bmp`. Text is extracted via Tesseract OCR. Multi-page
-TIFF emits per-page text with `## Page N` markers (capped at 50 pages). If
+TIFF emits per-page text with `## Page N` markers (capped at 50 pages). OCR
+time, image size, and concurrency are bounded per document (`OCR_*` settings,
+see [configuration](../reference/configuration.md)). If
 the `ocr` extra or the `tesseract` system binary isn't installed, extraction
 degrades to a placeholder instead of failing the upload. With OCR installed,
 a corrupt or unreadable image marks the document `failed` (#428) — see

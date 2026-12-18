@@ -16,18 +16,28 @@ tesseract system binary installed:
 - OCR installed but failing (#428) -> a decode or tesseract error raises a
   non-retryable ``ApplicationError`` so the document is marked ``failed``
   instead of being indexed as ``processed`` with only the placeholder.
+- Bounded OCR (#432) -> a per-page tesseract timeout (a multi-page TIFF keeps
+  the other pages and marks the skipped one), a per-document OCR time budget,
+  a pixel cap checked before decoding, and a process-wide concurrency limit.
 """
 
 from __future__ import annotations
 
 import io
 import sys
+import threading
+import time
 import types
 
 import pytest
 from temporalio.exceptions import ApplicationError
 
-from src.temporal.activities.extract import _MAX_IMAGE_OCR_PAGES, _extract_image_text
+from src.temporal.activities import extract as extract_module
+from src.temporal.activities.extract import (
+    _MAX_IMAGE_OCR_PAGES,
+    _extract_image_text,
+    _OcrLimits,
+)
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n fake png bytes"
 JPEG_BYTES = b"\xff\xd8\xff fake jpeg bytes"
@@ -49,6 +59,34 @@ def cleanup_test_data():
     yield
 
 
+# Defaults mirror Settings (OCR_PAGE_TIMEOUT_SECONDS etc.); tests override.
+DEFAULT_LIMITS = _OcrLimits(
+    page_timeout_seconds=60,
+    document_timeout_seconds=240,
+    max_image_pixels=50_000_000,
+    max_concurrency=2,
+)
+
+
+@pytest.fixture(autouse=True)
+def ocr_limits(monkeypatch):
+    """Pin OCR limits without building Settings (needs DATABASE_URL etc.).
+
+    Tests that need other limits call ``_set_limits``.
+    """
+    monkeypatch.setattr(extract_module, "_ocr_limits", lambda: DEFAULT_LIMITS)
+    yield
+
+
+def _set_limits(monkeypatch: pytest.MonkeyPatch, **overrides) -> None:
+    limits = DEFAULT_LIMITS._replace(**overrides)
+    monkeypatch.setattr(extract_module, "_ocr_limits", lambda: limits)
+
+
+# What pytesseract raises when its `timeout=` expires (pytesseract.timeout_manager).
+TESSERACT_TIMEOUT = RuntimeError("Tesseract process timeout")
+
+
 class TesseractNotFoundError(Exception):
     """Fake ``pytesseract.TesseractNotFoundError``.
 
@@ -66,6 +104,11 @@ def _install_fake_ocr(
     n_frames: int = 1,
     page_texts: list[str] | None = None,
     image_format: str | None = None,
+    page_excs: list[BaseException | None] | None = None,
+    size: tuple[int, int] = (100, 100),
+    page_sizes: list[tuple[int, int]] | None = None,
+    calls: list[dict] | None = None,
+    on_call=None,
 ) -> None:
     """Install fake ``pytesseract`` and ``PIL`` modules into sys.modules.
 
@@ -78,6 +121,11 @@ def _install_fake_ocr(
         image_format: Simulated ``Image.format``. Defaults to ``"TIFF"`` when
             ``n_frames > 1`` (so the multipage TIFF gate in extract.py opens),
             otherwise ``"PNG"``.
+        page_excs: Per-call exception (or None) raised by ``image_to_string``.
+        size: Simulated ``Image.size`` (width, height) of the opened image.
+        page_sizes: Per-frame sizes for multi-page TIFF (default: ``size``).
+        calls: If given, each ``image_to_string`` call appends its kwargs.
+        on_call: Optional callable run inside each ``image_to_string`` call.
     """
 
     fake_pytesseract = types.ModuleType("pytesseract")
@@ -86,11 +134,17 @@ def _install_fake_ocr(
     texts = page_texts if page_texts is not None else [return_text] * max(n_frames, 1)
     call_count = {"n": 0}
 
-    def _image_to_string(_image):
+    def _image_to_string(_image, **kwargs):
+        if calls is not None:
+            calls.append(kwargs)
+        if on_call is not None:
+            on_call()
         if image_to_string_exc is not None:
             raise image_to_string_exc("simulated tesseract failure")
         idx = min(call_count["n"], len(texts) - 1)
         call_count["n"] += 1
+        if page_excs is not None and page_excs[idx] is not None:
+            raise page_excs[idx]
         return texts[idx]
 
     fake_pytesseract.image_to_string = _image_to_string
@@ -103,6 +157,11 @@ def _install_fake_ocr(
         def __init__(self):
             self.n_frames = n_frames
             self.format = resolved_format
+            self.size = size
+
+    class _FakePage:
+        def __init__(self, page_size):
+            self.size = page_size
 
     fake_pil = types.ModuleType("PIL")
     fake_pil_image = types.ModuleType("PIL.Image")
@@ -112,8 +171,8 @@ def _install_fake_ocr(
         return _FakeImage()
 
     def _iterator(image):
-        for _ in range(getattr(image, "n_frames", 1)):
-            yield object()
+        for i in range(getattr(image, "n_frames", 1)):
+            yield _FakePage(page_sizes[i] if page_sizes else size)
 
     fake_pil_image.open = _open
     fake_pil_sequence.Iterator = _iterator
@@ -246,7 +305,9 @@ class TestActivityImageOCR:
     def test_sibling_formats_decode_real_fixtures(self, monkeypatch, image_format, filename):
         """#120: real format bytes must decode through Pillow before OCR runs."""
         pytesseract = pytest.importorskip("pytesseract")
-        monkeypatch.setattr(pytesseract, "image_to_string", lambda _image: "Decoded fixture text")
+        monkeypatch.setattr(
+            pytesseract, "image_to_string", lambda _image, **_kw: "Decoded fixture text"
+        )
 
         content = _render_text_fixture_bytes(image_format)
         assert _extract_image_text(content, filename) == "Decoded fixture text"
@@ -348,3 +409,129 @@ class TestActivityImageOCR:
         text = _extract_image_text(WEBP_BYTES, "anim.webp")
         assert text == "First frame only"
         assert "## Page" not in text
+
+
+# ---------------------------------------------------------------------------
+# #432: bounded OCR time, memory, and concurrency
+# ---------------------------------------------------------------------------
+
+
+class TestBoundedOCR:
+    def test_page_timeout_is_passed_to_tesseract(self, monkeypatch):
+        calls: list[dict] = []
+        _install_fake_ocr(monkeypatch, return_text="text", calls=calls)
+        _extract_image_text(PNG_BYTES, FILENAME)
+        assert calls == [{"timeout": 60}]
+
+    def test_multipage_timeout_keeps_other_pages_and_marks_skipped(self, monkeypatch):
+        _install_fake_ocr(
+            monkeypatch,
+            n_frames=3,
+            page_texts=["Page one text", "never returned", "Page three text"],
+            page_excs=[None, TESSERACT_TIMEOUT, None],
+        )
+        text = _extract_image_text(TIFF_LE_BYTES, "multi.tiff")
+        assert "## Page 1\nPage one text" in text
+        assert "## Page 2\n[page 2 skipped: OCR timed out after 60s]" in text
+        assert "## Page 3\nPage three text" in text
+
+    def test_single_page_timeout_fails_document(self, monkeypatch):
+        """No text was extracted, so per #428 the document must fail."""
+        _install_fake_ocr(monkeypatch, page_texts=["x"], page_excs=[TESSERACT_TIMEOUT])
+        with pytest.raises(ApplicationError, match="OCR_PAGE_TIMEOUT_SECONDS") as exc_info:
+            _extract_image_text(PNG_BYTES, FILENAME)
+        assert exc_info.value.type == "ImageOcrTimeout"
+        assert exc_info.value.non_retryable is True
+
+    def test_multipage_every_page_timing_out_fails_document(self, monkeypatch):
+        _install_fake_ocr(
+            monkeypatch,
+            n_frames=2,
+            page_texts=["a", "b"],
+            page_excs=[TESSERACT_TIMEOUT, TESSERACT_TIMEOUT],
+        )
+        with pytest.raises(ApplicationError) as exc_info:
+            _extract_image_text(TIFF_LE_BYTES, "slow.tiff")
+        assert exc_info.value.type == "ImageOcrTimeout"
+
+    def test_non_timeout_runtime_error_still_fails_as_ocr_error(self, monkeypatch):
+        """Only pytesseract's timeout message counts as a timeout."""
+        _install_fake_ocr(
+            monkeypatch, page_texts=["x"], page_excs=[RuntimeError("tesseract crashed")]
+        )
+        with pytest.raises(ApplicationError) as exc_info:
+            _extract_image_text(PNG_BYTES, FILENAME)
+        assert exc_info.value.type == "ImageOcrFailed"
+
+    def test_oversized_image_rejected_before_decode(self, monkeypatch):
+        calls: list[dict] = []
+        _install_fake_ocr(monkeypatch, return_text="text", size=(10_000, 10_000), calls=calls)
+        with pytest.raises(ApplicationError, match="OCR_MAX_IMAGE_PIXELS") as exc_info:
+            _extract_image_text(PNG_BYTES, FILENAME)
+        assert exc_info.value.type == "ImageTooLarge"
+        assert exc_info.value.non_retryable is True
+        assert calls == []
+
+    def test_oversized_tiff_page_is_skipped_not_decoded(self, monkeypatch):
+        calls: list[dict] = []
+        _install_fake_ocr(
+            monkeypatch,
+            n_frames=2,
+            page_texts=["Page one text", "Page two text"],
+            page_sizes=[(100, 100), (10_000, 10_000)],
+            calls=calls,
+        )
+        text = _extract_image_text(TIFF_LE_BYTES, "mixed.tiff")
+        assert "## Page 1\nPage one text" in text
+        assert "[page 2 skipped: 100000000 pixels exceeds OCR_MAX_IMAGE_PIXELS" in text
+        assert len(calls) == 1
+
+    def test_document_budget_stops_remaining_pages(self, monkeypatch):
+        """Pages after the per-document budget runs out are not OCR'd."""
+        _set_limits(monkeypatch, page_timeout_seconds=60, document_timeout_seconds=100)
+        clock = {"now": 0.0}
+        monkeypatch.setattr(extract_module, "_ocr_clock", lambda: clock["now"])
+
+        def _advance():
+            clock["now"] += 60.0  # each page "takes" 60s of OCR time
+
+        calls: list[dict] = []
+        _install_fake_ocr(
+            monkeypatch,
+            n_frames=4,
+            page_texts=["p1", "p2", "p3", "p4"],
+            calls=calls,
+            on_call=_advance,
+        )
+        text = _extract_image_text(TIFF_LE_BYTES, "long.tiff")
+        # Page 1 gets the full page timeout; page 2 only the 40s left.
+        assert calls == [{"timeout": 60}, {"timeout": 40}]
+        assert "## Page 2\np2" in text
+        assert "## Page 3" not in text
+        assert text.endswith(
+            "[truncated: OCR time budget of 100s reached; pages 3-4 of 4 were not OCR'd]"
+        )
+
+    def test_concurrent_ocr_is_bounded(self, monkeypatch):
+        _set_limits(monkeypatch, max_concurrency=2)
+        lock = threading.Lock()
+        state = {"running": 0, "peak": 0}
+
+        def _track():
+            with lock:
+                state["running"] += 1
+                state["peak"] = max(state["peak"], state["running"])
+            time.sleep(0.05)
+            with lock:
+                state["running"] -= 1
+
+        _install_fake_ocr(monkeypatch, return_text="text", on_call=_track)
+        threads = [
+            threading.Thread(target=_extract_image_text, args=(PNG_BYTES, FILENAME))
+            for _ in range(6)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        assert state["peak"] == 2

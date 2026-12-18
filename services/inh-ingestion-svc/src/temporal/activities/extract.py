@@ -26,13 +26,15 @@ import asyncio
 import datetime
 import email
 import io
+import math
 import re
 import threading
+import time
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 # The three ET.fromstring() calls below parse XML pulled out of a
@@ -1324,6 +1326,99 @@ def _extract_pptx_text(content: bytes) -> str:
 _MAX_IMAGE_OCR_PAGES = 50
 
 
+class _OcrLimits(NamedTuple):
+    """Per-document OCR bounds (#432); see the OCR_* settings for meaning."""
+
+    page_timeout_seconds: int
+    document_timeout_seconds: int
+    max_image_pixels: int
+    max_concurrency: int
+
+
+def _ocr_limits() -> _OcrLimits:
+    """Read the OCR limits from settings (a function so tests can pin them)."""
+    from src.config.settings import get_settings
+
+    settings = get_settings()
+    return _OcrLimits(
+        page_timeout_seconds=settings.ocr_page_timeout_seconds,
+        document_timeout_seconds=settings.ocr_document_timeout_seconds,
+        max_image_pixels=settings.ocr_max_image_pixels,
+        max_concurrency=settings.ocr_max_concurrency,
+    )
+
+
+# Clock used for the per-document OCR budget; a module attribute so tests can
+# substitute a fake clock instead of sleeping.
+_ocr_clock = time.monotonic
+
+# Process-wide cap on pages being decoded + OCR'd at once (#432). Extract
+# activities run in parallel threads (up to TEMPORAL_MAX_CONCURRENT_ACTIVITIES),
+# so without this, peak memory and CPU scale with how many images arrive
+# together. Created lazily because the size comes from settings.
+_ocr_semaphore: threading.BoundedSemaphore | None = None
+_ocr_semaphore_size = 0
+_ocr_semaphore_lock = threading.Lock()
+
+
+def _get_ocr_semaphore(size: int) -> threading.BoundedSemaphore:
+    """Return the shared OCR semaphore, rebuilding it if the limit changed."""
+    global _ocr_semaphore, _ocr_semaphore_size
+    with _ocr_semaphore_lock:
+        if _ocr_semaphore is None or _ocr_semaphore_size != size:
+            _ocr_semaphore = threading.BoundedSemaphore(size)
+            _ocr_semaphore_size = size
+        return _ocr_semaphore
+
+
+class _OcrPageTimeoutError(Exception):
+    """Tesseract hit its per-page ``timeout=`` (#432)."""
+
+
+def _ocr_page(
+    pytesseract: Any,
+    image_ops: Any,
+    page: Any,
+    *,
+    timeout_seconds: int,
+    semaphore: threading.BoundedSemaphore,
+) -> tuple[str, float]:
+    """OCR one page under the concurrency limit and a tesseract timeout.
+
+    Decoding happens inside the semaphore too (``exif_transpose`` loads the
+    pixels), so the limit bounds decoded-image memory, not only CPU.
+
+    Returns:
+        The OCR text and the seconds spent OCR'ing (excluding the wait for a
+        semaphore slot, so queueing behind other documents does not eat this
+        document's OCR budget).
+
+    Raises:
+        _OcrPageTimeoutError: tesseract was killed after ``timeout_seconds``.
+            pytesseract signals this with a plain ``RuntimeError``; any other
+            error propagates unchanged.
+    """
+    with semaphore:
+        started = _ocr_clock()
+        try:
+            # Applies EXIF rotation; the copy also drops format "MPO", which
+            # pytesseract rejects.
+            text = pytesseract.image_to_string(
+                image_ops.exif_transpose(page), timeout=timeout_seconds
+            )
+        except RuntimeError as e:
+            if "timeout" in str(e).lower():
+                raise _OcrPageTimeoutError(str(e)) from e
+            raise
+        return text, _ocr_clock() - started
+
+
+def _pixel_count(image: Any) -> int:
+    """Width x height from the image header (Pillow reads it without decoding)."""
+    width, height = getattr(image, "size", (0, 0))
+    return int(width) * int(height)
+
+
 def _extract_image_text(content: bytes, original_filename: str) -> str:
     """Extract text from an image via Tesseract OCR with graceful fallback (#61, #120).
 
@@ -1340,6 +1435,17 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
     (``ImageOcrFailed``) so the document is marked ``failed`` with the cause,
     instead of being indexed as ``processed`` with only the placeholder.
     ``MemoryError`` propagates unchanged (#206).
+
+    Bounds (#432, settings ``OCR_*``): each page gets a tesseract timeout,
+    the document gets a total OCR time budget, an image/page larger than
+    ``OCR_MAX_IMAGE_PIXELS`` is never decoded, and at most
+    ``OCR_MAX_CONCURRENCY`` pages are OCR'd at once per process. In a
+    multi-page TIFF a page that times out or is too large is kept as
+    ``## Page N`` plus a ``[page N skipped: ...]`` marker and the other pages
+    are kept; once the budget is spent the remaining pages are dropped with a
+    ``[truncated: ...]`` notice. If that leaves no text at all -- or a
+    single-frame image times out or is too large -- the document fails
+    (``ImageOcrTimeout`` / ``ImageTooLarge``, non-retryable), per #428.
 
     Multi-page TIFF (#120): only when Pillow reports ``format == "TIFF"``
     and ``n_frames > 1``. Iterates frames via ``PIL.ImageSequence``, OCRs
@@ -1377,6 +1483,9 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
         )
         return placeholder
 
+    limits = _ocr_limits()
+    semaphore = _get_ocr_semaphore(limits.max_concurrency)
+
     try:
         image = Image.open(io.BytesIO(content))
         n_frames = getattr(image, "n_frames", 1)
@@ -1390,6 +1499,13 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
 
             page_parts: list[str] = []
             any_text = False
+            # Pages that were skipped (timeout / too large), and whether any
+            # of them timed out -- decides the failure type if no text is left.
+            skipped_pages = 0
+            any_timeout = False
+            budget_used = 0.0
+            budget_notice = ""
+            last_page = min(n_frames, _MAX_IMAGE_OCR_PAGES)
             for page_num, page in enumerate(ImageSequence.Iterator(image), start=1):
                 if page_num > _MAX_IMAGE_OCR_PAGES:
                     logger.warning(
@@ -1399,19 +1515,76 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
                         total_frames=n_frames,
                     )
                     break
-                page_text = pytesseract.image_to_string(ImageOps.exif_transpose(page)).strip()
+                remaining = limits.document_timeout_seconds - budget_used
+                if remaining < 1:
+                    # #432: per-document budget spent; keep what we have.
+                    budget_notice = (
+                        f"\n\n[truncated: OCR time budget of "
+                        f"{limits.document_timeout_seconds}s reached; pages "
+                        f"{page_num}-{last_page} of {n_frames} were not OCR'd]"
+                    )
+                    logger.warning(
+                        "Image OCR time budget reached; stopping further pages",
+                        filename=original_filename,
+                        budget_seconds=limits.document_timeout_seconds,
+                        next_page=page_num,
+                    )
+                    break
+                pixels = _pixel_count(page)
+                if pixels > limits.max_image_pixels:
+                    # #432: never decode an oversized page; mark it and go on.
+                    skipped_pages += 1
+                    page_parts.append(
+                        f"## Page {page_num}\n[page {page_num} skipped: {pixels} pixels "
+                        f"exceeds OCR_MAX_IMAGE_PIXELS ({limits.max_image_pixels})]"
+                    )
+                    continue
+                # The last page(s) may only get what is left of the budget.
+                page_timeout = min(limits.page_timeout_seconds, math.ceil(remaining))
+                try:
+                    raw_text, elapsed = _ocr_page(
+                        pytesseract,
+                        ImageOps,
+                        page,
+                        timeout_seconds=page_timeout,
+                        semaphore=semaphore,
+                    )
+                except _OcrPageTimeoutError:
+                    # #432: keep earlier (and later) pages; mark this one.
+                    skipped_pages += 1
+                    any_timeout = True
+                    budget_used += page_timeout
+                    logger.warning(
+                        "Image OCR page timed out; skipping page",
+                        filename=original_filename,
+                        page=page_num,
+                        timeout_seconds=page_timeout,
+                    )
+                    page_parts.append(
+                        f"## Page {page_num}\n[page {page_num} skipped: "
+                        f"OCR timed out after {page_timeout}s]"
+                    )
+                    continue
+                budget_used += elapsed
+                page_text = raw_text.strip()
                 if page_text:
                     any_text = True
                     page_parts.append(f"## Page {page_num}\n{page_text}")
                 else:
                     page_parts.append(f"## Page {page_num}")
-            notice = ""
+            notice = budget_notice
             if n_frames > _MAX_IMAGE_OCR_PAGES:
-                notice = (
+                notice += (
                     f"\n\n[truncated: only the first {_MAX_IMAGE_OCR_PAGES} "
                     f"of {n_frames} pages were OCR'd]"
                 )
             if not any_text:
+                if skipped_pages or budget_notice:
+                    # #428 + #432: nothing was extracted AND some pages were
+                    # never read -- that is a failure, not a "no text" image.
+                    if any_timeout or budget_notice:
+                        raise _ocr_timeout_error(original_filename, limits)
+                    raise _image_too_large_error(original_filename, limits)
                 logger.warning(
                     "OCR produced no text for multi-page image; returning placeholder",
                     filename=original_filename,
@@ -1419,8 +1592,19 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
                 return placeholder + notice
             return "\n\n".join(page_parts) + notice
 
-        # Applies EXIF rotation; the copy also drops format "MPO", which pytesseract rejects.
-        text = pytesseract.image_to_string(ImageOps.exif_transpose(image))
+        # Single frame: check the header size before anything is decoded.
+        if _pixel_count(image) > limits.max_image_pixels:
+            raise _image_too_large_error(original_filename, limits, _pixel_count(image))
+        try:
+            text, _elapsed = _ocr_page(
+                pytesseract,
+                ImageOps,
+                image,
+                timeout_seconds=min(limits.page_timeout_seconds, limits.document_timeout_seconds),
+                semaphore=semaphore,
+            )
+        except _OcrPageTimeoutError:
+            raise _ocr_timeout_error(original_filename, limits) from None
     except pytesseract.TesseractNotFoundError:
         logger.warning(
             "Tesseract binary not found; install the 'tesseract-ocr' system package. "
@@ -1458,6 +1642,37 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
         return placeholder
 
     return text
+
+
+def _ocr_timeout_error(filename: str, limits: _OcrLimits) -> ApplicationError:
+    """#432: OCR ran out of time before extracting any text.
+
+    Non-retryable: a page that exceeds the limit once will exceed it again,
+    and retrying would burn the same CPU two more times.
+    """
+    return ApplicationError(
+        f"Image OCR extraction failed for '{filename}': OCR timed out before any "
+        f"text was extracted (per-page limit {limits.page_timeout_seconds}s, "
+        f"OCR_PAGE_TIMEOUT_SECONDS; per-document limit "
+        f"{limits.document_timeout_seconds}s, OCR_DOCUMENT_TIMEOUT_SECONDS). "
+        f"Split the file or raise the limits.",
+        type="ImageOcrTimeout",
+        non_retryable=True,
+    )
+
+
+def _image_too_large_error(
+    filename: str, limits: _OcrLimits, pixels: int | None = None
+) -> ApplicationError:
+    """#432: image (or every page with content) exceeds the pixel cap."""
+    size = f"{pixels} pixels " if pixels is not None else "pages "
+    return ApplicationError(
+        f"Image OCR extraction failed for '{filename}': {size}exceed "
+        f"OCR_MAX_IMAGE_PIXELS ({limits.max_image_pixels}). Downscale the image "
+        f"or raise OCR_MAX_IMAGE_PIXELS.",
+        type="ImageTooLarge",
+        non_retryable=True,
+    )
 
 
 def _extract_html_text(content: bytes) -> str:
