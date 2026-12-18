@@ -5,6 +5,10 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Search `include_context` `total_tokens` is no longer always 0.** Matched chunks are estimated from content (same formula as ingestion), since `token_count` is not a Weaviate property. (#410)
+
 ### Security
 
 - **Compose no longer publishes internal services on all interfaces.** Temporal and its UI (no authentication), TEI, ingestion and metrics, and in the dev stack the datastores, now bind `127.0.0.1`; only the public API (`18000`) stays reachable off-host. **Upgrade:** remote access to the others now needs an SSH tunnel.
@@ -15,6 +19,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Added
 
+- **Search results expose `metadata.chunking_strategy`** (REST and the MCP profile search tool); null for chunks indexed before the property existed. (#196)
 - **Image OCR for JPEG, WebP, TIFF, and BMP (#120).** Extends the existing
   PNG OCR path (`image_ocr` extractor, optional `ocr` extra, placeholder
   degradation) to `image/jpeg` (`.jpg`/`.jpeg`), `image/webp`, `image/tiff`
