@@ -52,6 +52,12 @@ All notable changes to Inherent are documented here. The format follows
 
 - **MCP tool results now carry `structuredContent`.** Successful `search_documents`, `search_memory` and every other tool with a structured payload return it as `structuredContent` (stdio and HTTP), so `event_id` is readable at `structuredContent.event_id`. Text content is unchanged. (#409)
 
+### Fixed
+
+- **Audio transcription no longer starves other documents and heartbeats (#429).** Audio `extract_text` runs on a dedicated `<TEMPORAL_TASK_QUEUE>-asr` task queue, polled one file at a time by a second Temporal worker in every ingestion worker process, so queued audio holds no main-queue activity slot and its wait no longer counts against the 60-minute timeout. The activity heartbeats per segment (2-minute `heartbeat_timeout`), so a dead worker is detected in minutes. In-flight workflows replay with their old options. **Upgrade:** deploy the new worker before (or with) workflows that schedule audio; a custom worker that registers only the main queue must also poll `<queue>-asr`.
+- **Image OCR is bounded per document (#432).** Each page gets a Tesseract timeout (`OCR_PAGE_TIMEOUT_SECONDS`, default 60), each document an OCR time budget (`OCR_DOCUMENT_TIMEOUT_SECONDS`, default 240), images above `OCR_MAX_IMAGE_PIXELS` (default 50M) are rejected before decoding, and at most `OCR_MAX_CONCURRENCY` (default 2) pages are OCR'd at once per worker. A multi-page TIFF keeps its other pages and marks a skipped one; a document left with no text fails (`ImageOcrTimeout` / `ImageTooLarge`).
+- **Failed OCR or transcription now marks the document `failed` instead of `processed` (#428).** With the `ocr`/`asr` extra installed, a corrupt or undecodable image or audio file, an OCR error, or an ASR model-load failure no longer indexes the `[image: …]`/`[audio: …]` placeholder as the document's text; the document fails with the cause in `error_message` (model-load failures retry first). The placeholder is now used only when the extra (or the `tesseract` binary) is missing, or when OCR/ASR finds no text.
+
 ## [0.9.0] — 2026-11-01
 
 ### Added

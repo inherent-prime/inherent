@@ -141,11 +141,27 @@ and binds all datastore ports to `127.0.0.1`.
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | unset | S3 credentials | yes |
 | `ALLOW_URL_BASED_INGESTION` | `false` | Gates `storage_backend="azure"` on `fetch_document`/`extract_text`. There is no real Azure Blob client in this codebase — `azure` means "fetch `storage_url` directly", which bypasses the #210 `storage_path`/`workspace_id` check entirely (#214). Off by default; enabling it leaves only #34's SSRF guard between a caller-supplied URL and the tenant's store | no |
 
+### Image OCR limits (#432)
+
+Bounds on image OCR (PNG/JPEG/WebP/TIFF/BMP, `ocr` extra). Ingestion worker
+only.
+
+| Variable | Default | Effect | Secret |
+| --- | --- | --- | --- |
+| `OCR_PAGE_TIMEOUT_SECONDS` | `60` | Tesseract time limit per page. A multi-page TIFF keeps its other pages and marks the slow one `[page N skipped: OCR timed out after Ns]`; a single image that times out fails the document (`ImageOcrTimeout`) | no |
+| `OCR_DOCUMENT_TIMEOUT_SECONDS` | `240` | Total OCR time per document. Remaining TIFF pages are dropped with a `[truncated: OCR time budget ...]` notice. Keep it below the 5-minute `extract_text` activity timeout | no |
+| `OCR_MAX_IMAGE_PIXELS` | `50000000` | Largest image or page (width × height) decoded for OCR, checked from the header before decoding. Larger single images fail (`ImageTooLarge`); larger TIFF pages are skipped and marked | no |
+| `OCR_MAX_CONCURRENCY` | `2` | Pages decoded and OCR'd at once per worker process, across all documents | no |
+
+A document left with no text because pages timed out or were too large is
+marked `failed`, never indexed as a placeholder (#428).
+
 ### Optional ASR (#128)
 
 Speech-to-text for `audio/mpeg` / `audio/wav` / `audio/mp4` requires the
 ingestion service's optional `asr` extra. Without it, extraction returns
-`[audio: <name>, transcription unavailable]`. **Not** baked into the default
+`[audio: <name>, transcription unavailable]`. With it installed, a model-load
+or transcription failure marks the document `failed` instead (#428). **Not** baked into the default
 ingestion image.
 
 **Enable (Compose overlay):**
@@ -178,8 +194,12 @@ Model weights live under `HF_HOME` (Compose overlay defaults to
 | `HF_HOME` | unset (library default `~/.cache/huggingface`) | Model weight cache directory | no |
 
 `extract_text` uses a **60-minute** Temporal activity timeout for `audio/*`
-content types (5 minutes for everything else). Each worker transcribes one file
-at a time; queued audio waits inside that timeout.
+content types (5 minutes for everything else). Audio runs on its own task queue,
+`<TEMPORAL_TASK_QUEUE>-asr`, polled by every worker process one file at a time
+(#429): queued audio waits on the Temporal server, outside that timeout and
+without holding `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` slots. The activity
+heartbeats with a 2-minute heartbeat timeout. See
+[Optional audio ASR](audio-asr.md#task-queue-and-heartbeat-429).
 
 ### MQ
 
@@ -304,7 +324,7 @@ docstring (`src/temporal/activities/redact.py`) for the full reasoning.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `TEMPORAL_ENABLED` | `false` | Enable Temporal orchestration |
-| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring |
+| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring. The worker also polls `<TEMPORAL_TASK_QUEUE>-asr` for audio transcription (#429) |
 | `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` / `TEMPORAL_MAX_CONCURRENT_WORKFLOW_TASKS` | `10` / `10` | Concurrency caps |
 | `TEMPORAL_AUDIT_NAMESPACE` / `TEMPORAL_AUDIT_TASK_QUEUE` | `audit` / `audit-writer-queue` | Audit workflow wiring |
 | `TENANT_IDLE_DAYS` | `30` | Inactivity days before a Weaviate tenant is deactivatable |

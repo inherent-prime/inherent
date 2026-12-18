@@ -23,16 +23,19 @@ TestFileTypeRegistryDispatch``), never a silent lossy decode:
 """
 
 import asyncio
+import contextvars
 import datetime
 import email
 import io
+import math
 import re
 import threading
+import time
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 import charset_normalizer
@@ -154,9 +157,7 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
     # Extractors are synchronous and CPU-bound; running one on the event loop
     # stalls health checks and every other activity (#128).
     if extractor is EXTRACTORS["audio_asr"]:
-        text = await asyncio.get_running_loop().run_in_executor(
-            _asr_executor, extractor, content, input.original_filename
-        )
+        text = await _run_asr_with_heartbeat(extractor, content, input.original_filename)
     else:
         text = await asyncio.to_thread(extractor, content, input.original_filename)
 
@@ -302,7 +303,8 @@ EXTRACTORS: dict[str, Callable[[bytes, str], str]] = {
     "srt": lambda content, filename: _extract_subtitle_text(content, filename),
     "vtt": lambda content, filename: _extract_subtitle_text(content, filename),
     # #128: mp3/wav/m4a share one ASR extractor (optional `asr` extra;
-    # missing faster-whisper → placeholder, same shape as OCR).
+    # missing faster-whisper → placeholder, same shape as OCR; #428: an
+    # installed-but-failing ASR fails the document instead).
     "audio_asr": lambda content, filename: _extract_audio_text(content, filename),
 }
 
@@ -1321,18 +1323,126 @@ def _extract_pptx_text(content: bytes) -> str:
 _MAX_IMAGE_OCR_PAGES = 50
 
 
+class _OcrLimits(NamedTuple):
+    """Per-document OCR bounds (#432); see the OCR_* settings for meaning."""
+
+    page_timeout_seconds: int
+    document_timeout_seconds: int
+    max_image_pixels: int
+    max_concurrency: int
+
+
+def _ocr_limits() -> _OcrLimits:
+    """Read the OCR limits from settings (a function so tests can pin them)."""
+    from src.config.settings import get_settings
+
+    settings = get_settings()
+    return _OcrLimits(
+        page_timeout_seconds=settings.ocr_page_timeout_seconds,
+        document_timeout_seconds=settings.ocr_document_timeout_seconds,
+        max_image_pixels=settings.ocr_max_image_pixels,
+        max_concurrency=settings.ocr_max_concurrency,
+    )
+
+
+# Clock used for the per-document OCR budget; a module attribute so tests can
+# substitute a fake clock instead of sleeping.
+_ocr_clock = time.monotonic
+
+# Process-wide cap on pages being decoded + OCR'd at once (#432). Extract
+# activities run in parallel threads (up to TEMPORAL_MAX_CONCURRENT_ACTIVITIES),
+# so without this, peak memory and CPU scale with how many images arrive
+# together. Created lazily because the size comes from settings.
+_ocr_semaphore: threading.BoundedSemaphore | None = None
+_ocr_semaphore_size = 0
+_ocr_semaphore_lock = threading.Lock()
+
+
+def _get_ocr_semaphore(size: int) -> threading.BoundedSemaphore:
+    """Return the shared OCR semaphore, rebuilding it if the limit changed."""
+    global _ocr_semaphore, _ocr_semaphore_size
+    with _ocr_semaphore_lock:
+        if _ocr_semaphore is None or _ocr_semaphore_size != size:
+            _ocr_semaphore = threading.BoundedSemaphore(size)
+            _ocr_semaphore_size = size
+        return _ocr_semaphore
+
+
+class _OcrPageTimeoutError(Exception):
+    """Tesseract hit its per-page ``timeout=`` (#432)."""
+
+
+def _ocr_page(
+    pytesseract: Any,
+    image_ops: Any,
+    page: Any,
+    *,
+    timeout_seconds: int,
+    semaphore: threading.BoundedSemaphore,
+) -> tuple[str, float]:
+    """OCR one page under the concurrency limit and a tesseract timeout.
+
+    Decoding happens inside the semaphore too (``exif_transpose`` loads the
+    pixels), so the limit bounds decoded-image memory, not only CPU.
+
+    Returns:
+        The OCR text and the seconds spent OCR'ing (excluding the wait for a
+        semaphore slot, so queueing behind other documents does not eat this
+        document's OCR budget).
+
+    Raises:
+        _OcrPageTimeoutError: tesseract was killed after ``timeout_seconds``.
+            pytesseract signals this with a plain ``RuntimeError``; any other
+            error propagates unchanged.
+    """
+    with semaphore:
+        started = _ocr_clock()
+        try:
+            # Applies EXIF rotation; the copy also drops format "MPO", which
+            # pytesseract rejects.
+            text = pytesseract.image_to_string(
+                image_ops.exif_transpose(page), timeout=timeout_seconds
+            )
+        except RuntimeError as e:
+            if "timeout" in str(e).lower():
+                raise _OcrPageTimeoutError(str(e)) from e
+            raise
+        return text, _ocr_clock() - started
+
+
+def _pixel_count(image: Any) -> int:
+    """Width x height from the image header (Pillow reads it without decoding)."""
+    width, height = getattr(image, "size", (0, 0))
+    return int(width) * int(height)
+
+
 def _extract_image_text(content: bytes, original_filename: str) -> str:
     """Extract text from an image via Tesseract OCR with graceful fallback (#61, #120).
 
     Accepts any Pillow-decodable still image the registry routes to
     ``image_ocr`` (PNG, JPEG, WebP, TIFF, BMP). OCR is an optional
     capability (requires the ``ocr`` extra plus the ``tesseract`` system
-    binary). When OCR is unavailable -- the libraries are not installed, the
-    tesseract binary is missing, or the image simply contains no readable
-    text -- this returns a minimal placeholder instead of raising. The
-    placeholder keeps the document flowing through the pipeline (0 useful
-    chunks, but not a hard failure) so a missing OCR install never crashes
-    ingestion.
+    binary). When OCR is not installed -- the libraries are missing or the
+    tesseract binary is missing -- or the image simply contains no readable
+    text, this returns a minimal placeholder instead of raising, so a
+    deployment without the OCR extra can still ingest images.
+
+    #428: when OCR IS installed but fails (corrupt/undecodable image,
+    tesseract error), this raises a non-retryable ``ApplicationError``
+    (``ImageOcrFailed``) so the document is marked ``failed`` with the cause,
+    instead of being indexed as ``processed`` with only the placeholder.
+    ``MemoryError`` propagates unchanged (#206).
+
+    Bounds (#432, settings ``OCR_*``): each page gets a tesseract timeout,
+    the document gets a total OCR time budget, an image/page larger than
+    ``OCR_MAX_IMAGE_PIXELS`` is never decoded, and at most
+    ``OCR_MAX_CONCURRENCY`` pages are OCR'd at once per process. In a
+    multi-page TIFF a page that times out or is too large is kept as
+    ``## Page N`` plus a ``[page N skipped: ...]`` marker and the other pages
+    are kept; once the budget is spent the remaining pages are dropped with a
+    ``[truncated: ...]`` notice. If that leaves no text at all -- or a
+    single-frame image times out or is too large -- the document fails
+    (``ImageOcrTimeout`` / ``ImageTooLarge``, non-retryable), per #428.
 
     Multi-page TIFF (#120): only when Pillow reports ``format == "TIFF"``
     and ``n_frames > 1``. Iterates frames via ``PIL.ImageSequence``, OCRs
@@ -1351,7 +1461,11 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
 
     Returns:
         OCR-extracted text, or a placeholder string when OCR yields nothing
-        or is unavailable.
+        or is not installed.
+
+    Raises:
+        ApplicationError: ``ImageOcrFailed`` (non-retryable) when OCR is
+            installed but the image cannot be decoded or OCR'd (#428).
     """
     placeholder = f"[image: {original_filename}, no text extracted]"
 
@@ -1366,6 +1480,9 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
         )
         return placeholder
 
+    limits = _ocr_limits()
+    semaphore = _get_ocr_semaphore(limits.max_concurrency)
+
     try:
         image = Image.open(io.BytesIO(content))
         n_frames = getattr(image, "n_frames", 1)
@@ -1379,6 +1496,13 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
 
             page_parts: list[str] = []
             any_text = False
+            # Pages that were skipped (timeout / too large), and whether any
+            # of them timed out -- decides the failure type if no text is left.
+            skipped_pages = 0
+            any_timeout = False
+            budget_used = 0.0
+            budget_notice = ""
+            last_page = min(n_frames, _MAX_IMAGE_OCR_PAGES)
             for page_num, page in enumerate(ImageSequence.Iterator(image), start=1):
                 if page_num > _MAX_IMAGE_OCR_PAGES:
                     logger.warning(
@@ -1388,19 +1512,76 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
                         total_frames=n_frames,
                     )
                     break
-                page_text = pytesseract.image_to_string(ImageOps.exif_transpose(page)).strip()
+                remaining = limits.document_timeout_seconds - budget_used
+                if remaining < 1:
+                    # #432: per-document budget spent; keep what we have.
+                    budget_notice = (
+                        f"\n\n[truncated: OCR time budget of "
+                        f"{limits.document_timeout_seconds}s reached; pages "
+                        f"{page_num}-{last_page} of {n_frames} were not OCR'd]"
+                    )
+                    logger.warning(
+                        "Image OCR time budget reached; stopping further pages",
+                        filename=original_filename,
+                        budget_seconds=limits.document_timeout_seconds,
+                        next_page=page_num,
+                    )
+                    break
+                pixels = _pixel_count(page)
+                if pixels > limits.max_image_pixels:
+                    # #432: never decode an oversized page; mark it and go on.
+                    skipped_pages += 1
+                    page_parts.append(
+                        f"## Page {page_num}\n[page {page_num} skipped: {pixels} pixels "
+                        f"exceeds OCR_MAX_IMAGE_PIXELS ({limits.max_image_pixels})]"
+                    )
+                    continue
+                # The last page(s) may only get what is left of the budget.
+                page_timeout = min(limits.page_timeout_seconds, math.ceil(remaining))
+                try:
+                    raw_text, elapsed = _ocr_page(
+                        pytesseract,
+                        ImageOps,
+                        page,
+                        timeout_seconds=page_timeout,
+                        semaphore=semaphore,
+                    )
+                except _OcrPageTimeoutError:
+                    # #432: keep earlier (and later) pages; mark this one.
+                    skipped_pages += 1
+                    any_timeout = True
+                    budget_used += page_timeout
+                    logger.warning(
+                        "Image OCR page timed out; skipping page",
+                        filename=original_filename,
+                        page=page_num,
+                        timeout_seconds=page_timeout,
+                    )
+                    page_parts.append(
+                        f"## Page {page_num}\n[page {page_num} skipped: "
+                        f"OCR timed out after {page_timeout}s]"
+                    )
+                    continue
+                budget_used += elapsed
+                page_text = raw_text.strip()
                 if page_text:
                     any_text = True
                     page_parts.append(f"## Page {page_num}\n{page_text}")
                 else:
                     page_parts.append(f"## Page {page_num}")
-            notice = ""
+            notice = budget_notice
             if n_frames > _MAX_IMAGE_OCR_PAGES:
-                notice = (
+                notice += (
                     f"\n\n[truncated: only the first {_MAX_IMAGE_OCR_PAGES} "
                     f"of {n_frames} pages were OCR'd]"
                 )
             if not any_text:
+                if skipped_pages or budget_notice:
+                    # #428 + #432: nothing was extracted AND some pages were
+                    # never read -- that is a failure, not a "no text" image.
+                    if any_timeout or budget_notice:
+                        raise _ocr_timeout_error(original_filename, limits)
+                    raise _image_too_large_error(original_filename, limits)
                 logger.warning(
                     "OCR produced no text for multi-page image; returning placeholder",
                     filename=original_filename,
@@ -1408,8 +1589,19 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
                 return placeholder + notice
             return "\n\n".join(page_parts) + notice
 
-        # Applies EXIF rotation; the copy also drops format "MPO", which pytesseract rejects.
-        text = pytesseract.image_to_string(ImageOps.exif_transpose(image))
+        # Single frame: check the header size before anything is decoded.
+        if _pixel_count(image) > limits.max_image_pixels:
+            raise _image_too_large_error(original_filename, limits, _pixel_count(image))
+        try:
+            text, _elapsed = _ocr_page(
+                pytesseract,
+                ImageOps,
+                image,
+                timeout_seconds=min(limits.page_timeout_seconds, limits.document_timeout_seconds),
+                semaphore=semaphore,
+            )
+        except _OcrPageTimeoutError:
+            raise _ocr_timeout_error(original_filename, limits) from None
     except pytesseract.TesseractNotFoundError:
         logger.warning(
             "Tesseract binary not found; install the 'tesseract-ocr' system package. "
@@ -1417,13 +1609,27 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
             filename=original_filename,
         )
         return placeholder
+    except MemoryError:
+        # OOM must stay visible/retryable, never look like a bad file (#206).
+        raise
+    except ApplicationError:
+        # Already a deliberate, classified failure from the block above.
+        raise
     except Exception as e:
+        # #428: OCR is installed, so this is a real extraction failure (corrupt
+        # or undecodable image, tesseract crash). Fail the document instead of
+        # indexing the placeholder as if it were the image's content. Non-
+        # retryable: the same bytes fail the same way on every attempt.
         logger.warning(
-            "OCR failed for image; returning placeholder",
+            "OCR failed for image; failing document",
             filename=original_filename,
             error=str(e),
         )
-        return placeholder
+        raise ApplicationError(
+            f"Image OCR extraction failed for '{original_filename}': {e}",
+            type="ImageOcrFailed",
+            non_retryable=True,
+        ) from e
 
     if not text.strip():
         logger.warning(
@@ -1433,6 +1639,37 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
         return placeholder
 
     return str(text)
+
+
+def _ocr_timeout_error(filename: str, limits: _OcrLimits) -> ApplicationError:
+    """#432: OCR ran out of time before extracting any text.
+
+    Non-retryable: a page that exceeds the limit once will exceed it again,
+    and retrying would burn the same CPU two more times.
+    """
+    return ApplicationError(
+        f"Image OCR extraction failed for '{filename}': OCR timed out before any "
+        f"text was extracted (per-page limit {limits.page_timeout_seconds}s, "
+        f"OCR_PAGE_TIMEOUT_SECONDS; per-document limit "
+        f"{limits.document_timeout_seconds}s, OCR_DOCUMENT_TIMEOUT_SECONDS). "
+        f"Split the file or raise the limits.",
+        type="ImageOcrTimeout",
+        non_retryable=True,
+    )
+
+
+def _image_too_large_error(
+    filename: str, limits: _OcrLimits, pixels: int | None = None
+) -> ApplicationError:
+    """#432: image (or every page with content) exceeds the pixel cap."""
+    size = f"{pixels} pixels " if pixels is not None else "pages "
+    return ApplicationError(
+        f"Image OCR extraction failed for '{filename}': {size}exceed "
+        f"OCR_MAX_IMAGE_PIXELS ({limits.max_image_pixels}). Downscale the image "
+        f"or raise OCR_MAX_IMAGE_PIXELS.",
+        type="ImageTooLarge",
+        non_retryable=True,
+    )
 
 
 def _extract_html_text(content: bytes) -> str:
@@ -2222,9 +2459,91 @@ _asr_model_lock = threading.Lock()
 
 # One transcription at a time: each already uses several CPU threads, and a
 # dedicated pool keeps queued audio from occupying the default to_thread pool.
-# shortcut: queue wait counts against the 60-min activity timeout; raise
-# max_workers (or add a dedicated ASR task queue) if audio backlogs form.
+# #429: the workflow schedules audio on its own task queue whose worker takes
+# one activity at a time (src/temporal/task_queues.py), so audio normally
+# waits on the Temporal server, not here. This pool still serialises any
+# audio that reaches the main queue (histories from before #429).
 _asr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
+
+# #429: how often extract_text heartbeats while audio is queued or
+# transcribing. The workflow sets heartbeat_timeout to 2 minutes for audio;
+# Temporal's SDK also throttles sends, so this only needs to be well under it.
+_ASR_HEARTBEAT_INTERVAL_SECONDS: float = 15.0
+
+
+class _AsrProgress:
+    """Transcription progress, written by the ASR thread, read by heartbeats.
+
+    Plain attribute writes of immutable values; the heartbeat loop only
+    needs a recent snapshot, not a consistent one.
+    """
+
+    def __init__(self) -> None:
+        self.phase = "queued"
+        self.segments = 0
+        self.audio_seconds = 0.0
+
+    def start_transcribing(self) -> None:
+        self.phase = "transcribing"
+
+    def record_segment(self, end_seconds: float) -> None:
+        """Called once per Whisper segment with the segment's end time."""
+        self.segments += 1
+        self.audio_seconds = float(end_seconds)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "phase": self.phase,
+            "segments": self.segments,
+            "audio_seconds": self.audio_seconds,
+        }
+
+
+# Hands the current file's progress object to `_extract_audio_text` without
+# changing the EXTRACTORS (content, filename) signature: the context is
+# copied into the ASR thread by `_run_asr_with_heartbeat`.
+_asr_progress_var: contextvars.ContextVar[_AsrProgress | None] = contextvars.ContextVar(
+    "asr_progress", default=None
+)
+
+
+def _heartbeat(details: dict[str, Any]) -> None:
+    """Send a Temporal heartbeat; a no-op outside an activity (tests, scripts)."""
+    if activity.in_activity():
+        activity.heartbeat(details)
+
+
+async def _run_asr_with_heartbeat(
+    extractor: Callable[[bytes, str], str], content: bytes, filename: str
+) -> str:
+    """Run the ASR extractor on its thread and heartbeat until it finishes (#429).
+
+    Heartbeats start before the ASR thread picks the file up, so a file
+    queued behind another transcription is still reported alive, and carry
+    the per-segment progress the extractor records. They are sent from the
+    event loop, so they prove the worker process is alive (a crashed worker
+    is detected within heartbeat_timeout instead of the 60-minute
+    StartToClose); a transcription stuck inside Whisper is still bounded by
+    StartToClose and ASR_MAX_DURATION_SECONDS.
+    """
+    progress = _AsrProgress()
+    token = _asr_progress_var.set(progress)
+    try:
+        ctx = contextvars.copy_context()
+    finally:
+        _asr_progress_var.reset(token)
+    # First heartbeat before the file is handed to the ASR thread, so the
+    # activity is reported alive (phase "queued") from the very start.
+    _heartbeat(progress.snapshot())
+    future = asyncio.get_running_loop().run_in_executor(
+        _asr_executor, ctx.run, extractor, content, filename
+    )
+    while True:
+        done, _pending = await asyncio.wait({future}, timeout=_ASR_HEARTBEAT_INTERVAL_SECONDS)
+        if done:
+            return await future
+        _heartbeat(progress.snapshot())
+
 
 # Coarse citation markers every N seconds of audio (time-based, not every
 # Whisper segment — segment count varies wildly with speaking rate, while
@@ -2243,11 +2562,18 @@ def _seconds_to_asr_marker(seconds: float) -> str:
     return f"[t={minutes:02d}:{secs:02d}]"
 
 
-def _format_asr_transcript(segments) -> str:
-    """Join segment texts with a ``[t=MM:SS]`` marker every ~30s of audio."""
+def _format_asr_transcript(segments, on_segment: Callable[[float], None] | None = None) -> str:
+    """Join segment texts with a ``[t=MM:SS]`` marker every ~30s of audio.
+
+    ``segments`` is faster-whisper's lazy generator: each item is decoded as
+    it is pulled, so ``on_segment(end_seconds)`` fires as transcription
+    progresses (#429 heartbeat details).
+    """
     parts: list[str] = []
     last_bucket = -1
     for seg in segments:
+        if on_segment is not None:
+            on_segment(float(getattr(seg, "end", 0.0) or 0.0))
         text = (getattr(seg, "text", None) or "").strip()
         if not text:
             continue
@@ -2313,10 +2639,19 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
     """Extract text from audio via optional ASR, or return a placeholder (#128).
 
     Mirrors ``_extract_image_text`` (OCR): the ``asr`` extra
-    (``faster-whisper``) is optional. When the library is missing, the model
-    cannot load, or transcription yields nothing usable, return
+    (``faster-whisper``) is optional. When the library is missing, or
+    transcription yields no text (e.g. silence), return
     ``[audio: <name>, transcription unavailable]`` so the document still
     flows through the pipeline instead of hard-failing.
+
+    #428: when the extra IS installed but fails, raise instead of returning
+    the placeholder, so the document is marked ``failed`` rather than
+    ``processed``:
+
+    - model load failure -> ``AsrModelLoadFailed``, retryable (a weights
+      download or cache problem may clear on the next attempt);
+    - transcription/decode failure (corrupt file) -> ``AudioTranscriptionFailed``,
+      non-retryable (the same bytes fail the same way every time).
 
     Duration over ``ASR_MAX_DURATION_SECONDS`` raises a non-retryable
     ``ApplicationError`` (document fails with an actionable message) — never
@@ -2348,12 +2683,19 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
     except MemoryError:
         raise
     except Exception as e:
+        # #428: the extra is installed, so a load failure is a real failure,
+        # not "ASR unavailable". Retryable on purpose: a failed weights
+        # download or a transient cache/filesystem error can succeed next time.
         logger.warning(
-            "ASR model load failed; returning placeholder for audio",
+            "ASR model load failed; failing extraction attempt",
             filename=filename,
             error=str(e),
         )
-        return placeholder
+        raise ApplicationError(
+            f"Audio extraction failed for '{filename}': ASR model could not be loaded: {e}",
+            type="AsrModelLoadFailed",
+            non_retryable=False,
+        ) from e
 
     from src.config.settings import get_settings
 
@@ -2383,6 +2725,10 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
             )
 
         try:
+            # #429: report progress to the heartbeat loop, when there is one.
+            progress = _asr_progress_var.get()
+            if progress is not None:
+                progress.start_transcribing()
             segments, info = model.transcribe(tmp_path, beam_size=1)
             duration = getattr(info, "duration", None)
             if duration is not None and float(duration) > max_duration:
@@ -2393,7 +2739,9 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
                     type="AudioDurationExceeded",
                     non_retryable=True,
                 )
-            transcript = _format_asr_transcript(segments)
+            transcript = _format_asr_transcript(
+                segments, on_segment=progress.record_segment if progress is not None else None
+            )
             if transcript:
                 parts = [transcript]
         except ApplicationError:
@@ -2401,12 +2749,18 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
         except MemoryError:
             raise
         except Exception as e:
+            # #428: corrupt or undecodable audio. Fail the document with the
+            # cause instead of indexing the placeholder as its content.
             logger.warning(
-                "ASR transcription failed; returning placeholder for audio",
+                "ASR transcription failed; failing document",
                 filename=filename,
                 error=str(e),
             )
-            return placeholder
+            raise ApplicationError(
+                f"Audio extraction failed for '{filename}': transcription error: {e}",
+                type="AudioTranscriptionFailed",
+                non_retryable=True,
+            ) from e
     finally:
         if tmp_path is not None:
             try:

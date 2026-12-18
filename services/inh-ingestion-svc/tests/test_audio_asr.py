@@ -4,8 +4,10 @@ Mirrors ``test_image_ocr.py``: ASR is mocked so these run WITHOUT the
 optional ``asr`` extra (``faster-whisper``) installed.
 
 - ASR available  -> mocked segments become prose + ``[t=MM:SS]`` markers
-- ASR unavailable -> ``ImportError``, model-load failure, empty output, or
-  unexpected errors all fall back to the placeholder string instead of raising
+- ASR not installed (``ImportError``) or empty output -> placeholder string
+- ASR installed but failing (#428) -> model-load failure raises a retryable
+  ``ApplicationError``; a transcription/decode error raises a non-retryable
+  one, so the document is marked ``failed`` instead of ``processed``
 - Duration over ``ASR_MAX_DURATION_SECONDS`` -> non-retryable ApplicationError
 - ``MemoryError`` propagates (not reclassified as a soft placeholder)
 """
@@ -158,24 +160,34 @@ class TestExtractAudioText:
         text = _extract_audio_text(AUDIO_BYTES, FILENAME)
         assert text == PLACEHOLDER
 
-    def test_model_load_failure_returns_placeholder(self, monkeypatch):
+    def test_model_load_failure_fails_retryably(self, monkeypatch):
+        """#428: a model that cannot load (e.g. weights download failed) fails
+        the attempt; retryable because the next attempt may succeed."""
         _install_fake_faster_whisper(
             monkeypatch, load_exc=RuntimeError("simulated model download failure")
         )
-        text = _extract_audio_text(AUDIO_BYTES, FILENAME)
-        assert text == PLACEHOLDER
+        with pytest.raises(ApplicationError, match="model download failure") as exc_info:
+            _extract_audio_text(AUDIO_BYTES, FILENAME)
+        assert exc_info.value.type == "AsrModelLoadFailed"
+        assert exc_info.value.non_retryable is False
 
     def test_empty_transcript_returns_placeholder(self, monkeypatch):
         _install_fake_faster_whisper(monkeypatch, segment_texts=["  ", ""])
         text = _extract_audio_text(AUDIO_BYTES, FILENAME)
         assert text == PLACEHOLDER
 
-    def test_transcribe_error_returns_placeholder(self, monkeypatch):
+    def test_transcribe_error_fails_document(self, monkeypatch):
+        """#428: a corrupt/undecodable file fails the document (non-retryable:
+        the same bytes fail the same way on every attempt)."""
         _install_fake_faster_whisper(
             monkeypatch, transcribe_exc=ValueError("simulated decode failure")
         )
-        text = _extract_audio_text(AUDIO_BYTES, FILENAME)
-        assert text == PLACEHOLDER
+        with pytest.raises(ApplicationError, match="extraction failed") as exc_info:
+            _extract_audio_text(AUDIO_BYTES, FILENAME)
+        assert exc_info.value.type == "AudioTranscriptionFailed"
+        assert exc_info.value.non_retryable is True
+        assert "simulated decode failure" in str(exc_info.value)
+        assert PLACEHOLDER not in str(exc_info.value)
 
     def test_memory_error_propagates(self, monkeypatch):
         """OOM must not be softened into a successful placeholder (#206)."""

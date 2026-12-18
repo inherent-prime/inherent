@@ -35,7 +35,8 @@ inh-public-api-svc
         ▼
 inh-ingestion-svc (Temporal document_ingestion)
   · fetch bytes from S3
-  · extract_text  (timeout 60 min if audio/*, else 5 min)
+  · extract_text  (timeout 60 min if audio/*, else 5 min;
+  ·                audio on task queue <queue>-asr, heartbeats, #429)
   ·   └── EXTRACTORS["audio_asr"] → _extract_audio_text
   · chunk (prose) → embed (TEI) → Postgres + Weaviate
   · status = processed | failed
@@ -54,16 +55,30 @@ inh-ingestion-svc (Temporal document_ingestion)
 
 | If… | Then… |
 | --- | --- |
-| `import faster_whisper` fails | Return `[audio: <name>, transcription unavailable]`; doc continues to `processed` |
-| Model load soft-fails | Same placeholder |
+| `import faster_whisper` fails (extra not installed) | Return `[audio: <name>, transcription unavailable]`; doc continues to `processed` |
+| Model load fails, `asr` extra installed | Raise retryable `AsrModelLoadFailed`; after retries, document `failed` (#428) |
+| Transcription/decode fails (corrupt file) | Raise non-retryable `AudioTranscriptionFailed` → document `failed` with the cause (#428) |
+| Transcript empty (e.g. silence) | Placeholder; doc continues to `processed` |
 | Duration > `ASR_MAX_DURATION_SECONDS` (7200), `asr` extra installed | Raise non-retryable error → document `failed` |
 | Any duration, `asr` extra absent | Placeholder (nothing decoded, so no cap needed) |
 | `MemoryError` | Propagate (never wrap as placeholder) |
 | Else | Lazy-load `WhisperModel` once per process; write temp file; PyAV duration probe; `transcribe`; join with `[t=MM:SS]` every ~30s |
 
-Transcription runs on a dedicated single-thread pool, so the worker stays
-responsive and only one file transcribes at a time. Time spent waiting for the
-slot counts against the 60-minute activity timeout.
+### Task queue and heartbeat (#429)
+
+| Item | Value |
+| --- | --- |
+| Queue | Audio `extract_text` runs on `<TEMPORAL_TASK_QUEUE>-asr` (default `document-ingestion-asr`) |
+| Who polls it | A second Temporal worker inside every ingestion worker process; no extra container |
+| Concurrency | 1 transcription per worker process; scale with worker replicas |
+| Queued audio | Waits on the Temporal server; holds no slot of `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` and does not count against the 60-minute timeout |
+| Heartbeat | Every ~15 s while queued in-process or transcribing; details `{phase, segments, audio_seconds}` |
+| `heartbeat_timeout` | 2 minutes: a dead worker is detected and the activity retried elsewhere |
+
+Workflows started before #429 replay with their original options (main queue,
+no heartbeat timeout) via a `workflow.patched` marker. A hung Whisper call is
+still bounded only by the 60-minute timeout: heartbeats come from the event
+loop and prove the process is alive, not that decoding advances.
 
 ## 3. Why optional
 
@@ -74,8 +89,9 @@ slot counts against the 60-minute activity timeout.
 | CPU cost | Seconds | Minutes per file |
 
 Product rule: audio is a first-class REST type for everyone; **real STT is
-operator opt-in**. Same degradation shape as PNG OCR (placeholder), different
-deploy shape (OCR baked in; ASR not).
+operator opt-in**. Same degradation shape as PNG OCR (placeholder only when the
+extra is missing; a failure with the extra installed fails the document,
+#428), different deploy shape (OCR baked in; ASR not).
 
 ## 4. Why `docker-compose.asr.yml`
 
@@ -123,6 +139,7 @@ stack pulls one ingestion image. The public API image has no variant.
 | `docker-compose.asr.yml` | Opt-in Compose overlay (ASR image + env + HF cache) |
 | `services/inh-ingestion-svc/tests/test_audio_asr.py` | ASR unit tests (placeholder, markers, duration, timeout) |
 | `docs/reference/audio-asr.md` | This how-it-works page |
+| `services/inh-ingestion-svc/src/temporal/task_queues.py` | ASR task-queue name shared by workflow and worker (#429) |
 | `services/inh-public-api-svc/tests/integration/test_compose_audio.py` | Live upload-to-transcript E2E |
 
 ### Modified
