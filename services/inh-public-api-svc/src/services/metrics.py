@@ -3,7 +3,7 @@
 Provides counters and histograms for monitoring API performance and health.
 """
 
-from prometheus_client import Counter, Gauge, Histogram, generate_latest
+from prometheus_client import Counter, Gauge, Histogram
 
 # Request metrics
 REQUEST_COUNT = Counter(
@@ -224,8 +224,3 @@ def set_health_status(component: str, status: str) -> None:
     """
     status_value = {"healthy": 1.0, "degraded": 0.5, "unhealthy": 0.0}.get(status, 0.0)
     HEALTH_CHECK_STATUS.labels(component=component).set(status_value)
-
-
-def get_metrics() -> bytes:
-    """Generate Prometheus metrics output."""
-    return generate_latest()

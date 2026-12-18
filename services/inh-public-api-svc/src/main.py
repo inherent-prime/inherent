@@ -5,7 +5,7 @@ import sys
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI, Response
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.api import router
@@ -135,17 +135,6 @@ def create_app() -> FastAPI:
         allow_headers=settings.cors_allow_headers,
     )
 
-    # Metrics endpoint
-    if settings.metrics_enabled:
-        from src.services.metrics import get_metrics
-
-        @app.get(settings.metrics_path, include_in_schema=False)
-        async def metrics():
-            return Response(
-                content=get_metrics(),
-                media_type="text/plain; version=0.0.4; charset=utf-8",
-            )
-
     # Include health check router at root level
     app.include_router(health_router.router)
 
@@ -176,6 +165,13 @@ def create_app() -> FastAPI:
 async def run_api_server() -> None:
     """Run the REST API server."""
     app = create_app()
+    if settings.metrics_enabled:
+        # Separate listener (#405): /metrics is never reachable through the
+        # public API port, so a proxy forwarding "/" cannot expose it.
+        from prometheus_client import start_http_server
+
+        start_http_server(settings.metrics_port)
+        logger.info("Prometheus metrics server started", port=settings.metrics_port)
     config = uvicorn.Config(
         app,
         host="0.0.0.0",  # nosec B104

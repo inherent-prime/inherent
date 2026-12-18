@@ -49,6 +49,7 @@ serviceAccount:
 publicApi:
   enabled: true
   containerPort: 8080
+  metricsPort: 9090 # Prometheus listener, separate from containerPort (#405)
   replicas:
     min: 2 # api_replicas_min — HPA floor
     max: 6 # api_replicas_max — HPA ceiling; raise to scale past ~20 QPS
@@ -362,6 +363,12 @@ secrets:
 networkPolicy:
   enabled: true
   ingressControllerNamespace: ingress-nginx
+  # Peers allowed to scrape the public-api and ingestion metrics ports (#405),
+  # as NetworkPolicy `from` entries. Empty = no scrape access. Example:
+  #   metricsScrapers:
+  #     - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
+  #       podSelector: { matchLabels: { app.kubernetes.io/name: prometheus } }
+  metricsScrapers: []
   dnsNamespace: kube-system
   # Egress destination for pods that must reach external Azure PaaS (PG
   # Flexible, Cosmos vCore, Azure Cache for Redis, Azure OpenAI, Key Vault
