@@ -80,7 +80,7 @@ Both accept `page` (default 1) and `page_size` (default 20, capped at 100).
 
 | Method | Path | Permission | Purpose |
 | --- | --- | --- | --- |
-| POST | `/v1/documents` | `write` | Upload (multipart `file`) for async ingestion. `201` with `document_id`, `status: "pending"`. Workspace required. Identical content dedupes to the existing document |
+| POST | `/v1/documents` | `write` | Upload (multipart `file`) for async ingestion. `201` with `document_id`, `status: "pending"`. Workspace required. Identical content dedupes to the existing document. Optional form field `chunking_strategy` (`tokens` / `sentences` / `paragraphs`) forces one strategy for this document instead of the format's default; any other value is `422` |
 | GET | `/v1/documents` | `read` | List documents. Query: `page`, `page_size` (1–100, default 20) |
 | GET | `/v1/documents/{id}` | `read` | Document metadata (`status`, `chunk_count`, `mime_type`, timestamps). `404` if not found |
 | DELETE | `/v1/documents/{id}` | `write` | Delete document + vectors + chunks + stored bytes. `204`; `404` if already gone; `503` if vector cleanup fails or stalls (metadata retained, retry safe even after partial cleanup) |

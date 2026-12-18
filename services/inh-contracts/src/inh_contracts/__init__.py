@@ -27,7 +27,9 @@ from inh_contracts.embedding import (
     resolve_identity,
 )
 from inh_contracts.events import (
+    CHUNKING_STRATEGIES,
     CONTRACT_VERSION,
+    ChunkingStrategy,
     ConversationTurnMessage,
     DocumentCompletionMessage,
     DocumentUploadMessage,
@@ -81,7 +83,9 @@ from inh_contracts.workspace_packs import (
 )
 
 __all__ = [
+    "CHUNKING_STRATEGIES",
     "CONTRACT_VERSION",
+    "ChunkingStrategy",
     "DocumentUploadMessage",
     "DocumentCompletionMessage",
     "ConversationTurnMessage",

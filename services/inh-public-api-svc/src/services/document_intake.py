@@ -12,6 +12,7 @@ import hashlib
 import uuid
 from datetime import datetime, timezone
 
+from inh_contracts.events import ChunkingStrategy
 from inh_contracts.file_types import (
     ContentTypeMismatchError,
     ExtensionMismatchError,
@@ -45,8 +46,15 @@ async def intake_document(
     content_bytes: bytes,
     filename: str,
     content_type: str,
+    chunking_strategy: ChunkingStrategy | None = None,
 ) -> DocumentUploadResponse:
     """Validate, dedup, store and enqueue a document for ingestion.
+
+    ``chunking_strategy`` (#198) is the caller's optional per-document
+    override. Both surfaces validate it against the shared
+    ``inh_contracts.events.ChunkingStrategy`` before calling here; it rides
+    on the ``document.uploaded`` event and ingestion applies it instead of
+    the format's default strategy. ``None`` keeps the default.
 
     ``user_id`` is the CALLER. The document is stored in the workspace
     OWNER's tenant (``data_plane_user_id``, prime#331) so every member sees
@@ -373,6 +381,9 @@ async def intake_document(
         # every upload this service makes, which reads to an operator as
         # "producer running stale code" rather than "not yet labeled".
         "source": "public-api",
+        # Per-document chunking override (#198). Always present (None when
+        # the caller did not ask for one) so the event shape is stable.
+        "chunking_strategy": chunking_strategy,
     }
 
     try:

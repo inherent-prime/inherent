@@ -191,7 +191,7 @@ at a time; queued audio waits inside that timeout.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `CHUNKING_STRATEGY` | `sentences` | `tokens` / `sentences` / `paragraphs`. **#129:** only consulted for a content type with no registry entry — every currently-registered format resolves a `chunking_hint` instead (see below), so this var no longer governs chunking in practice for any of them. **No per-document override reaches the upload surface yet** (`DocumentIngestionInput.chunking_strategy` exists at the workflow layer, but neither `POST /v1/documents` nor the MCP `upload_document` tool expose it — tracked in [#198](https://github.com/inherent-prime/inherent/issues/198)); there is currently no way to force one strategy uniformly across formats after this change. |
+| `CHUNKING_STRATEGY` | `sentences` | `tokens` / `sentences` / `paragraphs`. **#129:** only consulted for a content type with no registry entry — every currently-registered format resolves a `chunking_hint` instead (see below), so this var no longer governs chunking in practice for any of them. To force one strategy for a document, pass `chunking_strategy` on the upload (REST form field, MCP `upload_document` argument, or ingestion `POST /ingest` body; #198). |
 | `MAX_CHUNK_SIZE` / `CHUNK_OVERLAP` | `1000` / `200` | Chunk sizing |
 | `VERTICAL_PACKS_DIR` | unset | Vertical packs (#390): directory of mounted packs. Unset = pack discovery off, every workspace unchanged. Also read by `inh-public-api-svc`. See [Vertical packs](vertical-packs.md) |
 | `WORKSPACE_VERTICAL_PACKS` | unset | Vertical packs (#390 follow-up): hand-onboarded pilot workspace→pack binding, `ws_abc=support,ws_def=handbook`. Unset = no bindings. Malformed value fails the service to start. Also read by `inh-public-api-svc`, identically parsed. See [Vertical packs](vertical-packs.md) |
@@ -221,11 +221,15 @@ upload chunks by this precedence, resolved once per document inside the
 hint, `CHUNKING_STRATEGY` is effectively dead for normal uploads; it only
 fires for a content type outside `FILE_TYPE_REGISTRY`:
 
-1. **Per-document override** — `tokens` / `sentences` / `paragraphs` set
-   directly on `DocumentIngestionInput.chunking_strategy`. Wins outright;
-   format-aware dispatch below never runs. Exists at the workflow/activity
-   layer only — **not yet reachable from either upload surface** (REST or
-   MCP; tracked in [#198](https://github.com/inherent-prime/inherent/issues/198)).
+1. **Per-document override** — `tokens` / `sentences` / `paragraphs`, set
+   by the caller as `chunking_strategy` on `POST /v1/documents` (form field),
+   the MCP `upload_document` tool, or ingestion's `POST /ingest`. It travels
+   on the `document.uploaded` event to
+   `DocumentIngestionInput.chunking_strategy`. Wins outright; format-aware
+   dispatch below never runs (#198). Limits: re-uploading identical content
+   returns the existing document without re-chunking, and
+   `POST /v1/documents/{id}/refresh` does not keep the override (it is not
+   stored on the document row).
 2. **Registry `chunking_hint`** — looked up from the document's content type
    against [`FILE_TYPE_REGISTRY`](file-types.md) (`prose` / `tabular` /
    `structured` / `media`). Maps to one of three shape-aware strategies:

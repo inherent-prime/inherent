@@ -14,6 +14,16 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
+from temporalio import workflow
+
+# Passed through the workflow sandbox: `src.temporal` imports this module from
+# its package __init__, so it is (re)imported inside every sandboxed workflow,
+# and `inh_contracts` pulls in httpx, whose import touches APIs the sandbox
+# forbids. The contract package is deterministic data definitions, so sharing
+# the host's already-imported copy is safe. Outside a workflow this is a no-op.
+with workflow.unsafe.imports_passed_through():
+    from inh_contracts.events import ChunkingStrategy
+
 
 @dataclass
 class DocumentIngestionInput:
@@ -49,7 +59,9 @@ class DocumentIngestionInput:
     # resolves each value from application settings (see settings.py:
     # chunking_strategy / max_chunk_size / chunk_overlap). This lets a
     # caller tune chunking per upload without changing global config.
-    chunking_strategy: Literal["tokens", "sentences", "paragraphs"] | None = None
+    # The allowed values live in inh_contracts (#198) so the upload surfaces
+    # and this input cannot disagree.
+    chunking_strategy: ChunkingStrategy | None = None
     max_chunk_size: int | None = None
     chunk_overlap: int | None = None
 
@@ -258,7 +270,7 @@ class ChunkTextInput:
     document_id: str
     # Nullable overrides — the chunk_text activity resolves None from settings
     # (config is resolved in the activity, not the workflow, #38).
-    strategy: Literal["tokens", "sentences", "paragraphs"] | None = None
+    strategy: ChunkingStrategy | None = None
     max_chunk_size: int | None = None
     chunk_overlap: int | None = None
     workspace_id: str | None = None

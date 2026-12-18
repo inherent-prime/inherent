@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Literal
 
 from inh_contracts.defaults import DEFAULT_MONGODB_URI, DEFAULT_S3_BUCKET, DEFAULT_S3_REGION
-from inh_contracts.events import StorageBackend
+from inh_contracts.events import ChunkingStrategy, StorageBackend
 from inh_contracts.workspace_packs import parse_workspace_vertical_packs
 from inh_contracts.workspace_reuse_detection import parse_workspace_reuse_detection
 from pydantic import Field, PrivateAttr, model_validator
@@ -95,9 +95,8 @@ class Settings(BaseSettings):
     pubsub_subscription: str = Field("unused", alias="PUBSUB_SUBSCRIPTION")
 
     # Processing Configuration
-    chunking_strategy: Literal["tokens", "sentences", "paragraphs"] = Field(
-        "sentences", alias="CHUNKING_STRATEGY"
-    )
+    # Same value set the per-document upload override accepts (#198).
+    chunking_strategy: ChunkingStrategy = Field("sentences", alias="CHUNKING_STRATEGY")
     max_chunk_size: int = Field(1000, alias="MAX_CHUNK_SIZE")
     chunk_overlap: int = Field(200, alias="CHUNK_OVERLAP")
 

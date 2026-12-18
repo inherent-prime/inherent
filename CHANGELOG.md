@@ -32,6 +32,7 @@ All notable changes to Inherent are documented here. The format follows
   JPEG, WebP, TIFF (including page two of a multi-page file), and BMP images
   and search for their OCR text. (#233, #120)
 - **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
+- **Per-document `chunking_strategy` on upload.** `POST /v1/documents` (form field), MCP `upload_document` and ingestion `POST /ingest` accept optional `tokens` / `sentences` / `paragraphs`, which overrides the format's default for that document; unknown values are rejected (`422` / tool error). `inh-contracts` adds the shared `ChunkingStrategy` type and an optional `chunking_strategy` on `DocumentUploadMessage` (older messages still parse). (#198)
 
 ## [0.9.0] — 2026-11-01
 

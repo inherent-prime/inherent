@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from inh_contracts.events import (
+    CHUNKING_STRATEGIES,
     CONTRACT_VERSION,
     ConversationTurnMessage,
     DocumentCompletionMessage,
@@ -34,6 +35,8 @@ CANONICAL_UPLOAD_KEYS_V1 = {
     "source_url",
     # Uploader attribution (prime#331) — additive, optional, backward compatible.
     "uploaded_by",
+    # Per-document chunking override (#198) — additive, optional, backward compatible.
+    "chunking_strategy",
 }
 
 
@@ -58,6 +61,7 @@ def _canonical_upload_event() -> dict:
         "sync_id": "sync_456",
         "source_url": "https://notion.so/workspace/doc-abc123",
         "uploaded_by": "507f1f77bcf86cd799439099",
+        "chunking_strategy": "paragraphs",
     }
 
 
@@ -310,3 +314,39 @@ def test_upload_event_unwraps_avro_union_for_uploaded_by() -> None:
     event["uploaded_by"] = {"string": "user_member"}
 
     assert DocumentUploadMessage(**event).uploaded_by == "user_member"
+
+
+# ---------------------------------------------------------------------------
+# Per-document chunking_strategy override (#198)
+# ---------------------------------------------------------------------------
+
+
+def test_chunking_strategies_lists_every_allowed_value() -> None:
+    """The tuple both upload surfaces validate against mirrors the Literal."""
+    assert CHUNKING_STRATEGIES == ("tokens", "sentences", "paragraphs")
+
+
+def test_upload_event_without_chunking_strategy_defaults_to_none() -> None:
+    """Messages produced before #198 carry no override and must still parse."""
+    event = _canonical_upload_event()
+    del event["chunking_strategy"]
+
+    msg = DocumentUploadMessage(**event)
+    assert msg.chunking_strategy is None
+
+
+@pytest.mark.parametrize("strategy", ["tokens", "sentences", "paragraphs"])
+def test_upload_event_accepts_each_chunking_strategy(strategy: str) -> None:
+    event = _canonical_upload_event()
+    event["chunking_strategy"] = strategy
+
+    assert DocumentUploadMessage(**event).chunking_strategy == strategy
+
+
+def test_upload_event_rejects_unknown_chunking_strategy() -> None:
+    """An unknown strategy is a poison message, not a silent fallback."""
+    event = _canonical_upload_event()
+    event["chunking_strategy"] = "numbered_sections"
+
+    with pytest.raises(ValidationError):
+        DocumentUploadMessage(**event)

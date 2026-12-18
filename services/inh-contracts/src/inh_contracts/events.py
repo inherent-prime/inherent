@@ -9,7 +9,7 @@ services import them from here so the contract cannot drift.
 field still validate (backward compat).
 """
 
-from typing import Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -17,6 +17,17 @@ CONTRACT_VERSION = "1.0.0"
 
 # Storage backend types.
 StorageBackend = Literal["local", "s3", "gcs", "azure"]
+
+# Chunking strategies a caller may force for ONE document (#198). This is the
+# single definition: the public API's REST form field and MCP tool schema,
+# this upload event, and ingestion's workflow input / CHUNKING_STRATEGY
+# setting all import it, so a new strategy is added in exactly one place.
+# Pack-driven strategies (e.g. "numbered_sections") are deliberately absent:
+# they come from a workspace's vertical pack, not from an upload.
+ChunkingStrategy = Literal["tokens", "sentences", "paragraphs"]
+
+# The same values as a runtime tuple, for validation and JSON-schema enums.
+CHUNKING_STRATEGIES: tuple[str, ...] = get_args(ChunkingStrategy)
 
 
 class DocumentUploadMessage(BaseModel):
@@ -106,6 +117,23 @@ class DocumentUploadMessage(BaseModel):
         "degrades to None rather than failing the upload.",
     )
 
+    # Per-document chunking override (#198). Forces one strategy for this
+    # document instead of the format's registry `chunking_hint`. Optional and
+    # defaulted to None so messages produced before this field existed still
+    # validate; None keeps the normal resolution order. An unknown value fails
+    # validation, which the consumer already dead-letters as a poison message.
+    #
+    # The default is a plain `= None` (description via Annotated) on purpose:
+    # mypy without the pydantic plugin only sees a plain assignment as a
+    # default, so services that build this model in code need not pass it.
+    chunking_strategy: Annotated[
+        ChunkingStrategy | None,
+        Field(
+            description="Optional per-document chunking override: tokens | sentences | "
+            "paragraphs. Absent or null keeps the format's default strategy.",
+        ),
+    ] = None
+
     @field_validator("source_url", mode="before")
     @classmethod
     def _sanitize_source_url(cls, value: object) -> str | None:
@@ -122,6 +150,7 @@ class DocumentUploadMessage(BaseModel):
         "connection_id",
         "sync_id",
         "uploaded_by",
+        "chunking_strategy",
         mode="before",
     )
     @classmethod

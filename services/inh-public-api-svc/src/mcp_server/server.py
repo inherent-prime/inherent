@@ -95,6 +95,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from inh_contracts.events import CHUNKING_STRATEGIES
 from inh_contracts.file_types import (
     explicitly_unsupported_message_for_extension,
     explicitly_unsupported_message_for_mime,
@@ -1451,11 +1452,23 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
     filename = arguments.get("filename", "")
     content = arguments.get("content", "")
     declared_content_type = arguments.get("content_type")
+    # Optional per-document chunking override (#198), same values REST
+    # accepts (shared CHUNKING_STRATEGIES). Rejected up front, before any
+    # storage or publish, exactly like REST's 422.
+    chunking_strategy = arguments.get("chunking_strategy")
 
     if not filename:
         return [TextContent(type="text", text="Error: filename is required")]
     if not content:
         return [TextContent(type="text", text="Error: content is required and cannot be empty")]
+    if chunking_strategy is not None and chunking_strategy not in CHUNKING_STRATEGIES:
+        return [
+            TextContent(
+                type="text",
+                text=f"Error: chunking_strategy must be one of "
+                f"{', '.join(CHUNKING_STRATEGIES)} (got {chunking_strategy!r})",
+            )
+        ]
 
     # Explicitly-unsupported formats (#124/#126 review blocker 3) -- checked
     # BEFORE the content_type default is resolved below, against BOTH the
@@ -1512,6 +1525,7 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
         content_bytes=content.encode("utf-8"),
         filename=filename,
         content_type=content_type,
+        chunking_strategy=chunking_strategy,
     )
     return [TextContent(type="text", text=result.model_dump_json())]
 
@@ -2104,6 +2118,14 @@ _TOOLS: dict[str, ToolDef] = {
                     "type": "string",
                     "description": "Optional: target workspace. Required if your key "
                     "has access to more than one workspace.",
+                },
+                # #198: no schema `default`, for the same auto-fill reason
+                # as content_type above.
+                "chunking_strategy": {
+                    "type": "string",
+                    "enum": list(CHUNKING_STRATEGIES),
+                    "description": "Optional: force one chunking strategy for this "
+                    "document. Omit to use the format's default.",
                 },
             },
             "required": ["api_key", "filename", "content"],
