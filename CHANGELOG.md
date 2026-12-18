@@ -11,7 +11,7 @@ All notable changes to Inherent are documented here. The format follows
 - **A former workspace owner is no longer re-admitted by upload history.** The PostgreSQL fallback now applies only to workspaces with no Mongo record. **Upgrade:** a workspace whose Mongo record does not name the user as owner or member is no longer accessible to them.
 - **Workspace-scoped keys get `403` from `/v1/admin/*`.**
 - **Viewers can no longer write eval feedback** (REST `POST /v1/evals/feedback`, MCP `report_feedback`).
-- **Public API metrics no longer leak or grow without bound (#405).** HTTP metrics label requests by route template (`/v1/documents/{document_id}`); paths that match no route are counted as `unmatched`, so scanner probes no longer create new series. `/metrics` moved off the public API port to its own listener on `METRICS_PORT` (default `9090`); `METRICS_PATH` is removed. Request methods outside the standard set are counted as `OTHER`. **Upgrade:** in Compose, scrape `inh-public-api-svc:9090/metrics` from the compose network. In Helm, use pod discovery (the pods carry `prometheus.io/*` annotations; the Service exposes only HTTP) and list your Prometheus in `networkPolicy.metricsScrapers`, which default-deny otherwise blocks. Never publish or proxy the metrics port.
+- **Public API metrics no longer leak or grow without bound (#405).** HTTP metrics label requests by route template (`/v1/documents/{document_id}`); paths that match no route are counted as `unmatched`, so scanner probes no longer create new series. `/metrics` moved off the public API port to its own listener on `METRICS_PORT` (default `9090`); `METRICS_PATH` is removed. Request methods outside the standard set are counted as `OTHER`. **Upgrade:** in Compose, scrape `inh-public-api-svc:9090/metrics` from the compose network. Never publish or proxy the metrics port.
 
 ### Added
 
@@ -32,6 +32,10 @@ All notable changes to Inherent are documented here. The format follows
   JPEG, WebP, TIFF (including page two of a multi-page file), and BMP images
   and search for their OCR text. (#233, #120)
 - **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
+
+### Removed
+
+- **Cloud deploy recipes.** `infra/azure`, `infra/hetzner`, the Helm charts (`charts/`), `scripts/deploy-azure.sh`, the k6 load test, the Azure and Hetzner deploy guides, and their CI workflows are no longer part of this repo. It now ships the engine, the Compose stacks, the CLI, and the generic [production checklist](docs/deploy/production.md). **Upgrade:** if you deployed from these recipes, pin a copy from tag `v0.9.0`.
 
 ## [0.9.0] — 2026-11-01
 

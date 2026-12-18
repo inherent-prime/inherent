@@ -39,7 +39,7 @@ maintained open-source repo is expected to show.
 | Full smoke test script | `docs/getting-started/local.md` |
 | Local Endpoints table | `docs/getting-started/local.md` |
 | Per-service dev commands | `CONTRIBUTING.md` |
-| Published-image notes (arm64, registry override, production hardening) | `docs/deploy/production.md`, `docs/deploy/azure.md` |
+| Published-image notes (arm64, registry override, production hardening) | `docs/deploy/production.md` |
 | Roadmap / ADR paragraph | One link under Architecture |
 
 Before deleting, verify each target doc already contains the content; move it

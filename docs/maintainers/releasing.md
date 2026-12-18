@@ -108,19 +108,17 @@ job runs without pausing.
 4. In both cases, the workflow pauses on the `release-publish` environment until
    a reviewer approves the run in the **Actions** tab. Nothing is pushed to GHCR
    without that approval.
-5. **No automated post-publish e2e runs.** Hetzner e2e was removed — it had not
-   produced a genuine pass since 2026-07-13 and its skip path reported success
-   while doing nothing, so v0.6.0 shipped believing it had coverage it never
-   had. End-to-end testing now lives entirely in `integration.yml` (GitHub
-   Actions, full Compose stack on the runner), which gates every merge to
-   `main` — so the release commit is already e2e-tested **as source**.
+5. **No automated post-publish e2e runs.** End-to-end testing lives entirely
+   in `integration.yml` (GitHub Actions, full Compose stack on the runner),
+   which gates every merge to `main` — so the release commit is already
+   e2e-tested **as source**.
 6. **What that leaves unverified, and what to do about it.** `integration.yml`
    builds from source with `docker-compose.yml`. It does not exercise the
    published GHCR images, `docker-compose.release.yml` (localhost-bound
    datastores, Weaviate API-key auth, required-secret guards), or any real VM.
    Before announcing a release, run the published-image smoke check below at
-   minimum; for a release with deploy-shaped changes, do a manual VM pass with
-   [getting-started/local-vm-test.md](../getting-started/local-vm-test.md).
+   minimum; for a release with deploy-shaped changes, also run the release
+   stack on a fresh VM.
 7. **Publish a GitHub Release from the final tag** (Releases → Draft a new
    release → pick `vX.Y.Z`). Title it exactly `vX.Y.Z` — bare tag, no theme
    or codename, matching step 6 of the
@@ -136,17 +134,15 @@ job runs without pausing.
 
 ### Published-image parity
 
-Local `act`, the manual VM path, and anyone running
+Local `act`, a manual VM pass, and anyone running
 `docker-compose.release.yml` all pull the **published**
 `ghcr.io/inherent-prime/public-api-svc:${INHERENT_VERSION:-latest}` — not
-workspace source. With Hetzner e2e removed, the smoke check below is the
-only automated-ish verification that what shipped matches what CI tested, so
+workspace source. The smoke check below is the only automated-ish verification that what shipped matches what CI tested, so
 treat it as required on every release rather than only before an `act` run.
 
 If Weaviate has API-key auth enabled (release compose) but the image’s
 `SearchService` does not send `Authorization: Bearer`, compose e2e fails with
-public-api 500 / Weaviate 401. See
-[`docs/audit/act-hetzner-e2e-weaviate-401.md`](../audit/act-hetzner-e2e-weaviate-401.md).
+public-api 500 / Weaviate 401: the published image is stale, so republish it.
 
 **Republish:** run workflow **Publish images** via `workflow_dispatch` (or push
 a `v*` tag). Publish requires `release-publish` environment approval. Prefer
