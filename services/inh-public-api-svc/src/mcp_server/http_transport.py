@@ -84,7 +84,12 @@ from src.mcp_server.audit import (
     dispatch_and_audit,
 )
 from src.mcp_server.quotas import QuotaDenial, check_quota, publish_usage_event
-from src.mcp_server.server import _TOOLS, ToolDef, current_mcp_endpoint
+from src.mcp_server.server import (
+    _TOOLS,
+    ToolDef,
+    current_mcp_endpoint,
+    structured_content_of,
+)
 from src.mcp_server.tool_profiles import resolve_profile_tools
 from src.models.api_key import APIKeyInfo
 from src.services.auth import (
@@ -229,6 +234,22 @@ def _error_result(text: str, failure_class: str) -> CallToolResult:
         content=[TextContent(type="text", text=text)],
         structuredContent={"error_class": failure_class},
         isError=True,
+    )
+
+
+def _success_result(content: list) -> CallToolResult:
+    """``isError=False`` result for a successful handler call (#409).
+
+    The text ``content`` is passed through unchanged (older clients parse the
+    JSON block embedded in it); when the handler produced a structured payload
+    (``server._structured``) that payload is ALSO returned as
+    ``structuredContent`` -- e.g. ``search_documents``' ``results``,
+    ``workspaces_searched`` and ``event_id``. Before #409 only error results
+    set ``structuredContent``. Shared by both dispatchers (API key and OAuth)
+    so the success shape cannot drift between them.
+    """
+    return CallToolResult(
+        content=content, structuredContent=structured_content_of(content), isError=False
     )
 
 
@@ -380,6 +401,7 @@ def create_http_mcp_server() -> Server:
                 name=name,
                 description=tool.description,
                 inputSchema=_strip_api_key(tool.input_schema),
+                annotations=tool.annotations,  # behaviour hints (#308)
             )
             for name, tool in _http_tools().items()
         ]
@@ -394,7 +416,12 @@ def create_http_mcp_server() -> Server:
             return base
         profile_tools = await _resolve_profile_tools_safe(key_info)
         base.extend(
-            Tool(name=name, description=tool.description, inputSchema=tool.input_schema)
+            Tool(
+                name=name,
+                description=tool.description,
+                inputSchema=tool.input_schema,
+                annotations=tool.annotations,
+            )
             for name, tool in profile_tools.items()
         )
         return base
@@ -491,7 +518,7 @@ def create_http_mcp_server() -> Server:
         if content and isinstance(content[0], TextContent) and content[0].text.startswith("Error:"):
             return _error_result(content[0].text, _classify_handler_error(content[0].text))
 
-        return CallToolResult(content=content, isError=False)
+        return _success_result(content)
 
     return server
 
@@ -682,7 +709,7 @@ async def _call_tool_oauth(name: str, arguments: dict, principal: Principal) -> 
     if content and isinstance(content[0], TextContent) and content[0].text.startswith("Error:"):
         return _error_result(content[0].text, _classify_handler_error(content[0].text))
 
-    return CallToolResult(content=content, isError=False)
+    return _success_result(content)
 
 
 class _StreamableHTTPEndpoint:

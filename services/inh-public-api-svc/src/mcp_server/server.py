@@ -36,11 +36,23 @@ Search-feature parity (#14)
 min_score, alpha) and build the SearchRequest through the shared
 ``build_search_request`` helper so the two surfaces never drift.
 
-Output convention (#40)
------------------------
+Output convention (#40, #409)
+-----------------------------
 Tools return ``list[TextContent]`` (existing convention). For the memory
 primitives the text payload embeds a JSON ``structured`` block so agents can
 parse the result deterministically while humans still get a readable summary.
+Since #409 both dispatchers (stdio here, HTTP in ``http_transport.py``) also
+return that same payload as MCP ``CallToolResult.structuredContent`` on
+success (see ``StructuredTextContent``); the text is unchanged for clients
+that still parse the embedded block.
+
+Behaviour annotations (#308)
+----------------------------
+Every ``ToolDef`` carries MCP ``ToolAnnotations`` (read-only / write,
+destructive, idempotent) that both transports advertise on ``tools/list``.
+The field has no default, so a new tool must choose one of ``_READ_ONLY`` /
+``_WRITE_IDEMPOTENT`` / ``_WRITE_ADDITIVE`` / ``_DESTRUCTIVE``;
+``tests/contract/test_mcp_tool_annotations.py`` pins the choice per tool.
 
 Workspace scoping parity (#138)
 --------------------------------
@@ -90,10 +102,12 @@ POST /v1/documents. Both surfaces share the exact same
 validate/dedup/store/enqueue pipeline via ``src.services.document_intake``.
 """
 
+import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from inh_contracts.file_types import (
     explicitly_unsupported_message_for_extension,
@@ -105,12 +119,13 @@ from inh_contracts.file_types import (
 )
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import TextContent, Tool, ToolAnnotations
 from sqlalchemy import text
 
 from src.api.v1.whoami import build_whoami
 from src.config.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from src.config.settings import settings
+from src.core.exceptions import ServiceUnavailableError
 from src.mcp_server.audit import (
     audit_denied,
     dispatch_and_audit,
@@ -118,6 +133,7 @@ from src.mcp_server.audit import (
     record_workspace_ids,
 )
 from src.models.api_key import APIKeyInfo
+from src.models.conversation import ConversationTurnIn
 from src.models.document import (
     DEFAULT_MAX_CHARS,
     MAX_CHUNK_CONTENT_CHARS,
@@ -133,6 +149,7 @@ from src.services.auth import (
     viewer_write_denial,
 )
 from src.services.compensation import mark_document_failed_with_retry
+from src.services.conversation_intake import intake_turns
 from src.services.data_plane import data_plane_user_id
 from src.services.database import get_database
 from src.services.document_intake import intake_document
@@ -214,6 +231,12 @@ class ToolDef:
     input_schema: dict
     permission: str  # mirrors the REST per-route dependency (#14)
     handler: ToolHandler
+    # MCP behaviour hints (#308): read-only vs. write, destructive or not,
+    # idempotent or not. Advertised on ``tools/list`` by both transports so
+    # agents know which calls need a confirmation. Deliberately NO default:
+    # a new tool must pick one of the constants below (``_READ_ONLY`` etc.)
+    # or the registry entry does not construct.
+    annotations: ToolAnnotations
     # Whether this tool is advertised on the Streamable HTTP transport (#220).
     # Default True: a tool is on HTTP unless explicitly opted out here, so
     # exclusion is DATA on the registry entry itself (see http_transport.py's
@@ -231,6 +254,26 @@ class ToolDef:
     # ``dispatch_and_audit``/``audit_denied`` are the ONE choke point that
     # reads this flag; nothing else in this module checks it.
     returns_chunk_content: bool = False
+
+
+# Behaviour annotations (#308), one per kind of tool. Every tool works only on
+# this deployment's own knowledge base, so openWorldHint is False throughout.
+# destructive/idempotent hints are left unset on read-only tools: the MCP
+# spec says they only mean something when readOnlyHint is false.
+_READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+# Adds data; repeating the same call changes nothing (content-hash dedup,
+# turn_id dedup, re-ingest of the same bytes, last-write-wins upsert).
+_WRITE_IDEMPOTENT = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+# Adds data; repeating the call adds it again (a new chunk, a new workspace).
+_WRITE_ADDITIVE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+)
+# Removes or overwrites stored data; repeating it has no further effect.
+_DESTRUCTIVE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
+)
 
 
 # Schema shared by the two search-shaped tools so they stay identical (#14/#40).
@@ -335,13 +378,27 @@ def create_mcp_server() -> Server:
     async def list_tools() -> list[Tool]:
         """List available MCP tools straight from the registry (#100)."""
         return [
-            Tool(name=name, description=tool.description, inputSchema=tool.input_schema)
+            Tool(
+                name=name,
+                description=tool.description,
+                inputSchema=tool.input_schema,
+                annotations=tool.annotations,
+            )
             for name, tool in _TOOLS.items()
         ]
 
     @server.call_tool()
-    async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-        """Handle tool calls: authenticate, enforce permission, then dispatch."""
+    async def call_tool(
+        name: str, arguments: dict
+    ) -> list[TextContent] | tuple[list[TextContent], dict]:
+        """Handle tool calls: authenticate, enforce permission, then dispatch.
+
+        A successful handler result that carries a structured payload
+        (``_structured``, #409) is returned as a ``(content, structured)``
+        tuple, which the MCP SDK turns into ``CallToolResult`` with the text
+        unchanged in ``content`` and the payload in ``structuredContent``.
+        Every error path still returns plain text, exactly as before.
+        """
         try:
             api_key = arguments.get("api_key")
             if not api_key:
@@ -391,7 +448,11 @@ def create_mcp_server() -> Server:
 
             # Attribution (#393): the ONE choke point for stdio -- see
             # src/mcp_server/audit.py's module docstring.
-            return await dispatch_and_audit(tool, name, key_info, arguments, surface="mcp")
+            content = await dispatch_and_audit(tool, name, key_info, arguments, surface="mcp")
+            structured = structured_content_of(content)
+            if structured is not None:
+                return content, structured
+            return content
 
         except Exception as e:
             logger.error("MCP tool error", tool=name, error=str(e))
@@ -400,14 +461,52 @@ def create_mcp_server() -> Server:
     return server
 
 
-def _structured(summary: str, payload: object) -> list[TextContent]:
+class StructuredTextContent(list[TextContent]):
+    """A handler's ``list[TextContent]`` that also carries its payload (#409).
+
+    Handlers keep returning a plain list of ``TextContent`` (the #40
+    convention every dispatcher, the audit choke point and every existing test
+    relies on), so this is a ``list`` subclass rather than a new return type:
+    anything that only reads the text is unaffected. The two dispatchers read
+    ``.structured`` back via ``structured_content_of`` and return it as MCP
+    ``CallToolResult.structuredContent`` -- the field MCP clients actually
+    read -- so an agent no longer has to dig ``event_id`` out of a JSON block
+    embedded in prose.
+    """
+
+    def __init__(self, content: list[TextContent], structured: object) -> None:
+        super().__init__(content)
+        self.structured = structured
+
+
+def structured_content_of(content: list[TextContent]) -> dict | None:
+    """The payload to return as ``structuredContent`` for a handler result,
+    or ``None`` when there is none (#409).
+
+    Only a JSON *object* qualifies: the MCP spec types ``structuredContent``
+    as an object, so a handler whose payload is not a dict keeps returning
+    text only, exactly as before.
+    """
+    structured = getattr(content, "structured", None)
+    return structured if isinstance(structured, dict) else None
+
+
+def _structured(summary: str, payload: object) -> StructuredTextContent:
     """Wrap a human summary plus a machine-parseable JSON block (#40).
 
     The text content keeps the existing list[TextContent] convention while
     embedding a ``structured`` JSON object agents can parse deterministically.
+    Since #409 the same payload also rides along on the returned list (see
+    ``StructuredTextContent``) so the dispatchers can return it as MCP
+    ``structuredContent``. It is the JSON round-trip of the embedded block
+    (``default=str`` applied once), so ``structuredContent`` and the text
+    block can never disagree and never hold a non-JSON value (datetime, ...).
     """
     block = json.dumps({"structured": payload}, default=str)
-    return [TextContent(type="text", text=f"{summary}\n\n```json\n{block}\n```")]
+    return StructuredTextContent(
+        [TextContent(type="text", text=f"{summary}\n\n```json\n{block}\n```")],
+        json.loads(block)["structured"],
+    )
 
 
 async def _get_workspace_ids(
@@ -1695,6 +1794,88 @@ async def _handle_whoami(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
     return _structured("Authenticated identity", identity.model_dump(mode="json"))
 
 
+# Prefix of the conversation id a standalone memory (no ``conversation_id``)
+# is stored under; the rest is a hash of the text (see ``_handle_remember``).
+_STANDALONE_MEMORY_PREFIX = "memory-"
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
+    """Handle remember: save a short memory into the caller's workspace (#308).
+
+    Reuses the conversation ingestion path unchanged -- ``intake_turns``, the
+    same service ``POST /v1/conversations/{external_id}/turns`` calls (#306)
+    -- by sending the memory as ONE conversation turn. It therefore gets the
+    same redaction, chunking, storage and tenant rules as any conversation,
+    and becomes searchable once the conversation workflow flushes (idle
+    debounce, ``CONVERSATION_FLUSH_IDLE_SECONDS`` in inh-ingestion-svc).
+
+    - ``conversation_id`` given: the memory appends to that conversation.
+    - omitted: a standalone memory, stored as its own conversation whose id
+      is derived from the text (``memory-<sha256(text)[:32]>``).
+
+    Idempotent on retry: ``turn_id`` is a hash of (conversation id, text), so
+    a retried call publishes the identical turn and the workflow drops it as
+    a duplicate (``ConversationMemoryWorkflow.add_turn``). The flip side, by
+    design: remembering the exact same text twice in one conversation stores
+    it once.
+
+    Workspace auth and role rules are the ones ``upload_document`` uses
+    (``_resolve_single_workspace_for_upload``): an explicit ``workspace_id``
+    must be writable by the caller (a viewer is refused), and an omitted one
+    must resolve to exactly one writable workspace.
+    """
+    text = arguments.get("text") or ""
+    if not text.strip():
+        return [TextContent(type="text", text="Error: text is required and cannot be empty")]
+
+    workspace_id, error = await _resolve_single_workspace_for_upload(
+        key_info, arguments.get("workspace_id")
+    )
+    if error:
+        return [TextContent(type="text", text=error)]
+    assert workspace_id is not None  # narrowed by the error check above
+
+    conversation_id = arguments.get("conversation_id") or (
+        f"{_STANDALONE_MEMORY_PREFIX}{_sha256_hex(text)[:32]}"
+    )
+    # Same (conversation, text) -> same turn_id -> a retry is a no-op downstream.
+    turn_key = f"{conversation_id}\n{text}"
+    turn = ConversationTurnIn(
+        turn_id=f"remember-{_sha256_hex(turn_key)[:32]}",
+        # The memory is a statement made for the user, so it is stored as the
+        # user's turn; ConversationTurnIn allows only "user" / "assistant".
+        role="user",
+        text=text,
+        ts=datetime.now(timezone.utc).isoformat(),
+        client="mcp:remember",
+    )
+    try:
+        accepted = await intake_turns(
+            workspace_id=workspace_id,
+            user_id=key_info.user_id,
+            external_id=conversation_id,
+            turns=[turn],
+        )
+    except ServiceUnavailableError as exc:
+        # intake_turns' own message already says a retry is safe.
+        return [TextContent(type="text", text=f"Error: memory not saved: {exc.detail}")]
+
+    return _structured(
+        f"Memory saved to workspace '{workspace_id}' (conversation '{conversation_id}'). "
+        "It becomes searchable after a short processing delay.",
+        {
+            "workspace_id": accepted.workspace_id,
+            "conversation_id": accepted.external_id,
+            "turn_id": turn.turn_id,
+            "accepted": accepted.accepted,
+        },
+    )
+
+
 # =============================================================================
 # Tool registry — THE single place a tool exists (#100)
 # =============================================================================
@@ -1715,6 +1896,7 @@ _TOOLS: dict[str, ToolDef] = {
         # ToolDef requires a permission; CLI-created keys always carry read.
         permission="read",
         handler=_handle_whoami,
+        annotations=_READ_ONLY,
     ),
     "search_documents": ToolDef(
         description="Search for relevant documents and chunks using semantic, hybrid, or "
@@ -1725,6 +1907,7 @@ _TOOLS: dict[str, ToolDef] = {
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_search,
+        annotations=_READ_ONLY,
         returns_chunk_content=True,
     ),
     "search_memory": ToolDef(
@@ -1735,6 +1918,7 @@ _TOOLS: dict[str, ToolDef] = {
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_search,
+        annotations=_READ_ONLY,
         # Excluded from HTTP (#220): identical behavior to search_documents --
         # two tools doing one job costs every HTTP agent permanent context
         # overhead with no capability gained. Unchanged on stdio.
@@ -1748,6 +1932,7 @@ _TOOLS: dict[str, ToolDef] = {
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_get_citations,
+        annotations=_READ_ONLY,
         # Excluded from HTTP (#220): same params/endpoint as search_documents,
         # whose results already carry a full `citation` object per result
         # (chunk_id, document_name, content, start_char, end_char). Unchanged
@@ -1786,6 +1971,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_get_context,
+        annotations=_READ_ONLY,
         returns_chunk_content=True,
     ),
     "list_documents": ToolDef(
@@ -1817,6 +2003,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_list_documents,
+        annotations=_READ_ONLY,
     ),
     "verify_claim": ToolDef(
         description="Memory primitive: verify how well a list of evidence passages "
@@ -1840,6 +2027,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_verify_claim,
+        annotations=_READ_ONLY,
         # Excluded from HTTP (#220): src/services/verify.py is an offline
         # lexical token-overlap counter with no LLM and no negation handling
         # -- it scores "Neither party may cancel this Agreement at any time"
@@ -1872,6 +2060,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_explain_lineage,
+        annotations=_READ_ONLY,
     ),
     "refresh_stale_source": ToolDef(
         description="Memory primitive: re-ingest an already-uploaded document to clear "
@@ -1890,6 +2079,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_refresh_stale_source,
+        annotations=_WRITE_IDEMPOTENT,
     ),
     "report_feedback": ToolDef(
         description="ALWAYS call this after using search results: report whether the "
@@ -1899,6 +2089,8 @@ _TOOLS: dict[str, ToolDef] = {
         input_schema=_FEEDBACK_INPUT_SCHEMA,
         permission="search",
         handler=_handle_report_feedback,
+        # Idempotent: upserts the caller's verdict on one event (last write wins).
+        annotations=_WRITE_IDEMPOTENT,
         # Excluded from HTTP (#220): the issue's "10, not 13" acceptance list
         # enumerates exactly search_documents/list_documents/get_document/
         # list_chunks/get_document_context/explain_lineage/upload_document/
@@ -1918,6 +2110,7 @@ _TOOLS: dict[str, ToolDef] = {
         input_schema=_HEALTH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_get_retrieval_health,
+        annotations=_READ_ONLY,
     ),
     "delete_document": ToolDef(
         description="Memory primitive: permanently delete a document and all of its "
@@ -1937,6 +2130,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_delete_document,
+        annotations=_DESTRUCTIVE,
     ),
     "get_document": ToolDef(
         description="Get a single document's metadata (name, source_type, mime_type, "
@@ -1955,6 +2149,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_get_document,
+        annotations=_READ_ONLY,
     ),
     "list_chunks": ToolDef(
         description="List all chunks belonging to a document (id, content, chunk_index, "
@@ -1973,6 +2168,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_list_chunks,
+        annotations=_READ_ONLY,
         returns_chunk_content=True,
     ),
     "create_chunk": ToolDef(
@@ -1999,6 +2195,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_create_chunk,
+        annotations=_WRITE_ADDITIVE,
     ),
     "edit_chunk": ToolDef(
         description="Edit one chunk by stable chunk_index (#133) — same as PATCH "
@@ -2028,6 +2225,8 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_edit_chunk,
+        # Destructive: replaces the chunk's previous content in place.
+        annotations=_DESTRUCTIVE,
     ),
     "delete_chunk": ToolDef(
         description="Hard-delete one chunk by stable chunk_index (#133 Option A) — same "
@@ -2051,6 +2250,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_delete_chunk,
+        annotations=_DESTRUCTIVE,
     ),
     "upload_document": ToolDef(
         # Deliberately does NOT repeat the full type list here (that copy
@@ -2110,6 +2310,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_upload_document,
+        annotations=_WRITE_IDEMPOTENT,
     ),
     "list_workspaces": ToolDef(
         description="List the caller's authorized workspaces with their metadata "
@@ -2125,6 +2326,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_list_workspaces,
+        annotations=_READ_ONLY,
     ),
     "create_workspace": ToolDef(
         description="Create a new workspace owned by the signed-in user. Requires "
@@ -2146,6 +2348,42 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_create_workspace,
+        annotations=_WRITE_ADDITIVE,
+    ),
+    "remember": ToolDef(
+        description="Save a short fact, decision or note to long-term memory in your "
+        "workspace. Call it when the user asks you to remember something, or when you "
+        "learn something worth recalling in a later session; use upload_document for "
+        "whole files instead. Pass conversation_id to add the memory to that "
+        "conversation; omit it for a standalone memory. Memories are searchable with "
+        "search_documents after a short processing delay. Safe to retry: the same "
+        "text is stored once. Requires 'write' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The memory to save, as a self-contained statement",
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional: id of the conversation to add this memory "
+                    "to (same id as POST /v1/conversations/{id}/turns). Omit for a "
+                    "standalone memory.",
+                },
+                "workspace_id": {
+                    "type": "string",
+                    "description": "Optional: target workspace. Required if your key "
+                    "can write to more than one workspace.",
+                },
+            },
+            "required": ["api_key", "text"],
+        },
+        permission="write",
+        handler=_handle_remember,
+        annotations=_WRITE_IDEMPOTENT,
     ),
 }
 
