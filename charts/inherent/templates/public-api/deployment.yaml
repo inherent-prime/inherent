@@ -22,6 +22,12 @@ spec:
         {{- with .Values.serviceAccount.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      annotations:
+        # Prometheus scrape annotations — METRICS_PORT below (#405: its own
+        # listener, never the public http port).
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.publicApi.metricsPort | quote }}
+        prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: {{ include "inherent.serviceAccountName" . }}
       containers:
@@ -33,6 +39,8 @@ spec:
               containerPort: {{ .Values.publicApi.containerPort }}
             - name: mcp
               containerPort: {{ .Values.publicApi.env.mcpPort }}
+            - name: metrics
+              containerPort: {{ .Values.publicApi.metricsPort }}
           env:
             - name: SERVICE_MODE
               value: {{ .Values.publicApi.env.serviceMode | quote }}
@@ -40,6 +48,8 @@ spec:
               value: {{ .Values.publicApi.containerPort | quote }}
             - name: MCP_PORT
               value: {{ .Values.publicApi.env.mcpPort | quote }}
+            - name: METRICS_PORT
+              value: {{ .Values.publicApi.metricsPort | quote }}
             - name: ENVIRONMENT
               value: {{ .Values.publicApi.env.environment | quote }}
             - name: DATABASE_URL

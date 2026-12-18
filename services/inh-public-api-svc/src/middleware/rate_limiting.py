@@ -60,7 +60,7 @@ class RateLimitingMiddleware(BaseHTTPMiddleware):
     """Middleware that enforces rate limits based on API key configuration."""
 
     # Paths that bypass rate limiting
-    EXEMPT_PATHS = {"/health", "/health/ready", "/health/live", "/metrics"}
+    EXEMPT_PATHS = {"/health", "/health/ready", "/health/live"}
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Check if rate limiting is enabled
