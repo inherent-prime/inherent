@@ -33,6 +33,10 @@ All notable changes to Inherent are documented here. The format follows
   and search for their OCR text. (#233, #120)
 - **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
 
+### Fixed
+
+- **MCP tool results now carry `structuredContent`.** Successful `search_documents`, `search_memory` and every other tool with a structured payload return it as `structuredContent` (stdio and HTTP), so `event_id` is readable at `structuredContent.event_id`. Text content is unchanged. (#409)
+
 ## [0.9.0] — 2026-11-01
 
 ### Added

@@ -46,6 +46,10 @@ claude mcp add --transport http inherent https://api.inherent.sh/mcp \
   `structuredContent` (e.g. `authorization_failed`, `not_found`,
   `validation_error`, `unknown_tool`, `internal_error`, `quota_exceeded`)
   instead of the plain prose stdio still returns.
+- A successful call whose text embeds a fenced ```json `structured` block
+  also returns that same object as `structuredContent`, on both transports
+  (#409). The text content is unchanged. `get_document`, `upload_document`,
+  `report_feedback` and `get_retrieval_health` return JSON text only.
 
 ### Per-identity entitlements and quotas (#309)
 
@@ -454,7 +458,7 @@ reintroduced through the schema). Omit the field; do not pass
   every workspace you own was searched, which is only true for a user-scoped
   key with no narrower request.
 - `search_documents` / `search_memory`'s structured payload also carries
-  `event_id` (#241) — the same handle `POST /v1/search`'s `SearchResponse`
+  `event_id` (#241); read it from `structuredContent.event_id` (#409) — the same handle `POST /v1/search`'s `SearchResponse`
   returns, minted and recorded through the same shared capture path as REST.
   It is `null` for a multi-workspace search (no single response to attribute
   one event to, matching REST's own single-workspace-only capture scope) and

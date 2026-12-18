@@ -36,11 +36,15 @@ Search-feature parity (#14)
 min_score, alpha) and build the SearchRequest through the shared
 ``build_search_request`` helper so the two surfaces never drift.
 
-Output convention (#40)
------------------------
+Output convention (#40, #409)
+-----------------------------
 Tools return ``list[TextContent]`` (existing convention). For the memory
 primitives the text payload embeds a JSON ``structured`` block so agents can
 parse the result deterministically while humans still get a readable summary.
+Since #409 both dispatchers (stdio here, HTTP in ``http_transport.py``) also
+return that same payload as MCP ``CallToolResult.structuredContent`` on
+success (see ``StructuredTextContent``); the text is unchanged for clients
+that still parse the embedded block.
 
 Workspace scoping parity (#138)
 --------------------------------
@@ -340,8 +344,17 @@ def create_mcp_server() -> Server:
         ]
 
     @server.call_tool()
-    async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-        """Handle tool calls: authenticate, enforce permission, then dispatch."""
+    async def call_tool(
+        name: str, arguments: dict
+    ) -> list[TextContent] | tuple[list[TextContent], dict]:
+        """Handle tool calls: authenticate, enforce permission, then dispatch.
+
+        A successful handler result that carries a structured payload
+        (``_structured``, #409) is returned as a ``(content, structured)``
+        tuple, which the MCP SDK turns into ``CallToolResult`` with the text
+        unchanged in ``content`` and the payload in ``structuredContent``.
+        Every error path still returns plain text, exactly as before.
+        """
         try:
             api_key = arguments.get("api_key")
             if not api_key:
@@ -391,7 +404,11 @@ def create_mcp_server() -> Server:
 
             # Attribution (#393): the ONE choke point for stdio -- see
             # src/mcp_server/audit.py's module docstring.
-            return await dispatch_and_audit(tool, name, key_info, arguments, surface="mcp")
+            content = await dispatch_and_audit(tool, name, key_info, arguments, surface="mcp")
+            structured = structured_content_of(content)
+            if structured is not None:
+                return content, structured
+            return content
 
         except Exception as e:
             logger.error("MCP tool error", tool=name, error=str(e))
@@ -400,14 +417,52 @@ def create_mcp_server() -> Server:
     return server
 
 
-def _structured(summary: str, payload: object) -> list[TextContent]:
+class StructuredTextContent(list[TextContent]):
+    """A handler's ``list[TextContent]`` that also carries its payload (#409).
+
+    Handlers keep returning a plain list of ``TextContent`` (the #40
+    convention every dispatcher, the audit choke point and every existing test
+    relies on), so this is a ``list`` subclass rather than a new return type:
+    anything that only reads the text is unaffected. The two dispatchers read
+    ``.structured`` back via ``structured_content_of`` and return it as MCP
+    ``CallToolResult.structuredContent`` -- the field MCP clients actually
+    read -- so an agent no longer has to dig ``event_id`` out of a JSON block
+    embedded in prose.
+    """
+
+    def __init__(self, content: list[TextContent], structured: object) -> None:
+        super().__init__(content)
+        self.structured = structured
+
+
+def structured_content_of(content: list[TextContent]) -> dict | None:
+    """The payload to return as ``structuredContent`` for a handler result,
+    or ``None`` when there is none (#409).
+
+    Only a JSON *object* qualifies: the MCP spec types ``structuredContent``
+    as an object, so a handler whose payload is not a dict keeps returning
+    text only, exactly as before.
+    """
+    structured = getattr(content, "structured", None)
+    return structured if isinstance(structured, dict) else None
+
+
+def _structured(summary: str, payload: object) -> StructuredTextContent:
     """Wrap a human summary plus a machine-parseable JSON block (#40).
 
     The text content keeps the existing list[TextContent] convention while
     embedding a ``structured`` JSON object agents can parse deterministically.
+    Since #409 the same payload also rides along on the returned list (see
+    ``StructuredTextContent``) so the dispatchers can return it as MCP
+    ``structuredContent``. It is the JSON round-trip of the embedded block
+    (``default=str`` applied once), so ``structuredContent`` and the text
+    block can never disagree and never hold a non-JSON value (datetime, ...).
     """
     block = json.dumps({"structured": payload}, default=str)
-    return [TextContent(type="text", text=f"{summary}\n\n```json\n{block}\n```")]
+    return StructuredTextContent(
+        [TextContent(type="text", text=f"{summary}\n\n```json\n{block}\n```")],
+        json.loads(block)["structured"],
+    )
 
 
 async def _get_workspace_ids(
