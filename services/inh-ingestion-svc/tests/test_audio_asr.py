@@ -13,8 +13,10 @@ optional ``asr`` extra (``faster-whisper``) installed.
 from __future__ import annotations
 
 import builtins
+import os
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -254,3 +256,42 @@ class TestExtractTimeoutHelper:
 
         assert _extract_timeout_for_content_type("application/pdf") == timedelta(minutes=5)
         assert _extract_timeout_for_content_type("text/plain") == timedelta(minutes=5)
+
+
+# The 11 s public-domain speech excerpt the Compose audio E2E also uploads.
+SPEECH_FIXTURE = (
+    Path(__file__).resolve().parents[3]
+    / "docs"
+    / "examples"
+    / "sample-documents"
+    / "e2e-speech.mp3"
+)
+
+
+@pytest.mark.slow
+class TestRealWhisperTranscription:
+    """Real faster-whisper on a real MP3 (#433).
+
+    Every other test here fakes ``faster_whisper``, so a broken decode path
+    (PyAV), model load or segment format would pass them all. This one runs
+    the real library and skips without the ``asr`` extra. CI's ASR lane
+    (.github/workflows/integration.yml) installs the extra and fails on any
+    skip. The model defaults to ``tiny`` (~75 MB) to keep downloads small;
+    override with ``ASR_MODEL_SIZE``.
+    """
+
+    def test_speech_fixture_is_transcribed(self, monkeypatch):
+        pytest.importorskip("faster_whisper")
+        from src.config import settings as settings_module
+
+        # get_settings() returns the autouse fixture's fake (base/cpu/int8);
+        # only the model size changes here.
+        settings_module.get_settings().asr_model_size = os.environ.get("ASR_MODEL_SIZE", "tiny")
+        # The autouse fixture stubs the duration probe; use the real one.
+        monkeypatch.setattr(extract_module, "_probe_audio_duration_seconds", _REAL_PROBE)
+
+        text = _extract_audio_text(SPEECH_FIXTURE.read_bytes(), "e2e-speech.mp3")
+
+        assert "transcription unavailable" not in text
+        assert text.startswith("[t=00:00]")
+        assert "country" in text.lower(), text
