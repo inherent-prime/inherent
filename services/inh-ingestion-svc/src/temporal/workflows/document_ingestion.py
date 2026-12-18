@@ -79,6 +79,18 @@ def _extract_timeout_for_content_type(content_type: str) -> timedelta:
     return timedelta(minutes=5)
 
 
+# fetch_document can miss right after upload on S3-compatible stores with
+# read-after-write lag (#415). Backoff 2+4+8+16+30s gives a ~60s window, so a
+# transient miss succeeds on retry; dead-letter and the failed completion are
+# only produced after the FINAL attempt fails.
+FETCH_RETRY_POLICY = RetryPolicy(
+    maximum_attempts=6,
+    initial_interval=timedelta(seconds=2),
+    maximum_interval=timedelta(seconds=30),
+    backoff_coefficient=2.0,
+)
+
+
 @workflow.defn
 class DocumentIngestionWorkflow:
     """Durable workflow for document ingestion processing.
@@ -460,12 +472,7 @@ class DocumentIngestionWorkflow:
                     workspace_id=input.workspace_id,
                 ),
                 start_to_close_timeout=timedelta(minutes=2),
-                retry_policy=RetryPolicy(
-                    maximum_attempts=3,
-                    initial_interval=timedelta(seconds=2),
-                    maximum_interval=timedelta(seconds=30),
-                    backoff_coefficient=2.0,
-                ),
+                retry_policy=FETCH_RETRY_POLICY,
             )
 
             self._progress_percent = 30
