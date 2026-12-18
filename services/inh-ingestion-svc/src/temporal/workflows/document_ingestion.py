@@ -51,6 +51,7 @@ with workflow.unsafe.imports_passed_through():
         UpdateStatsInput,
         WorkflowResult,
     )
+    from src.temporal.task_queues import asr_task_queue
     from src.temporal.weaviate_store_budget import (
         weaviate_store_heartbeat_timeout,
         weaviate_store_timeout,
@@ -66,6 +67,11 @@ def _document_failure(message: str) -> ApplicationError:
     )
 
 
+def _is_audio_content_type(content_type: str) -> bool:
+    """True for ``audio/*`` (parameters such as ``; charset=`` ignored)."""
+    return content_type.split(";", 1)[0].strip().lower().startswith("audio/")
+
+
 def _extract_timeout_for_content_type(content_type: str) -> timedelta:
     """Activity start_to_close timeout for extract_text (#128).
 
@@ -73,10 +79,20 @@ def _extract_timeout_for_content_type(content_type: str) -> timedelta:
     timings). Pure function of workflow input so Temporal determinism is
     preserved — no settings reads inside the workflow sandbox.
     """
-    mime = content_type.split(";", 1)[0].strip().lower()
-    if mime.startswith("audio/"):
+    if _is_audio_content_type(content_type):
         return timedelta(minutes=60)
     return timedelta(minutes=5)
+
+
+# #429: marker recorded in the history of runs that schedule audio
+# extract_text on the ASR task queue. Runs started before this change replay
+# without it and keep their original activity options (deterministic replay).
+_ASR_TASK_QUEUE_PATCH_ID = "asr-task-queue-429"
+
+# #429: extract_text heartbeats every ~15s while audio is queued or
+# transcribing; a worker that dies mid-transcription is noticed after this
+# instead of after the 60-minute StartToClose.
+_AUDIO_EXTRACT_HEARTBEAT_TIMEOUT = timedelta(minutes=2)
 
 
 @workflow.defn
@@ -473,6 +489,20 @@ class DocumentIngestionWorkflow:
             # Step 3: Extract text from document (50%)
             self._current_step = "extracting_text"
 
+            # #429: audio goes to the dedicated ASR task queue (see
+            # src/temporal/task_queues.py) with a heartbeat_timeout. Only
+            # audio consults the patch marker, so non-audio histories are
+            # unchanged.
+            # None = Temporal's default (the workflow's own task queue, no
+            # heartbeat timeout), i.e. exactly the pre-#429 options.
+            extract_task_queue: str | None = None
+            extract_heartbeat_timeout: timedelta | None = None
+            if _is_audio_content_type(input.content_type) and workflow.patched(
+                _ASR_TASK_QUEUE_PATCH_ID
+            ):
+                extract_task_queue = asr_task_queue(workflow.info().task_queue)
+                extract_heartbeat_timeout = _AUDIO_EXTRACT_HEARTBEAT_TIMEOUT
+
             extract_output = await workflow.execute_activity(
                 extract_text,
                 ExtractTextInput(
@@ -493,6 +523,8 @@ class DocumentIngestionWorkflow:
                     maximum_interval=timedelta(seconds=30),
                     backoff_coefficient=2.0,
                 ),
+                task_queue=extract_task_queue,
+                heartbeat_timeout=extract_heartbeat_timeout,
             )
 
             self._progress_percent = 50

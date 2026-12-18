@@ -187,8 +187,12 @@ Model weights live under `HF_HOME` (Compose overlay defaults to
 | `HF_HOME` | unset (library default `~/.cache/huggingface`) | Model weight cache directory | no |
 
 `extract_text` uses a **60-minute** Temporal activity timeout for `audio/*`
-content types (5 minutes for everything else). Each worker transcribes one file
-at a time; queued audio waits inside that timeout.
+content types (5 minutes for everything else). Audio runs on its own task queue,
+`<TEMPORAL_TASK_QUEUE>-asr`, polled by every worker process one file at a time
+(#429): queued audio waits on the Temporal server, outside that timeout and
+without holding `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` slots. The activity
+heartbeats with a 2-minute heartbeat timeout. See
+[Optional audio ASR](audio-asr.md#task-queue-and-heartbeat-429).
 
 ### MQ
 
@@ -313,7 +317,7 @@ docstring (`src/temporal/activities/redact.py`) for the full reasoning.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `TEMPORAL_ENABLED` | `false` | Enable Temporal orchestration |
-| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring |
+| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring. The worker also polls `<TEMPORAL_TASK_QUEUE>-asr` for audio transcription (#429) |
 | `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` / `TEMPORAL_MAX_CONCURRENT_WORKFLOW_TASKS` | `10` / `10` | Concurrency caps |
 | `TEMPORAL_AUDIT_NAMESPACE` / `TEMPORAL_AUDIT_TASK_QUEUE` | `audit` / `audit-writer-queue` | Audit workflow wiring |
 | `TENANT_IDLE_DAYS` | `30` | Inactivity days before a Weaviate tenant is deactivatable |

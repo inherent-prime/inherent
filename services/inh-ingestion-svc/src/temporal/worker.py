@@ -54,6 +54,7 @@ from src.temporal.activities.audit_activities import (
     validate_audit_event,
     write_audit_log_to_mongo,
 )
+from src.temporal.task_queues import ASR_WORKER_MAX_CONCURRENT_ACTIVITIES, asr_task_queue
 from src.temporal.workflows import (
     ChunkEditWorkflow,
     ConversationMemoryWorkflow,
@@ -63,6 +64,25 @@ from src.temporal.workflows import (
 from src.temporal.workflows.audit_log import WriteAuditLogWorkflow
 
 logger = structlog.get_logger(__name__)
+
+
+def _create_asr_worker(client: Client, settings: Settings) -> Worker:
+    """Worker for the dedicated audio-transcription task queue (#429).
+
+    Polls ``<TEMPORAL_TASK_QUEUE>-asr`` for ``extract_text`` only, one
+    activity at a time, so audio never holds the main worker's activity
+    slots and queued audio waits on the Temporal server (schedule-to-start)
+    instead of inside its own StartToClose timeout. Runs in the same process
+    as the ingestion worker -- no extra container -- and scaling worker
+    replicas scales ASR with it. See src/temporal/task_queues.py.
+    """
+    return Worker(
+        client,
+        task_queue=asr_task_queue(settings.temporal_task_queue),
+        activities=[extract_text],
+        max_concurrent_activities=ASR_WORKER_MAX_CONCURRENT_ACTIVITIES,
+    )
+
 
 # All activities registered with the ingestion worker
 _ALL_ACTIVITIES: list[Callable[..., Any]] = [
@@ -276,9 +296,12 @@ async def run_worker(
         max_concurrent_workflow_tasks=settings.temporal_max_concurrent_workflow_tasks,
     )
 
+    asr_worker = _create_asr_worker(client, settings)
+
     logger.info(
         "Starting Temporal ingestion worker",
         task_queue=settings.temporal_task_queue,
+        asr_task_queue=asr_task_queue(settings.temporal_task_queue),
         workflows=[w.__name__ for w in _ALL_WORKFLOWS],
         activities=[a.__name__ if hasattr(a, "__name__") else str(a) for a in _ALL_ACTIVITIES],
     )
@@ -333,13 +356,14 @@ async def run_worker(
 
     try:
         if shutdown_event:
-            async with ingestion_worker, audit_worker:
+            async with ingestion_worker, asr_worker, audit_worker:
                 await shutdown_event.wait()
                 logger.info("Shutdown signal received, stopping workers...")
         else:
-            # Run both workers concurrently
+            # Run all workers concurrently
             await asyncio.gather(
                 ingestion_worker.run(),
+                asr_worker.run(),
                 audit_worker.run(),
             )
     finally:
@@ -371,6 +395,7 @@ class TemporalWorkerManager:
         self._client: Client | None = None
         self._audit_client: Client | None = None
         self._worker: Worker | None = None
+        self._asr_worker: Worker | None = None
         self._audit_worker: Worker | None = None
         self._worker_task: asyncio.Task | None = None
         self._shutdown_event: asyncio.Event | None = None
@@ -408,6 +433,8 @@ class TemporalWorkerManager:
             max_concurrent_workflow_tasks=self.settings.temporal_max_concurrent_workflow_tasks,
         )
 
+        self._asr_worker = _create_asr_worker(self._client, self.settings)
+
         self._audit_worker = Worker(
             self._audit_client,
             task_queue=self.settings.temporal_audit_task_queue,
@@ -417,27 +444,31 @@ class TemporalWorkerManager:
 
         self._shutdown_event = asyncio.Event()
         self._worker_task = asyncio.create_task(
-            self._run_with_shutdown(self._worker, self._audit_worker, self._shutdown_event)
+            self._run_with_shutdown(
+                self._worker, self._asr_worker, self._audit_worker, self._shutdown_event
+            )
         )
 
         logger.info(
             "Temporal workers started",
             ingestion_queue=self.settings.temporal_task_queue,
+            asr_queue=asr_task_queue(self.settings.temporal_task_queue),
             audit_queue=self.settings.temporal_audit_task_queue,
         )
 
     async def _run_with_shutdown(
         self,
         worker: Worker,
+        asr_worker: Worker,
         audit_worker: Worker,
         shutdown_event: asyncio.Event,
     ) -> None:
-        """Run both workers with graceful shutdown via event.
+        """Run the ingestion, ASR (#429) and audit workers with graceful shutdown.
 
         Uses ``async with`` so the Temporal SDK properly drains
         in-flight activities before exiting.
         """
-        async with worker, audit_worker:
+        async with worker, asr_worker, audit_worker:
             await shutdown_event.wait()
             logger.info("Shutdown signal received, draining workers...")
 
@@ -469,6 +500,7 @@ class TemporalWorkerManager:
 
         self._worker_task = None
         self._worker = None
+        self._asr_worker = None
         self._audit_worker = None
         self._client = None
         self._audit_client = None

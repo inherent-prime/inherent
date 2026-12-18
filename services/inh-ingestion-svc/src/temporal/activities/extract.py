@@ -23,6 +23,7 @@ TestFileTypeRegistryDispatch``), never a silent lossy decode:
 """
 
 import asyncio
+import contextvars
 import datetime
 import email
 import io
@@ -158,9 +159,7 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
     # Extractors are synchronous and CPU-bound; running one on the event loop
     # stalls health checks and every other activity (#128).
     if extractor is EXTRACTORS["audio_asr"]:
-        text = await asyncio.get_running_loop().run_in_executor(
-            _asr_executor, extractor, content, input.original_filename
-        )
+        text = await _run_asr_with_heartbeat(extractor, content, input.original_filename)
     else:
         text = await asyncio.to_thread(extractor, content, input.original_filename)
 
@@ -2462,9 +2461,91 @@ _asr_model_lock = threading.Lock()
 
 # One transcription at a time: each already uses several CPU threads, and a
 # dedicated pool keeps queued audio from occupying the default to_thread pool.
-# shortcut: queue wait counts against the 60-min activity timeout; raise
-# max_workers (or add a dedicated ASR task queue) if audio backlogs form.
+# #429: the workflow schedules audio on its own task queue whose worker takes
+# one activity at a time (src/temporal/task_queues.py), so audio normally
+# waits on the Temporal server, not here. This pool still serialises any
+# audio that reaches the main queue (histories from before #429).
 _asr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
+
+# #429: how often extract_text heartbeats while audio is queued or
+# transcribing. The workflow sets heartbeat_timeout to 2 minutes for audio;
+# Temporal's SDK also throttles sends, so this only needs to be well under it.
+_ASR_HEARTBEAT_INTERVAL_SECONDS: float = 15.0
+
+
+class _AsrProgress:
+    """Transcription progress, written by the ASR thread, read by heartbeats.
+
+    Plain attribute writes of immutable values; the heartbeat loop only
+    needs a recent snapshot, not a consistent one.
+    """
+
+    def __init__(self) -> None:
+        self.phase = "queued"
+        self.segments = 0
+        self.audio_seconds = 0.0
+
+    def start_transcribing(self) -> None:
+        self.phase = "transcribing"
+
+    def record_segment(self, end_seconds: float) -> None:
+        """Called once per Whisper segment with the segment's end time."""
+        self.segments += 1
+        self.audio_seconds = float(end_seconds)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "phase": self.phase,
+            "segments": self.segments,
+            "audio_seconds": self.audio_seconds,
+        }
+
+
+# Hands the current file's progress object to `_extract_audio_text` without
+# changing the EXTRACTORS (content, filename) signature: the context is
+# copied into the ASR thread by `_run_asr_with_heartbeat`.
+_asr_progress_var: contextvars.ContextVar[_AsrProgress | None] = contextvars.ContextVar(
+    "asr_progress", default=None
+)
+
+
+def _heartbeat(details: dict[str, Any]) -> None:
+    """Send a Temporal heartbeat; a no-op outside an activity (tests, scripts)."""
+    if activity.in_activity():
+        activity.heartbeat(details)
+
+
+async def _run_asr_with_heartbeat(
+    extractor: Callable[[bytes, str], str], content: bytes, filename: str
+) -> str:
+    """Run the ASR extractor on its thread and heartbeat until it finishes (#429).
+
+    Heartbeats start before the ASR thread picks the file up, so a file
+    queued behind another transcription is still reported alive, and carry
+    the per-segment progress the extractor records. They are sent from the
+    event loop, so they prove the worker process is alive (a crashed worker
+    is detected within heartbeat_timeout instead of the 60-minute
+    StartToClose); a transcription stuck inside Whisper is still bounded by
+    StartToClose and ASR_MAX_DURATION_SECONDS.
+    """
+    progress = _AsrProgress()
+    token = _asr_progress_var.set(progress)
+    try:
+        ctx = contextvars.copy_context()
+    finally:
+        _asr_progress_var.reset(token)
+    # First heartbeat before the file is handed to the ASR thread, so the
+    # activity is reported alive (phase "queued") from the very start.
+    _heartbeat(progress.snapshot())
+    future = asyncio.get_running_loop().run_in_executor(
+        _asr_executor, ctx.run, extractor, content, filename
+    )
+    while True:
+        done, _pending = await asyncio.wait({future}, timeout=_ASR_HEARTBEAT_INTERVAL_SECONDS)
+        if done:
+            return await future
+        _heartbeat(progress.snapshot())
+
 
 # Coarse citation markers every N seconds of audio (time-based, not every
 # Whisper segment — segment count varies wildly with speaking rate, while
@@ -2483,11 +2564,18 @@ def _seconds_to_asr_marker(seconds: float) -> str:
     return f"[t={minutes:02d}:{secs:02d}]"
 
 
-def _format_asr_transcript(segments) -> str:
-    """Join segment texts with a ``[t=MM:SS]`` marker every ~30s of audio."""
+def _format_asr_transcript(segments, on_segment: Callable[[float], None] | None = None) -> str:
+    """Join segment texts with a ``[t=MM:SS]`` marker every ~30s of audio.
+
+    ``segments`` is faster-whisper's lazy generator: each item is decoded as
+    it is pulled, so ``on_segment(end_seconds)`` fires as transcription
+    progresses (#429 heartbeat details).
+    """
     parts: list[str] = []
     last_bucket = -1
     for seg in segments:
+        if on_segment is not None:
+            on_segment(float(getattr(seg, "end", 0.0) or 0.0))
         text = (getattr(seg, "text", None) or "").strip()
         if not text:
             continue
@@ -2639,6 +2727,10 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
             )
 
         try:
+            # #429: report progress to the heartbeat loop, when there is one.
+            progress = _asr_progress_var.get()
+            if progress is not None:
+                progress.start_transcribing()
             segments, info = model.transcribe(tmp_path, beam_size=1)
             duration = getattr(info, "duration", None)
             if duration is not None and float(duration) > max_duration:
@@ -2649,7 +2741,9 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
                     type="AudioDurationExceeded",
                     non_retryable=True,
                 )
-            transcript = _format_asr_transcript(segments)
+            transcript = _format_asr_transcript(
+                segments, on_segment=progress.record_segment if progress is not None else None
+            )
             if transcript:
                 parts = [transcript]
         except ApplicationError:
