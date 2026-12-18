@@ -32,6 +32,7 @@ All notable changes to Inherent are documented here. The format follows
   JPEG, WebP, TIFF (including page two of a multi-page file), and BMP images
   and search for their OCR text. (#233, #120)
 - **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
+- **Speech-to-text from release images.** Releases publish `ingestion-svc:<version>-asr` (built with `WITH_ASR=1`; `:latest-asr` on finals). `inherent up --asr` or `INHERENT_ASR=1` with `docker-compose.release.yml` runs it, with the `ASR_*` settings and an `asr_hf_cache` model volume; the default image is unchanged. Without the flag, `inherent up` now sets `INHERENT_ASR` empty, overriding a value in the shell. (#430)
 
 ### Changed
 

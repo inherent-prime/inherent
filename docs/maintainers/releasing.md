@@ -84,7 +84,8 @@ package versions and do not have to match the release tag.
 
 ### Approval gate (required, one-time setup)
 
-`.github/workflows/publish.yml` builds both images on a `v*` tag, then the push
+`.github/workflows/publish.yml` builds both images, plus the
+`ingestion-svc:<tag>-asr` speech-to-text variant (#430), on a `v*` tag, then the push
 job is bound to the **`release-publish`** GitHub Environment. To make publishing
 require human sign-off, configure that environment once in
 **Settings → Environments → `release-publish` → Required reviewers** (add the

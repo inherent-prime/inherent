@@ -12,7 +12,7 @@ component table.
 | Formats | `.mp3` → `audio/mpeg` + `audio/mp3`; `.wav` → `audio/wav` + `audio/x-wav`; `.m4a` → `audio/mp4` + `audio/x-m4a` |
 | Surface | REST only — MCP rejects audio |
 | Default behavior | Upload accepted; extract returns placeholder |
-| Real STT | Opt-in: Compose overlay or `uv sync --extra asr` |
+| Real STT | Opt-in: `inherent up --asr` / `INHERENT_ASR=1` (published `-asr` image, #430), Compose overlay (source build), or `uv sync --extra asr` |
 | Engine | `faster-whisper` (CPU `base` / `int8` by default) |
 | Size / duration | 50 MiB per-format cap (`AUDIO_MAX_SIZE_BYTES`, #431; see [size limits](file-types.md#size-limits)); `ASR_MAX_DURATION_SECONDS=7200` |
 
@@ -99,6 +99,20 @@ is overridden.**
 Public API does not need the overlay — it already accepts audio and runs
 sniff. Host equivalent of the overlay: `uv sync --extra asr` under
 `services/inh-ingestion-svc`.
+
+### Release installs (#430)
+
+The overlay builds from source. Release installs use a published image
+instead:
+
+| Piece | What it does |
+| --- | --- |
+| `.github/workflows/publish.yml` | Builds and pushes `ingestion-svc:<tag>-asr` (same Dockerfile, `WITH_ASR=1`) next to the default image; `:latest-asr` moves on final releases only |
+| `docker-compose.release.yml` | Ingestion image tag ends in `${INHERENT_ASR:+-asr}`; the worker gets the `ASR_*` variables and the `asr_hf_cache` volume |
+| `inherent up --asr` | Sets `INHERENT_ASR=1`; without the flag the CLI sets it empty, so the default image runs |
+
+`postgres-init` and `bootstrap` use the same tag as the worker, so an ASR
+stack pulls one ingestion image. The public API image has no variant.
 
 ## 5. Components added or modified
 
