@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from inh_contracts.file_types import (
+    AUDIO_MAX_SIZE_BYTES,
     EXPLICITLY_UNSUPPORTED,
     FILE_TYPE_REGISTRY,
     ContentTypeMismatchError,
@@ -1436,8 +1437,19 @@ class TestAudioAsrRegistry:
         assert spec.degradation == "placeholder"
         assert spec.chunking_hint == "prose"
         assert spec.extractor == "audio_asr"
-        assert spec.max_size_bytes is None
+        # #431: an explicit per-format cap, not the inherited global default.
+        assert spec.max_size_bytes == AUDIO_MAX_SIZE_BYTES
         assert spec.magic == magic
+
+    def test_audio_size_cap_is_pinned_at_50_mib(self):
+        """#431: audio gets its OWN cap so raising the global upload cap for
+        documents can never silently admit longer recordings. 50 MiB matches
+        today's global cap: the request body is buffered in memory, so the
+        audio cap must not exceed it."""
+        assert AUDIO_MAX_SIZE_BYTES == 50 * 1024 * 1024
+        audio = [s for s in FILE_TYPE_REGISTRY if s.extractor == "audio_asr"]
+        assert {s.key for s in audio} == {"mp3", "wav", "m4a"}
+        assert all(s.max_size_bytes == AUDIO_MAX_SIZE_BYTES for s in audio)
 
     def test_m4a_accepts_both_mime_aliases(self):
         canonical = get_spec_for_mime("audio/mp4")

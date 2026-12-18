@@ -33,6 +33,10 @@ All notable changes to Inherent are documented here. The format follows
   and search for their OCR text. (#233, #120)
 - **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
 
+### Changed
+
+- **Audio uploads have their own 50 MiB cap.** mp3, wav and m4a set `max_size_bytes` (`AUDIO_MAX_SIZE_BYTES` in `inh-contracts`) instead of inheriting the global cap, so raising the global cap no longer admits longer recordings. The effective limit is unchanged; `docs/reference/file-types.md` ("Size limits") lists what 50 MiB holds per encoding. (#431)
+
 ## [0.9.0] — 2026-11-01
 
 ### Added

@@ -17,7 +17,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from inh_contracts.file_types import AUDIO_MAX_SIZE_BYTES
 
+from src.config.constants import MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.services import document_intake
 
@@ -197,11 +199,10 @@ class TestIntakeDocumentValidation:
                 content_type="text/plain",
             )
 
-    async def test_oversized_audio_inherits_global_50mb_cap(self, mock_db, mock_storage, mock_mq):
-        """#128: audio specs leave max_size_bytes=None so they inherit the
-        global 50 MiB cap — must not silently raise the upload limit.
-        Size is checked before magic sniff, so any payload over the cap is
-        enough to pin the gate."""
+    async def test_oversized_audio_rejected_at_50mb_cap(self, mock_db, mock_storage, mock_mq):
+        """#128/#431: audio is capped at 50 MiB (its own per-format cap,
+        equal to today's global cap). Size is checked before magic sniff, so
+        any payload over the cap is enough to pin the gate."""
         big_content = b"x" * (50 * 1024 * 1024 + 1)
         p1, p2 = _patches(mock_storage, mock_mq)
         with p1, p2, pytest.raises(BadRequestError) as exc_info:
@@ -216,6 +217,38 @@ class TestIntakeDocumentValidation:
         assert "50 MB" in exc_info.value.detail
         mock_storage.upload_file.assert_not_awaited()
         mock_db.create_or_reset_pending_document.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "filename,content_type",
+        [("long.mp3", "audio/mpeg"), ("long.wav", "audio/wav"), ("long.m4a", "audio/mp4")],
+    )
+    async def test_audio_cap_holds_when_global_cap_is_raised(
+        self, mock_db, mock_storage, mock_mq, filename, content_type
+    ):
+        """#431: the audio cap comes from the spec's `max_size_bytes`, not the
+        global default -- raising MAX_UPLOAD_SIZE_BYTES for documents must not
+        admit longer recordings."""
+        big_content = b"x" * (AUDIO_MAX_SIZE_BYTES + 1)
+        p1, p2 = _patches(mock_storage, mock_mq)
+        raised_global = patch.object(
+            document_intake, "MAX_UPLOAD_SIZE_BYTES", AUDIO_MAX_SIZE_BYTES * 4
+        )
+        with p1, p2, raised_global, pytest.raises(BadRequestError) as exc_info:
+            await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=big_content,
+                filename=filename,
+                content_type=content_type,
+            )
+        assert "50 MB" in exc_info.value.detail
+        mock_storage.upload_file.assert_not_awaited()
+
+    def test_audio_cap_never_exceeds_global_cap(self):
+        """#431: the upload body is buffered in memory; a per-format audio cap
+        above the global cap would widen the memory ceiling."""
+        assert AUDIO_MAX_SIZE_BYTES <= MAX_UPLOAD_SIZE_BYTES
 
 
 class TestIntakeDocumentExplicitlyRejectedLegacyFormats:

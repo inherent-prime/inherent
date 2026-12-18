@@ -14,7 +14,7 @@ component table.
 | Default behavior | Upload accepted; extract returns placeholder |
 | Real STT | Opt-in: Compose overlay or `uv sync --extra asr` |
 | Engine | `faster-whisper` (CPU `base` / `int8` by default) |
-| Size / duration | Global 50 MB upload cap; `ASR_MAX_DURATION_SECONDS=7200` |
+| Size / duration | 50 MiB per-format cap (`AUDIO_MAX_SIZE_BYTES`, #431; see [size limits](file-types.md#size-limits)); `ASR_MAX_DURATION_SECONDS=7200` |
 
 ## 2. Processing logic
 
@@ -25,7 +25,7 @@ POST /v1/documents (audio/*)
         │
         ▼
 inh-public-api-svc
-  · MIME allow-list + 50 MB size
+  · MIME allow-list + 50 MiB audio cap (spec max_size_bytes)
   · extension / MIME check
   · magic sniff (#117; MP3 skips ID3v2 tag → album-art PNG safe)
   · store object in S3
@@ -125,7 +125,7 @@ sniff. Host equivalent of the overlay: `uv sync --extra asr` under
 | `services/inh-ingestion-svc/uv.lock` | Lock entries for `faster-whisper` stack |
 | `services/inh-ingestion-svc/tests/test_temporal_activities.py` | Extractor / placeholder pins |
 | `services/inh-ingestion-svc/Readme.md` | Enable ASR notes |
-| `services/inh-public-api-svc/tests/unit/test_document_intake.py` | Audio inherits 50 MB cap |
+| `services/inh-public-api-svc/tests/unit/test_document_intake.py` | Audio 50 MiB cap holds even if the global cap is raised (#431) |
 | `services/inh-public-api-svc/tests/contract/test_mcp_contract.py` | MCP rejects audio MIME types |
 | `services/inh-public-api-svc/tests/unit/test_docs_sync.py` | Docs sync pins |
 | `docs/reference/file-types.md` | Generated table + extras prose |
