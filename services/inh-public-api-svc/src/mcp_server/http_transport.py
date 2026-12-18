@@ -401,6 +401,7 @@ def create_http_mcp_server() -> Server:
                 name=name,
                 description=tool.description,
                 inputSchema=_strip_api_key(tool.input_schema),
+                annotations=tool.annotations,  # behaviour hints (#308)
             )
             for name, tool in _http_tools().items()
         ]
@@ -415,7 +416,12 @@ def create_http_mcp_server() -> Server:
             return base
         profile_tools = await _resolve_profile_tools_safe(key_info)
         base.extend(
-            Tool(name=name, description=tool.description, inputSchema=tool.input_schema)
+            Tool(
+                name=name,
+                description=tool.description,
+                inputSchema=tool.input_schema,
+                annotations=tool.annotations,
+            )
             for name, tool in profile_tools.items()
         )
         return base

@@ -15,6 +15,8 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Added
 
+- **MCP `remember` tool.** Saves a short memory (`text`, optional `conversation_id`, `workspace_id`) through the conversation ingestion path, so agents can store a fact without building a file. Idempotent on retry; on stdio and HTTP; needs `write`. (#308)
+- **MCP tool behaviour annotations.** Every tool now advertises `readOnlyHint` / `destructiveHint` / `idempotentHint` (and `openWorldHint: false`) on `tools/list`. `delete_document`, `delete_chunk` and `edit_chunk` are marked destructive. (#308)
 - **Image OCR for JPEG, WebP, TIFF, and BMP (#120).** Extends the existing
   PNG OCR path (`image_ocr` extractor, optional `ocr` extra, placeholder
   degradation) to `image/jpeg` (`.jpg`/`.jpeg`), `image/webp`, `image/tiff`
