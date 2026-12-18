@@ -368,4 +368,33 @@ spec:
             except:
               - {{ .Values.networkPolicy.podCidr | quote }}
               - {{ .Values.networkPolicy.serviceCidr | quote }}
+{{- with .Values.networkPolicy.metricsScrapers }}
+---
+# Prometheus -> public-api / ingestion metrics listeners (#405). Rendered only
+# when scrapers are configured; otherwise default-deny keeps metrics closed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-metrics-scrape
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "inherent.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - public-api
+          - ingestion
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        # Named port: each pod admits only its own metrics listener, even
+        # when the two metricsPort values differ.
+        - protocol: TCP
+          port: metrics
+{{- end }}
 {{- end }}

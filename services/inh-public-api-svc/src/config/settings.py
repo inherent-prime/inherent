@@ -272,7 +272,8 @@ class Settings(BaseSettings):
 
     # Metrics
     metrics_enabled: bool = True
-    metrics_path: str = "/metrics"
+    # Served on its own listener, never the public API port (#405).
+    metrics_port: int = 9090
 
     # Security
     enable_hsts: bool = Field(

@@ -68,7 +68,6 @@ Both accept `page` (default 1) and `page_size` (default 20, capped at 100).
 | --- | --- | --- |
 | GET | `/health`, `/health/live` | Liveness — returns immediately |
 | GET | `/health/ready` | Readiness — checks PostgreSQL + Weaviate; `503` when unhealthy, `degraded` stays `200` |
-| GET | `/metrics` | Prometheus metrics (when `METRICS_ENABLED=true`, default) |
 
 ### Search & verification
 
