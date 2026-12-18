@@ -7,11 +7,13 @@ This middleware:
 4. Adds request ID to response headers
 """
 
+import ipaddress
 import re
 import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import structlog
@@ -109,6 +111,25 @@ def _sanitize_request_id(value: str) -> str:
     return _REQUEST_ID_ALLOWED.sub("", value)[:_REQUEST_ID_MAX_LEN]
 
 
+@lru_cache(maxsize=8)
+def _parse_trusted_networks(
+    entries: tuple[str, ...],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Parse TRUSTED_PROXIES entries (IPs or CIDRs) once per distinct config (#336)."""
+    return tuple(ipaddress.ip_network(e, strict=False) for e in entries)
+
+
+def _is_trusted_proxy(peer: str, entries: list[str]) -> bool:
+    """True if ``peer`` equals a trusted IP or falls inside a trusted CIDR."""
+    try:
+        addr = ipaddress.ip_address(peer)
+        networks = _parse_trusted_networks(tuple(entries))
+    except ValueError:
+        return False
+    # Mixed families (v4 addr vs v6 net) are simply never contained.
+    return any(addr.version == net.version and addr in net for net in networks)
+
+
 def _get_client_ip(request: Request) -> str | None:
     """Extract the client IP, trusting forwarded headers only from a proxy.
 
@@ -118,7 +139,7 @@ def _get_client_ip(request: Request) -> str | None:
     """
     peer = request.client.host if request.client else None
 
-    if peer and peer in settings.trusted_proxies:
+    if peer and _is_trusted_proxy(peer, settings.trusted_proxies):
         forwarded_for = request.headers.get("X-Forwarded-For")
         if forwarded_for:
             # Client-closest untrusted IP is the first entry.

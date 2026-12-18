@@ -56,7 +56,7 @@ and binds all datastore ports to `127.0.0.1`.
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Window length | no |
 | `RATE_LIMIT_DEFAULT` | `100` | Default per-key limit per window | no |
 | `RATE_LIMIT_UNAUTHENTICATED` | `30` | Per-client-IP limit for requests without a valid key | no |
-| `TRUSTED_PROXIES` | empty | Proxy IPs whose `X-Forwarded-For`/`X-Real-IP` are trusted | no |
+| `TRUSTED_PROXIES` | empty | Proxy IPs or CIDR ranges (IPv4/IPv6, comma-separated or JSON list) whose `X-Forwarded-For`/`X-Real-IP` are trusted. An invalid entry fails startup (#336) | no |
 
 ### Search, freshness & embeddings
 
@@ -97,9 +97,10 @@ and binds all datastore ports to `127.0.0.1`.
 | --- | --- | --- |
 | `API_KEY_HEADER_NAME` | `X-API-Key` | Header carrying the client API key |
 | `ENABLE_HSTS` | `true` | Emit HSTS header in production |
+| `SECURITY_HEADERS` | `app` | `app` = the service sets its security headers; `off` = set none (including HSTS) because a reverse proxy owns them, avoiding duplicate/conflicting values (#412) |
 | `ERROR_BASE_URL` | `https://api.inherent.sh/errors` | Base URL for every served RFC 7807 problem `type` URI (dev default should be `https://dev-api.inherent.sh/errors`). One setting, not a hardcoded domain (#222) |
 | `CORS_ORIGINS` | inherent.sh origins | Allowed origins (wildcard in dev if unchanged) |
-| `CORS_ALLOW_CREDENTIALS` / `CORS_ALLOW_METHODS` / `CORS_ALLOW_HEADERS` | `true` / all standard / `*` | CORS details (credentials forced off with wildcard origin) |
+| `CORS_ALLOW_CREDENTIALS` / `CORS_ALLOW_METHODS` / `CORS_ALLOW_HEADERS` | `false` / all standard / `*` | CORS details (the API uses API-key headers, not cookies, so credentials default off) (credentials forced off with wildcard origin) |
 | `METRICS_ENABLED` / `METRICS_PORT` | `true` / `9090` | Prometheus `/metrics` on its own listener, never the public API port (#405). Do not publish or proxy this port. Started by the image entrypoint (`python -m src.main`); launching the ASGI app directly with another server serves no metrics |
 | `DATABASE_HEALTH_CHECK_TIMEOUT_SECONDS` | `5.0` | Postgres health-check timeout, used by `GET /health/ready` (#203; replaces the dead `HEALTH_CHECK_TIMEOUT_SECONDS`) |
 | `WEAVIATE_HEALTH_CHECK_TIMEOUT_SECONDS` | `5.0` | Weaviate health-check timeout, used by `GET /health/ready` (#203; replaces the dead `HEALTH_CHECK_TIMEOUT_SECONDS`) |

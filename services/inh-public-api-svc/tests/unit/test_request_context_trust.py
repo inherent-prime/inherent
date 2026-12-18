@@ -47,3 +47,50 @@ def test_sanitize_request_id_strips_control_chars_and_markup():
 
 def test_sanitize_request_id_caps_length():
     assert len(_sanitize_request_id("x" * 500)) == 128
+
+
+# --- CIDR support (#336) ---------------------------------------------------
+
+
+def _ip_with(peer: str, entries: list[str]):
+    req = _req(peer, {"X-Forwarded-For": "1.2.3.4"})
+    with patch("src.middleware.request_context.settings") as s:
+        s.trusted_proxies = entries
+        return _get_client_ip(req)
+
+
+def test_cidr_entry_trusts_peer_inside_range():
+    assert _ip_with("10.1.2.3", ["10.0.0.0/8"]) == "1.2.3.4"
+
+
+def test_cidr_entry_ignores_peer_outside_range():
+    assert _ip_with("11.1.2.3", ["10.0.0.0/8"]) == "11.1.2.3"
+
+
+def test_ipv6_cidr_and_exact():
+    assert _ip_with("fd00::5", ["fd00::/64"]) == "1.2.3.4"
+    assert _ip_with("fd00::5", ["fd00::5"]) == "1.2.3.4"
+    assert _ip_with("fd01::5", ["fd00::/64"]) == "fd01::5"
+
+
+def test_ipv4_peer_not_matched_by_ipv6_range():
+    assert _ip_with("10.0.0.1", ["fd00::/8"]) == "10.0.0.1"
+
+
+def test_settings_accept_comma_separated_and_json():
+    from src.config.settings import Settings
+
+    s = Settings.model_validate({"trusted_proxies": "10.0.0.1, 192.168.0.0/16 ,fd00::/8"})
+    assert s.trusted_proxies == ["10.0.0.1", "192.168.0.0/16", "fd00::/8"]
+    s = Settings.model_validate({"trusted_proxies": '["10.0.0.0/8"]'})
+    assert s.trusted_proxies == ["10.0.0.0/8"]
+
+
+def test_settings_reject_invalid_proxy_entry():
+    import pytest
+    from pydantic import ValidationError
+
+    from src.config.settings import Settings
+
+    with pytest.raises(ValidationError):
+        Settings.model_validate({"trusted_proxies": "10.0.0.1,not-an-ip"})
