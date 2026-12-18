@@ -7,6 +7,9 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Security
 
+- **CORS credentials default off; app security headers can be disabled (#412).** `CORS_ALLOW_CREDENTIALS` now defaults to `false` (the API authenticates with API-key headers). **Upgrade:** set `CORS_ALLOW_CREDENTIALS=true` if you relied on credentialed CORS. New `SECURITY_HEADERS=off` stops the app setting security headers/HSTS when a proxy owns them. (#412)
+- **`TRUSTED_PROXIES` accepts CIDR ranges (#336).** Entries may be IPs or CIDRs (IPv4/IPv6), comma-separated or JSON; invalid entries fail startup. Exact-IP behavior is unchanged. (#336)
+- **Text-family uploads containing binary data are rejected (#194).** NUL bytes or many control bytes in the first 8 KiB of a signature-less text type (txt, markdown, csv, json, code, ...) now return the content-type mismatch error; BOM-marked UTF-16/32 and UTF-8/legacy text still pass. (#194)
 - **Compose no longer publishes internal services on all interfaces.** Temporal and its UI (no authentication), TEI, ingestion and metrics, and in the dev stack the datastores, now bind `127.0.0.1`; only the public API (`18000`) stays reachable off-host. **Upgrade:** remote access to the others now needs an SSH tunnel.
 - **A former workspace owner is no longer re-admitted by upload history.** The PostgreSQL fallback now applies only to workspaces with no Mongo record. **Upgrade:** a workspace whose Mongo record does not name the user as owner or member is no longer accessible to them.
 - **Workspace-scoped keys get `403` from `/v1/admin/*`.**

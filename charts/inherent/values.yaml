@@ -74,21 +74,16 @@ publicApi:
     rateLimitEnabled: true # RATE_LIMIT_ENABLED — multi-replica correctness needs REDIS_URL set (see secrets.redis below)
     enableHsts: true # ENABLE_HSTS
     logLevel: INFO
-    # TRUSTED_PROXIES — JSON list of exact peer IPs whose X-Forwarded-For /
-    # X-Real-IP the app will believe (settings.py: trusted_proxies:
-    # list[str], matched by EXACT string equality against request.client.host
-    # -- there is no CIDR support in the app). Rendered via `| toJson` in
+    # TRUSTED_PROXIES — JSON list of peer IPs or CIDR ranges whose X-Forwarded-For /
+    # X-Real-IP the app will believe (matched against request.client.host).
+    # Rendered via `| toJson` in
     # templates/public-api/deployment.yaml so this MUST be a YAML list, never
     # a bare string -- pydantic-settings json.loads() this env var, and both
     # "" and a bare CIDR string raise a SettingsError at import time
     # (CrashLoopBackOff on every public-api pod, since settings.py has
     # `settings = get_settings()` at module scope). Default [] = trust
-    # nobody (safe; peer IP is always used as-is). Because there is no CIDR
-    # matching, listing every ingress-controller pod IP one-by-one behind a
-    # Deployment (whose pod IPs churn on every reschedule) is not a durable
-    # fix -- per-client rate limiting/audit-IP behind the nginx ingress is a
-    # KNOWN LIMITATION until the app grows CIDR support (tracked under
-    # follow-up #320). modules/apps sets this list from terraform.
+    # nobody (safe; peer IP is always used as-is). Set it to the ingress
+    # controller pod CIDR (e.g. ["10.244.0.0/16"]) so pod IP churn is covered.
     trustedProxies: []
     mongodbDbName: main # MONGODB_DB_NAME
     s3Bucket: inherent-documents # AWS_S3_BUCKET
