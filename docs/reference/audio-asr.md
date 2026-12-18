@@ -54,8 +54,10 @@ inh-ingestion-svc (Temporal document_ingestion)
 
 | If… | Then… |
 | --- | --- |
-| `import faster_whisper` fails | Return `[audio: <name>, transcription unavailable]`; doc continues to `processed` |
-| Model load soft-fails | Same placeholder |
+| `import faster_whisper` fails (extra not installed) | Return `[audio: <name>, transcription unavailable]`; doc continues to `processed` |
+| Model load fails, `asr` extra installed | Raise retryable `AsrModelLoadFailed`; after retries, document `failed` (#428) |
+| Transcription/decode fails (corrupt file) | Raise non-retryable `AudioTranscriptionFailed` → document `failed` with the cause (#428) |
+| Transcript empty (e.g. silence) | Placeholder; doc continues to `processed` |
 | Duration > `ASR_MAX_DURATION_SECONDS` (7200), `asr` extra installed | Raise non-retryable error → document `failed` |
 | Any duration, `asr` extra absent | Placeholder (nothing decoded, so no cap needed) |
 | `MemoryError` | Propagate (never wrap as placeholder) |
@@ -74,8 +76,9 @@ slot counts against the 60-minute activity timeout.
 | CPU cost | Seconds | Minutes per file |
 
 Product rule: audio is a first-class REST type for everyone; **real STT is
-operator opt-in**. Same degradation shape as PNG OCR (placeholder), different
-deploy shape (OCR baked in; ASR not).
+operator opt-in**. Same degradation shape as PNG OCR (placeholder only when the
+extra is missing; a failure with the extra installed fails the document,
+#428), different deploy shape (OCR baked in; ASR not).
 
 ## 4. Why `docker-compose.asr.yml`
 

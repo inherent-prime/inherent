@@ -70,7 +70,9 @@ the image OCR formats (`image/png`, `image/jpeg`, `image/webp`,
 `audio/wav` / `audio/x-wav`, `audio/mp4` / `audio/x-m4a`) uses `asr`
 (`faster-whisper`, opt-in, see #128): without the matching extra,
 extraction falls back to a placeholder string instead of failing the
-upload.
+upload. With the extra installed, a failed extraction (corrupt or undecodable
+file, OCR/ASR error) marks the document `failed` with the cause; it is never
+indexed as a placeholder (#428).
 
 ## Structure-preserving DOCX/PDF extraction (#389)
 
@@ -155,7 +157,8 @@ clear `error_message` — there is no default "decode it as text and hope"
 fallback. A format whose extraction needs an optional dependency that isn't
 installed (image OCR via the `ocr` extra — PNG/JPEG/WebP/TIFF/BMP; audio
 via the `asr` extra) degrades to a placeholder instead of failing, per that
-format's `degradation` setting.
+format's `degradation` setting. Only a missing extra degrades: with the extra
+installed, an OCR/ASR failure fails the document (#428).
 
 **Legacy formats.** Legacy `application/msword` (.doc) and Outlook
 `application/vnd.ms-outlook` (.msg) have no registry entry and are rejected

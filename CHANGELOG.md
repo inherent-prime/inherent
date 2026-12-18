@@ -33,6 +33,10 @@ All notable changes to Inherent are documented here. The format follows
   and search for their OCR text. (#233, #120)
 - **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
 
+### Fixed
+
+- **Failed OCR or transcription now marks the document `failed` instead of `processed` (#428).** With the `ocr`/`asr` extra installed, a corrupt or undecodable image or audio file, an OCR error, or an ASR model-load failure no longer indexes the `[image: …]`/`[audio: …]` placeholder as the document's text; the document fails with the cause in `error_message` (model-load failures retry first). The placeholder is now used only when the extra (or the `tesseract` binary) is missing, or when OCR/ASR finds no text.
+
 ## [0.9.0] — 2026-11-01
 
 ### Added

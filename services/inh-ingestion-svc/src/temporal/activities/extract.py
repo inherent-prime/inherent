@@ -304,7 +304,8 @@ EXTRACTORS: dict[str, Callable[[bytes, str], str]] = {
     "srt": lambda content, filename: _extract_subtitle_text(content, filename),
     "vtt": lambda content, filename: _extract_subtitle_text(content, filename),
     # #128: mp3/wav/m4a share one ASR extractor (optional `asr` extra;
-    # missing faster-whisper → placeholder, same shape as OCR).
+    # missing faster-whisper → placeholder, same shape as OCR; #428: an
+    # installed-but-failing ASR fails the document instead).
     "audio_asr": lambda content, filename: _extract_audio_text(content, filename),
 }
 
@@ -1329,12 +1330,16 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
     Accepts any Pillow-decodable still image the registry routes to
     ``image_ocr`` (PNG, JPEG, WebP, TIFF, BMP). OCR is an optional
     capability (requires the ``ocr`` extra plus the ``tesseract`` system
-    binary). When OCR is unavailable -- the libraries are not installed, the
-    tesseract binary is missing, or the image simply contains no readable
-    text -- this returns a minimal placeholder instead of raising. The
-    placeholder keeps the document flowing through the pipeline (0 useful
-    chunks, but not a hard failure) so a missing OCR install never crashes
-    ingestion.
+    binary). When OCR is not installed -- the libraries are missing or the
+    tesseract binary is missing -- or the image simply contains no readable
+    text, this returns a minimal placeholder instead of raising, so a
+    deployment without the OCR extra can still ingest images.
+
+    #428: when OCR IS installed but fails (corrupt/undecodable image,
+    tesseract error), this raises a non-retryable ``ApplicationError``
+    (``ImageOcrFailed``) so the document is marked ``failed`` with the cause,
+    instead of being indexed as ``processed`` with only the placeholder.
+    ``MemoryError`` propagates unchanged (#206).
 
     Multi-page TIFF (#120): only when Pillow reports ``format == "TIFF"``
     and ``n_frames > 1``. Iterates frames via ``PIL.ImageSequence``, OCRs
@@ -1353,7 +1358,11 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
 
     Returns:
         OCR-extracted text, or a placeholder string when OCR yields nothing
-        or is unavailable.
+        or is not installed.
+
+    Raises:
+        ApplicationError: ``ImageOcrFailed`` (non-retryable) when OCR is
+            installed but the image cannot be decoded or OCR'd (#428).
     """
     placeholder = f"[image: {original_filename}, no text extracted]"
 
@@ -1419,13 +1428,27 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
             filename=original_filename,
         )
         return placeholder
+    except MemoryError:
+        # OOM must stay visible/retryable, never look like a bad file (#206).
+        raise
+    except ApplicationError:
+        # Already a deliberate, classified failure from the block above.
+        raise
     except Exception as e:
+        # #428: OCR is installed, so this is a real extraction failure (corrupt
+        # or undecodable image, tesseract crash). Fail the document instead of
+        # indexing the placeholder as if it were the image's content. Non-
+        # retryable: the same bytes fail the same way on every attempt.
         logger.warning(
-            "OCR failed for image; returning placeholder",
+            "OCR failed for image; failing document",
             filename=original_filename,
             error=str(e),
         )
-        return placeholder
+        raise ApplicationError(
+            f"Image OCR extraction failed for '{original_filename}': {e}",
+            type="ImageOcrFailed",
+            non_retryable=True,
+        ) from e
 
     if not text.strip():
         logger.warning(
@@ -2315,10 +2338,19 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
     """Extract text from audio via optional ASR, or return a placeholder (#128).
 
     Mirrors ``_extract_image_text`` (OCR): the ``asr`` extra
-    (``faster-whisper``) is optional. When the library is missing, the model
-    cannot load, or transcription yields nothing usable, return
+    (``faster-whisper``) is optional. When the library is missing, or
+    transcription yields no text (e.g. silence), return
     ``[audio: <name>, transcription unavailable]`` so the document still
     flows through the pipeline instead of hard-failing.
+
+    #428: when the extra IS installed but fails, raise instead of returning
+    the placeholder, so the document is marked ``failed`` rather than
+    ``processed``:
+
+    - model load failure -> ``AsrModelLoadFailed``, retryable (a weights
+      download or cache problem may clear on the next attempt);
+    - transcription/decode failure (corrupt file) -> ``AudioTranscriptionFailed``,
+      non-retryable (the same bytes fail the same way every time).
 
     Duration over ``ASR_MAX_DURATION_SECONDS`` raises a non-retryable
     ``ApplicationError`` (document fails with an actionable message) — never
@@ -2350,12 +2382,19 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
     except MemoryError:
         raise
     except Exception as e:
+        # #428: the extra is installed, so a load failure is a real failure,
+        # not "ASR unavailable". Retryable on purpose: a failed weights
+        # download or a transient cache/filesystem error can succeed next time.
         logger.warning(
-            "ASR model load failed; returning placeholder for audio",
+            "ASR model load failed; failing extraction attempt",
             filename=filename,
             error=str(e),
         )
-        return placeholder
+        raise ApplicationError(
+            f"Audio extraction failed for '{filename}': ASR model could not be loaded: {e}",
+            type="AsrModelLoadFailed",
+            non_retryable=False,
+        ) from e
 
     from src.config.settings import get_settings
 
@@ -2403,12 +2442,18 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
         except MemoryError:
             raise
         except Exception as e:
+            # #428: corrupt or undecodable audio. Fail the document with the
+            # cause instead of indexing the placeholder as its content.
             logger.warning(
-                "ASR transcription failed; returning placeholder for audio",
+                "ASR transcription failed; failing document",
                 filename=filename,
                 error=str(e),
             )
-            return placeholder
+            raise ApplicationError(
+                f"Audio extraction failed for '{filename}': transcription error: {e}",
+                type="AudioTranscriptionFailed",
+                non_retryable=True,
+            ) from e
     finally:
         if tmp_path is not None:
             try:

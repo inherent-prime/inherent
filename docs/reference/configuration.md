@@ -144,7 +144,8 @@ and binds all datastore ports to `127.0.0.1`.
 
 Speech-to-text for `audio/mpeg` / `audio/wav` / `audio/mp4` requires the
 ingestion service's optional `asr` extra. Without it, extraction returns
-`[audio: <name>, transcription unavailable]`. **Not** baked into the default
+`[audio: <name>, transcription unavailable]`. With it installed, a model-load
+or transcription failure marks the document `failed` instead (#428). **Not** baked into the default
 ingestion image.
 
 **Enable (Compose overlay):**

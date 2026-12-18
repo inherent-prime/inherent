@@ -10,9 +10,12 @@ tesseract system binary installed:
 - OCR available  -> ``pytesseract.image_to_string`` returns text, which is
   returned verbatim (single-frame) or joined with ``## Page N`` markers
   (multi-frame TIFF).
-- OCR unavailable -> ImportError of the OCR libs, a missing tesseract binary
-  (``TesseractNotFoundError``), or empty OCR output all fall back to a
-  placeholder string instead of raising.
+- OCR not installed -> ImportError of the OCR libs or a missing tesseract
+  binary (``TesseractNotFoundError``) fall back to a placeholder string.
+  Empty OCR output (an image with no text) also returns the placeholder.
+- OCR installed but failing (#428) -> a decode or tesseract error raises a
+  non-retryable ``ApplicationError`` so the document is marked ``failed``
+  instead of being indexed as ``processed`` with only the placeholder.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import sys
 import types
 
 import pytest
+from temporalio.exceptions import ApplicationError
 
 from src.temporal.activities.extract import _MAX_IMAGE_OCR_PAGES, _extract_image_text
 
@@ -45,6 +49,15 @@ def cleanup_test_data():
     yield
 
 
+class TesseractNotFoundError(Exception):
+    """Fake ``pytesseract.TesseractNotFoundError``.
+
+    Module-level so every ``_install_fake_ocr`` call exposes the SAME class:
+    a test that raises it must hit extract.py's dedicated except clause, not
+    the generic one (which fails the document since #428).
+    """
+
+
 def _install_fake_ocr(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -66,9 +79,6 @@ def _install_fake_ocr(
             ``n_frames > 1`` (so the multipage TIFF gate in extract.py opens),
             otherwise ``"PNG"``.
     """
-
-    class TesseractNotFoundError(Exception):
-        pass
 
     fake_pytesseract = types.ModuleType("pytesseract")
     fake_pytesseract.TesseractNotFoundError = TesseractNotFoundError
@@ -166,9 +176,6 @@ class TestActivityImageOCR:
         assert text == PLACEHOLDER
 
     def test_tesseract_binary_missing_returns_placeholder(self, monkeypatch):
-        _install_fake_ocr(monkeypatch)
-        from pytesseract import TesseractNotFoundError  # the fake one
-
         _install_fake_ocr(monkeypatch, image_to_string_exc=TesseractNotFoundError)
         text = _extract_image_text(PNG_BYTES, FILENAME)
         assert text == PLACEHOLDER
@@ -178,10 +185,35 @@ class TestActivityImageOCR:
         text = _extract_image_text(PNG_BYTES, FILENAME)
         assert text == PLACEHOLDER
 
-    def test_unexpected_ocr_error_returns_placeholder(self, monkeypatch):
+    def test_unexpected_ocr_error_fails_document(self, monkeypatch):
+        """#428: with OCR installed, a failure must fail the document, not
+        index the placeholder as if extraction succeeded."""
         _install_fake_ocr(monkeypatch, image_to_string_exc=ValueError)
-        text = _extract_image_text(PNG_BYTES, FILENAME)
-        assert text == PLACEHOLDER
+        with pytest.raises(ApplicationError, match="extraction failed") as exc_info:
+            _extract_image_text(PNG_BYTES, FILENAME)
+        assert exc_info.value.type == "ImageOcrFailed"
+        assert exc_info.value.non_retryable is True
+        assert FILENAME in str(exc_info.value)
+
+    def test_corrupt_image_fails_document(self, monkeypatch):
+        """#428: an undecodable image (Pillow raises on open) fails the document."""
+        _install_fake_ocr(monkeypatch)
+        import PIL.Image  # the fake one
+
+        def _raise(_fp):
+            raise OSError("cannot identify image file")
+
+        monkeypatch.setattr(PIL.Image, "open", _raise)
+        with pytest.raises(ApplicationError) as exc_info:
+            _extract_image_text(PNG_BYTES, FILENAME)
+        assert exc_info.value.type == "ImageOcrFailed"
+        assert "cannot identify image file" in str(exc_info.value)
+
+    def test_ocr_memory_error_propagates(self, monkeypatch):
+        """OOM stays a retryable, visible MemoryError (#206), not ImageOcrFailed."""
+        _install_fake_ocr(monkeypatch, image_to_string_exc=MemoryError)
+        with pytest.raises(MemoryError):
+            _extract_image_text(PNG_BYTES, FILENAME)
 
     @pytest.mark.parametrize(
         ("content", "filename"),

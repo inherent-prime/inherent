@@ -262,7 +262,8 @@ Accepted image MIME types: `image/png`, `image/jpeg`, `image/webp`,
 `image/tiff`, `image/bmp`. Text is extracted via Tesseract OCR. Multi-page
 TIFF emits per-page text with `## Page N` markers (capped at 50 pages). If
 the `ocr` extra or the `tesseract` system binary isn't installed, extraction
-degrades to a placeholder instead of failing the upload — see
+degrades to a placeholder instead of failing the upload. With OCR installed,
+a corrupt or unreadable image marks the document `failed` (#428) — see
 [supported file types](../reference/file-types.md).
 
 **Expected response (201):**
@@ -299,7 +300,8 @@ curl -s -X POST "$API_BASE/v1/documents" \
 Speech-to-text uses the ingestion service's optional `asr` extra
 (`faster-whisper`). Without it, extraction degrades to
 `[audio: <filename>, transcription unavailable]` instead of failing the
-upload — same placeholder pattern as PNG OCR. Enable with
+upload — same placeholder pattern as PNG OCR. With the extra installed, a
+corrupt file or a model-load failure marks the document `failed` (#428). Enable with
 `uv sync --extra asr` in `inh-ingestion-svc`, or Compose overlay
 `docker compose -f docker-compose.yml -f docker-compose.asr.yml up --build`
 (not baked into the default image). Response shape matches other uploads

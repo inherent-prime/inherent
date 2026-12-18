@@ -338,9 +338,10 @@ into the Compose volume or `HF_HOME`:
 - Typical cache root: `~/.cache/huggingface` on the host, or the
   `asr_hf_cache` Docker volume
 
-Without network and without a seeded cache, model load fails and extraction
-falls back to the placeholder (or fails loudly if you treat load errors as
-hard — today load failures return the placeholder).
+Without network and without a seeded cache, model load fails: the extract step
+retries, then the document is marked `failed` with an `ASR model could not be
+loaded` error (#428). The placeholder is used only when the `asr` extra is not
+installed.
 
 Env knobs: see [Configuration — Optional ASR](../reference/configuration.md).
 Architecture and overlay rationale: [Optional audio ASR](../reference/audio-asr.md).
