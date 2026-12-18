@@ -220,4 +220,5 @@ async def test_workspace_scoped_key_cannot_read_admin_views(client, database, mo
 
     for path in ("/v1/admin/workspaces", "/v1/admin/keys"):
         assert (await client.get(path)).status_code == 403
+    database.list_admin_workspaces.assert_not_awaited()
     database.list_admin_keys.assert_not_awaited()
