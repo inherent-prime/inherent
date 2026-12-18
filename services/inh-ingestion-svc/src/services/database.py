@@ -213,6 +213,9 @@ class DatabaseService:
                 DateTime(timezone=True),
                 nullable=False,
                 default=lambda: datetime.now(UTC),
+                # Match migration 011 so raw-SQL ledger inserts (which skip the
+                # Python-side default) also work on metadata-created tables.
+                server_default=text("NOW()"),
             ),
         )
 
