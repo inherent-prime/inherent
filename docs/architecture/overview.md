@@ -199,7 +199,7 @@ activity with its own timeout and retry policy:
 | Claim + minimal row | `create_pending_document` | 15s | 2 (1–5s backoff) | Best-effort — swallowed and logged; see §3.2's residual-risk note |
 | Status → `processing` | `set_document_status` | 10s | 2 (1–3s) | Best-effort — status is observability, not truth |
 | Tenant ready | `ensure_tenant_ready` | 30s | 3 (1–10s) | Propagates — fails the run |
-| Fetch from storage | `fetch_document` | 2 min | 3 (2–30s) | Propagates |
+| Fetch from storage | `fetch_document` | 2 min | 6 (2–30s) | Propagates |
 | Extract text | `extract_text` | 5 min | 3 (2–30s), **unless non-retryable** | Propagates (or fails on attempt 1 for deterministic errors, §7) |
 | Chunk text | `chunk_text` | 2 min | 2 (1–10s) | Propagates |
 | Store PostgreSQL | `store_in_postgresql` | 60s | 5 (2–30s) | Propagates → workflow marks the document `failed` + dead-letters, then raises so Temporal close status is Failed (#230) |
