@@ -260,6 +260,50 @@ class ConversationTurnMessage(BaseModel):
     )
 
 
+class DocumentDeletedMessage(BaseModel):
+    """Schema for a document deletion, published to core.document.deleted.v1 (#406).
+
+    The public API publishes one of these after ``DELETE /v1/documents/{id}``
+    (or the MCP ``delete_document`` tool) has removed the document's vectors
+    and database row. It closes the gap where downstream consumers that mirror
+    documents (dashboards, usage counters) saw ``document.processed`` for
+    every create but nothing for a delete, so their mirrors kept "ghost"
+    documents forever.
+
+    Delivery is best-effort: a publish failure is logged and counted, but the
+    delete itself has already succeeded and is not rolled back. Consumers
+    should treat the event as idempotent (a redelivery deletes nothing new).
+    """
+
+    event_type: Literal["document.deleted"] = Field(..., description="Event type identifier")
+    document_id: str = Field(..., description="Identifier of the deleted document")
+    workspace_id: str = Field(..., description="Workspace the document belonged to")
+    external_id: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Caller-supplied identifier the document was created under "
+        "(conversation documents, #306). Absent for file uploads.",
+    )
+    deleted_at: str = Field(..., description="ISO 8601 timestamp of the delete")
+    contract_version: str = Field(
+        CONTRACT_VERSION,
+        description="Semantic version of the deletion-event contract. Defaults so "
+        "messages produced without it still validate.",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "event_type": "document.deleted",
+                "document_id": "507f1f77bcf86cd799439011",
+                "workspace_id": "507f1f77bcf86cd799439012",
+                "external_id": None,
+                "deleted_at": "2026-12-19T10:30:00Z",
+            }
+        }
+    )
+
+
 class DocumentCompletionMessage(BaseModel):
     """Schema for document processing completion notification.
 

@@ -32,6 +32,7 @@ from inh_contracts.events import (
     ChunkingStrategy,
     ConversationTurnMessage,
     DocumentCompletionMessage,
+    DocumentDeletedMessage,
     DocumentUploadMessage,
     StorageBackend,
 )
@@ -88,6 +89,7 @@ __all__ = [
     "ChunkingStrategy",
     "DocumentUploadMessage",
     "DocumentCompletionMessage",
+    "DocumentDeletedMessage",
     "ConversationTurnMessage",
     "StorageBackend",
     "get_workspace_collection_name",

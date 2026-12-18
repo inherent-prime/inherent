@@ -392,7 +392,7 @@ parameters below.
 | `create_chunk` | ✅ | `document_id`, `content` (required) | Append a chunk at `max(chunk_index)+1`; PG then Weaviate (compensated on vector failure) | `POST /v1/chunks/{document_id}` |
 | `edit_chunk` | ✅ | `document_id`, `chunk_index`, `content` (required) | Edit by stable `chunk_index`; re-embeds. Vector failure restores prior PG content | `PATCH /v1/chunks/{document_id}/index/{chunk_index}` |
 | `delete_chunk` | ✅ | `document_id`, `chunk_index` (required) | Hard-delete one chunk (vector first); leaves gaps | `DELETE /v1/chunks/{document_id}/index/{chunk_index}` |
-| `delete_document` | ✅ | `document_id` (required) | Permanently delete document + vectors + chunks + stored bytes | `DELETE /v1/documents/{id}` |
+| `delete_document` | ✅ | `document_id` (required) | Permanently delete document + vectors + chunks + stored bytes; publishes `document.deleted` like REST | `DELETE /v1/documents/{id}` |
 | `refresh_stale_source` | ✅ | `document_id` (required) | Re-enqueue an uploaded document to clear staleness; on MQ failure a retried best-effort compensation marks it `failed`, matching REST (see the REST reference for exhaustion behavior) | `POST /v1/documents/{id}/refresh` |
 
 **`content_type`: omit it.** The `upload_document` accepted `content_type`

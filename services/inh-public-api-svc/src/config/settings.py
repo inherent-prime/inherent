@@ -234,6 +234,17 @@ class Settings(BaseSettings):
         description="MQ topic for conversation-turn events (#306), one message per turn",
     )
 
+    # Document-deletion events (#406). Published after DELETE
+    # /v1/documents/{id}, the MCP delete_document tool, or a conversation
+    # delete has removed the document, so consumers that mirror documents
+    # (dashboards, usage counters) can drop it. No service in this repo
+    # consumes it. Set to an empty string to stop publishing.
+    mq_topic_document_deleted: str = Field(
+        default="core.document.deleted.v1",
+        alias="MQ_DELETE_TOPIC",
+        description="MQ topic for document-deletion events (#406); empty disables them",
+    )
+
     # Redis (optional - for distributed rate limiting)
     redis_url: str | None = Field(
         default=None,

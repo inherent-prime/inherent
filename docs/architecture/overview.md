@@ -28,7 +28,7 @@ that guarantee is only clean to make because ingestion is a separate service tha
 public-api never has to special-case around.
 
 **The MQ event contract is the seam.** The two services never call each other
-directly — they communicate only through two Pydantic-defined messages in
+directly — they communicate only through Pydantic-defined messages in
 `services/inh-contracts/src/inh_contracts/events.py`, published/consumed over
 Redis/Valkey (or Pub/Sub):
 
@@ -41,6 +41,13 @@ Redis/Valkey (or Pub/Sub):
   failure. No consumer for it exists inside this repo today (see
   [ADR 0005 §4](../adr/0005-zip-archive-fanout.md#4-archive-bookkeeping-a-many-to-many-join-and-a-derived-status-envelope));
   it is produced for an external system (`intg-svc`) to update its own Mongo.
+- `DocumentDeletedMessage` (#406) — public-api publishes this to
+  `core.document.deleted.v1` (`MQ_DELETE_TOPIC`) after a document delete
+  (REST, MCP or conversation delete) removed the vectors and the database
+  row: `document_id`, `workspace_id`, optional `external_id`, `deleted_at`.
+  Best-effort (a failed publish is logged and counted, the delete stands).
+  No consumer inside this repo; it lets external mirrors drop deleted
+  documents. Workspace purge does not publish it.
 
 Both messages are versioned (`contract_version`, default `"1.0.0"`) so a
 schema change is visible, not silent. Because `inh-contracts` is imported by

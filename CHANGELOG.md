@@ -33,6 +33,7 @@ All notable changes to Inherent are documented here. The format follows
   and search for their OCR text. (#233, #120)
 - **Audio upload + optional ASR.** REST accepts mp3/wav/m4a behind opt-in `asr` extra (`faster-whisper`), placeholder degradation, Compose overlay, ID3-aware mp3 sniff, WAV pinned to `RIFF`+`WAVE` so WebP still passes; MCP rejects audio. (#243, #128)
 - **Per-document `chunking_strategy` on upload.** `POST /v1/documents` (form field), MCP `upload_document` and ingestion `POST /ingest` accept optional `tokens` / `sentences` / `paragraphs`, which overrides the format's default for that document; unknown values are rejected (`422` / tool error). `inh-contracts` adds the shared `ChunkingStrategy` type and an optional `chunking_strategy` on `DocumentUploadMessage` (older messages still parse). (#198)
+- **`document.deleted` event on document delete.** After `DELETE /v1/documents/{id}`, MCP `delete_document` or a conversation delete removes a document, public-api publishes `core.document.deleted.v1` (`document_id`, `workspace_id`, optional `external_id`, `deleted_at`) so downstream mirrors drop it. Topic: `MQ_DELETE_TOPIC` (empty disables). Best-effort: a failed publish is logged and counted in `document_event_publish_failed_total`; the delete still succeeds. New `DocumentDeletedMessage` in `inh-contracts`. Workspace purge does not emit it yet. (#406)
 
 ## [0.9.0] — 2026-11-01
 

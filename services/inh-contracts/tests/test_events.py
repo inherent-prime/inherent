@@ -8,6 +8,7 @@ from inh_contracts.events import (
     CONTRACT_VERSION,
     ConversationTurnMessage,
     DocumentCompletionMessage,
+    DocumentDeletedMessage,
     DocumentUploadMessage,
 )
 
@@ -350,3 +351,65 @@ def test_upload_event_rejects_unknown_chunking_strategy() -> None:
 
     with pytest.raises(ValidationError):
         DocumentUploadMessage(**event)
+
+
+# ---------------------------------------------------------------------------
+# DocumentDeletedMessage (#406)
+# ---------------------------------------------------------------------------
+
+CANONICAL_DELETED_KEYS_V1 = {
+    "event_type",
+    "document_id",
+    "workspace_id",
+    "external_id",
+    "deleted_at",
+    "contract_version",
+}
+
+
+def _canonical_deleted_event() -> dict:
+    return {
+        "event_type": "document.deleted",
+        "document_id": "507f1f77bcf86cd799439011",
+        "workspace_id": "507f1f77bcf86cd799439012",
+        "external_id": "conv-abc123",
+        "deleted_at": "2026-12-19T10:30:00Z",
+        "contract_version": CONTRACT_VERSION,
+    }
+
+
+def test_deleted_event_canonical_key_set_matches_model_fields() -> None:
+    assert set(DocumentDeletedMessage.model_fields.keys()) == CANONICAL_DELETED_KEYS_V1
+
+
+def test_deleted_event_round_trip_lossless() -> None:
+    event = _canonical_deleted_event()
+    assert DocumentDeletedMessage(**event).model_dump() == event
+
+
+def test_deleted_event_minimal_payload_defaults() -> None:
+    """external_id is optional (file uploads have none); version defaults."""
+    event = _canonical_deleted_event()
+    del event["external_id"]
+    del event["contract_version"]
+
+    msg = DocumentDeletedMessage(**event)
+    assert msg.external_id is None
+    assert msg.contract_version == CONTRACT_VERSION
+
+
+@pytest.mark.parametrize("field", ["document_id", "workspace_id", "deleted_at"])
+def test_deleted_event_requires_identity_fields(field: str) -> None:
+    event = _canonical_deleted_event()
+    del event[field]
+
+    with pytest.raises(ValidationError):
+        DocumentDeletedMessage(**event)
+
+
+def test_deleted_event_rejects_other_event_types() -> None:
+    event = _canonical_deleted_event()
+    event["event_type"] = "document.uploaded"
+
+    with pytest.raises(ValidationError):
+        DocumentDeletedMessage(**event)

@@ -51,6 +51,7 @@ and binds all datastore ports to `127.0.0.1`.
 | `MQ_REDIS_URL` | `redis://localhost:6379` | Redis/Valkey URL for publishing upload events | yes |
 | `MQ_UPLOAD_TOPIC` | `core.document.uploaded.v1` | Upload topic — must match the ingestion consumer | no |
 | `MQ_CONVERSATION_TOPIC` | `core.conversation.turn.v1` | Conversation-turn topic (#306) — must match ingestion's `MQ_CONVERSATION_TOPIC`. One message per turn, never per batch | no |
+| `MQ_DELETE_TOPIC` | `core.document.deleted.v1` | Document-deletion event topic (#406). One `document.deleted` event per successful document delete (REST, MCP, conversation delete), for downstream consumers that mirror documents. Best-effort: a failed publish is logged and counted in `document_event_publish_failed_total`, and the delete still succeeds. Empty string disables it | no |
 | `REDIS_URL` | unset | Redis for distributed rate limiting; in-memory (per-process) fallback when unset | yes |
 | `RATE_LIMIT_ENABLED` | `true` | Master toggle (CI/e2e sets `false`) | no |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Window length | no |
