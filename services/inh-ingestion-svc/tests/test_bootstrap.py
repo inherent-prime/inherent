@@ -168,6 +168,9 @@ async def test_rerun_is_idempotent_and_rotated_key_gets_a_new_id(monkeypatch) ->
     assert params[0][1] != params[2][1]
 
 
+# smoke (#258): two DB upserts against the already-booted stack, no ingestion
+# wait -- the cheapest real ingestion-service check, so the lane is never empty.
+@pytest.mark.smoke
 @pytest.mark.compose
 @pytest.mark.integration
 async def test_bootstrap_is_idempotent_against_compose_datastores() -> None:

@@ -152,26 +152,13 @@ jobs:
         working-directory: services/inh-public-api-svc
         run: uv run pytest -m "smoke and compose" -v --no-cov
 
-      # Tolerates pytest's exit 5 ("no tests collected"), which is what this
-      # service returns today: it has no smoke-tagged tests yet, and a bare
-      # `uv run pytest` would fail the whole gate on an empty selection. Only
-      # 5 is swallowed -- a real failure (1) or an internal error (2/3/4)
-      # still fails the step. Once this service carries smoke tests, the
-      # notice below stops appearing; the tolerance is kept so adding a
-      # service to the lane never requires editing this file first.
+      # No exit-5 tolerance (#258): the service carries a smoke-tagged test, so
+      # "no tests collected" means the marker was lost and must fail the gate.
       - name: Ingestion smoke tests
         working-directory: services/inh-ingestion-svc
         run: |
           uv sync --frozen --extra dev --group dev
-          set +e
           uv run pytest -m "smoke and compose" -v --no-cov
-          status=$?
-          set -e
-          if [ "$status" -eq 5 ]; then
-            echo "::notice::no smoke-tagged tests in inh-ingestion-svc yet -- skipping"
-            exit 0
-          fi
-          exit "$status"
 
       # Jobs cannot share a Docker daemon, so run the wheel path in this job
       # after the service smoke selection. Stop that source-compose stack first
