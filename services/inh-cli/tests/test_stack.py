@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 
 import httpx
 import pytest
@@ -27,6 +28,7 @@ PS_PAYLOAD = [
         "Publishers": [{"PublishedPort": 18002, "TargetPort": 8000}],
     },
 ]
+STARTING_STACK = "Starting stack (pulling missing images if needed)…"
 
 
 @pytest.fixture
@@ -39,6 +41,8 @@ def test_up_compose_argv_and_whoami(inherent_home, runner, monkeypatch) -> None:
 
     def fake_run(args, **kwargs):
         calls.append(list(args))
+        assert kwargs["stream"] is True
+        assert kwargs["env"]["INHERENT_VERSION"]
         return subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")
 
     monkeypatch.setattr("inh_cli.stack.preflight_docker", lambda: None)
@@ -53,19 +57,34 @@ def test_up_compose_argv_and_whoami(inherent_home, runner, monkeypatch) -> None:
 
     result = runner.invoke(app, ["up"])
     assert result.exit_code == 0, result.output
-    assert calls[0][:3] == ["up", "-d", "--wait"]
+    assert calls == [["up", "-d", "--wait"]]
+    assert STARTING_STACK in result.stderr
+    assert STARTING_STACK not in result.stdout
     assert "Workspace ready" in result.stdout
     assert (inherent_home / "config.toml").exists()
 
 
-def test_up_never_prints_the_full_api_key(inherent_home, runner, monkeypatch) -> None:
-    """`inherent up` runs in CI; its stdout must never carry a usable key."""
+@pytest.mark.parametrize("short_key", [False, True])
+def test_up_never_prints_the_full_api_key(inherent_home, runner, monkeypatch, short_key) -> None:
+    """`inherent up` runs in CI, and both streams land in build logs."""
 
     monkeypatch.setattr("inh_cli.stack.preflight_docker", lambda: None)
+    script = """
+import os, sys
+from pathlib import Path
+
+keys = dict(line.split('=', 1) for line in Path(sys.argv[1]).read_text().splitlines())
+print('compose env-file key:', keys['INHERENT_API_KEY'], file=sys.stderr)
+print('compose inherited key:', os.environ['INHERENT_API_KEY'])
+"""
     monkeypatch.setattr(
-        "inh_cli.stack.run_compose",
-        lambda *a, **k: subprocess.CompletedProcess(["docker"], 0, stdout="", stderr=""),
+        "inh_cli.compose.compose_argv",
+        lambda *a, env_file: [sys.executable, "-c", script, str(env_file)],
     )
+    inherited_key = "ink_inherited_test_api_key"
+    monkeypatch.setenv("INHERENT_API_KEY", inherited_key)
+    if short_key:
+        (inherent_home / "compose.env").write_text("INHERENT_API_KEY=ink_short\n")
     monkeypatch.setattr("inh_cli.stack.compose_ps", lambda **_: PS_PAYLOAD)
     monkeypatch.setattr(
         client_mod,
@@ -77,9 +96,11 @@ def test_up_never_prints_the_full_api_key(inherent_home, runner, monkeypatch) ->
     assert result.exit_code == 0, result.output
 
     api_key = parse_env_file(inherent_home / "compose.env")["INHERENT_API_KEY"]
-    assert len(api_key) > 12
-    assert api_key not in result.stdout
-    assert api_key[:12] in result.stdout
+    assert api_key not in result.output
+    assert inherited_key not in result.output
+    assert "compose env-file key:" in result.stderr
+    assert "compose inherited key:" in result.stderr
+    assert (api_key[:12] + "…" if not short_key else "    …") in result.stdout
 
 
 def test_status_table_and_json(inherent_home, runner, monkeypatch) -> None:
@@ -154,6 +175,7 @@ def test_up_no_detach_and_registry(inherent_home, runner, monkeypatch) -> None:
         seen["args"] = list(args)
         seen["env"] = kwargs.get("env")
         seen["capture"] = kwargs.get("capture")
+        seen["stream"] = kwargs.get("stream", False)
         return subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")
 
     monkeypatch.setattr("inh_cli.stack.preflight_docker", lambda: None)
@@ -170,6 +192,8 @@ def test_up_no_detach_and_registry(inherent_home, runner, monkeypatch) -> None:
     assert result.exit_code == 0, result.output
     assert seen["args"] == ["up"]
     assert seen["capture"] is False
+    assert seen["stream"] is False
+    assert STARTING_STACK not in result.stderr
     assert seen["env"]["INHERENT_REGISTRY"] == "ghcr.io/example"
     assert seen["env"]["INHERENT_VERSION"] == "0.8.5"
 
@@ -280,37 +304,41 @@ def test_status_reports_the_engine_version_from_health_ready(
     assert api["api_health"] == "healthy"
 
 
-def test_up_names_the_missing_engine_version(inherent_home, runner, monkeypatch) -> None:
-    """`up` defaults the image tag to the CLI version, which may not be published."""
-    from inh_cli.client import ClientError
+@pytest.mark.parametrize("detail", ["manifest unknown", "port is already allocated", ""])
+def test_up_streams_compose_failure_once_and_skips_readiness(
+    inherent_home, runner, monkeypatch, detail
+) -> None:
+    script = """
+import sys
 
-    def fake_run(args, **kwargs):
-        raise ClientError(
-            "public-api-svc Error manifest unknown: manifest unknown",
-            exit_code=1,
-        )
-
+if sys.argv[1]:
+    print(sys.argv[1], file=sys.stderr)
+    for index in range(500):
+        print('progress', index)
+sys.exit(1)
+"""
     monkeypatch.setattr("inh_cli.stack.preflight_docker", lambda: None)
-    monkeypatch.setattr("inh_cli.stack.run_compose", fake_run)
+    monkeypatch.setattr(
+        "inh_cli.compose.compose_argv", lambda *a, **k: [sys.executable, "-c", script, detail]
+    )
+
+    def unexpected_whoami(*args, **kwargs):
+        pytest.fail("Compose failure should skip the identity check")
+
+    monkeypatch.setattr("inh_cli.stack.make_client", unexpected_whoami)
 
     result = runner.invoke(app, ["up"])
 
     assert result.exit_code == 1
-    assert "No engine images published for version" in result.output
-    assert "--engine-version" in result.output
-
-
-def test_up_does_not_rewrite_unrelated_compose_failures(inherent_home, runner, monkeypatch) -> None:
-    from inh_cli.client import ClientError
-
-    def fake_run(args, **kwargs):
-        raise ClientError("port is already allocated", exit_code=1)
-
-    monkeypatch.setattr("inh_cli.stack.preflight_docker", lambda: None)
-    monkeypatch.setattr("inh_cli.stack.run_compose", fake_run)
-
-    result = runner.invoke(app, ["up"])
-
-    assert result.exit_code == 1
-    assert "port is already allocated" in result.output
-    assert "No engine images published" not in result.output
+    assert result.stderr.startswith(STARTING_STACK + "\n")
+    assert result.stdout == ""
+    if detail:
+        assert result.stderr.count(detail + "\n") == 1
+        assert result.stderr.count("progress 499\n") == 1
+    if detail == "manifest unknown":
+        assert "No engine images published for version" in result.stderr
+        assert "--engine-version" in result.stderr
+    else:
+        assert "No engine images published" not in result.stderr
+        assert "docker compose up -d --wait failed" in result.stderr
+    assert not (inherent_home / "config.toml").exists()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -18,6 +19,7 @@ from inh_cli.client import ClientError, make_client, request
 from inh_cli.compose import (
     compose_env_path,
     compose_ps,
+    missing_image_marker,
     preflight_docker,
     require_running_stack,
     run_compose,
@@ -102,7 +104,7 @@ def _print_banner(
 ) -> None:
     # Only the prefix, always. `inherent up` runs in CI (T10's E2E) and its
     # stdout lands in a build log; the full key is in config.toml at 0600.
-    masked = api_key[:12] + "…" if len(api_key) > 12 else api_key
+    masked = api_key[:12] + "…" if len(api_key) > 12 else "…"
     sys.stdout.write(
         "\n"
         f"  ✓ Stack healthy — {ready}/{total} services\n"
@@ -123,23 +125,13 @@ def _print_banner(
     )
 
 
-# Compose surfaces a missing tag as a registry manifest error naming the digest,
-# not the tag we asked for. `up` defaults INHERENT_VERSION to the CLI's own
-# version, so a CLI published ahead of its engine images fails here first.
-_MISSING_IMAGE_MARKERS = (
-    "manifest unknown",
-    "not found: manifest",
-    "manifest for",
-    "pull access denied",
-    "denied",
-)
-
-
-def _up_failure(error: ClientError, version: str, *, explicit: bool) -> ClientError:
+def _up_failure(
+    error: ClientError, version: str, *, explicit: bool, diagnostics: str | None = None
+) -> ClientError:
     """Explain a failed `up`, naming the image tag when that is the cause."""
 
     message = str(error)
-    if not any(marker in message.lower() for marker in _MISSING_IMAGE_MARKERS):
+    if missing_image_marker(message if diagnostics is None else diagnostics) is None:
         return error
     chosen = "--engine-version" if explicit else "this CLI's version"
     return ClientError(
@@ -187,17 +179,32 @@ def up(
     child_env = {"INHERENT_VERSION": version}
     if registry:
         child_env["INHERENT_REGISTRY"] = registry
+    api_key = values["INHERENT_API_KEY"]
+    compose_args = ["up", "-d", "--wait"] if detach else ["up"]
 
     try:
         if detach:
-            compose_args = ["up", "-d", "--wait"]
-            run_compose(compose_args, env_file=env_path, env=child_env)
+            print("Starting stack (pulling missing images if needed)…", file=sys.stderr, flush=True)
+            result = run_compose(
+                compose_args,
+                env_file=env_path,
+                env=child_env,
+                check=False,
+                stream=True,
+                redact=(api_key, os.environ.get("INHERENT_API_KEY", "")),
+            )
         else:
-            run_compose(["up"], env_file=env_path, env=child_env, capture=False)
+            result = run_compose(compose_args, env_file=env_path, env=child_env, capture=False)
     except ClientError as error:
         raise _up_failure(error, version, explicit=engine_version is not None) from error
+    if result.returncode != 0:
+        raise _up_failure(
+            ClientError(f"docker compose {' '.join(compose_args)} failed"),
+            version,
+            explicit=engine_version is not None,
+            diagnostics=result.stderr,
+        )
 
-    api_key = values["INHERENT_API_KEY"]
     workspace_id = values["INHERENT_WORKSPACE_ID"]
     resolved = Resolved(url=LOCAL_API_URL, api_key=api_key, workspace_id=workspace_id)
     with make_client(resolved) as client:
