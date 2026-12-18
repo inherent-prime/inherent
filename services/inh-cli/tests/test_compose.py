@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+from io import StringIO
 from unittest.mock import patch
 
 import pytest
@@ -12,6 +14,7 @@ from inh_cli.compose import (
     compose_argv,
     parse_compose_ps,
     preflight_docker,
+    run_compose,
 )
 
 
@@ -90,6 +93,99 @@ def test_run_compose_nonzero_raises() -> None:
     ):
         with pytest.raises(ClientError, match="boom"):
             run_compose(["down"])
+
+
+def test_run_compose_streams_and_flushes_both_child_streams(monkeypatch, tmp_path, capsys) -> None:
+    acknowledgement = tmp_path / "seen"
+    script = """
+import os, sys, time
+from pathlib import Path
+
+assert os.environ['COMPOSE_ANSI'] == 'never'
+assert os.environ['COMPOSE_PROGRESS'] == 'plain'
+print('engine Pulling', flush=True)
+deadline = time.monotonic() + 3
+while not Path(sys.argv[1]).exists():
+    if time.monotonic() >= deadline:
+        sys.exit('parent did not flush progress before child exit')
+    time.sleep(0.01)
+print('engine Healthy', file=sys.stderr, flush=True)
+"""
+    monkeypatch.setattr(
+        "inh_cli.compose.compose_argv",
+        lambda *a, **k: [sys.executable, "-c", script, str(acknowledgement)],
+    )
+
+    class AcknowledgingStderr(StringIO):
+        def flush(self) -> None:
+            if "engine Pulling\n" in self.getvalue():
+                acknowledgement.touch()
+
+    stderr = AcknowledgingStderr()
+    with monkeypatch.context() as capture:
+        capture.setattr(sys, "stderr", stderr)
+        run_compose(["up", "-d", "--wait"], stream=True)
+
+    assert stderr.getvalue() == "engine Pulling\nengine Healthy\n"
+    assert capsys.readouterr().out == ""
+
+
+def test_run_compose_stream_retains_a_bounded_tail_and_missing_marker(monkeypatch, capsys) -> None:
+    script = """
+import sys
+
+print('registry error: manifest unknown', file=sys.stderr)
+for index in range(500):
+    print('progress', index, 'x' * 1000)
+sys.exit(1)
+"""
+    monkeypatch.setattr(
+        "inh_cli.compose.compose_argv", lambda *a, **k: [sys.executable, "-c", script]
+    )
+
+    result = run_compose(["up", "-d", "--wait"], stream=True, check=False)
+
+    assert result.returncode == 1
+    assert "manifest unknown" in result.stderr
+    assert "progress 499" in result.stderr
+    assert "progress 0 " not in result.stderr
+    assert len(result.stderr) < 100_000
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "progress 0 " in captured.err
+
+
+def test_run_compose_stream_reaps_interrupted_child(monkeypatch) -> None:
+    script = """
+import signal, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print('engine Pulling', flush=True)
+time.sleep(60)
+"""
+    monkeypatch.setattr(
+        "inh_cli.compose.compose_argv", lambda *a, **k: [sys.executable, "-c", script]
+    )
+    started = []
+    popen = subprocess.Popen
+
+    def remember_child(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        started.append(child)
+        return child
+
+    class InterruptedStderr(StringIO):
+        def flush(self) -> None:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess, "Popen", remember_child)
+    with monkeypatch.context() as capture:
+        capture.setattr(sys, "stderr", InterruptedStderr())
+        with pytest.raises(KeyboardInterrupt):
+            run_compose(["up", "-d", "--wait"], stream=True)
+
+    assert started[0].returncode is not None
+    assert started[0].stdout.closed
 
 
 def test_compose_ps_empty_on_failure(inherent_home) -> None:

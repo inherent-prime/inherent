@@ -39,7 +39,9 @@ SERVICES_DIR = REPO_ROOT / "services"
 # search polling and no ingestion wait -- and it is the only CI coverage of
 # the image registry entries against a running intake path, because the fast
 # lane installs neither the `ocr` extra nor the tesseract binary.
-EXPECTED_SMOKE_TEST_COUNT = 7
+# Raised 7 -> 8 for #258: inh-ingestion-svc's test_bootstrap_is_idempotent_*
+# so the ingestion smoke step never selects zero tests (two DB upserts, fast).
+EXPECTED_SMOKE_TEST_COUNT = 8
 
 _SMOKE_MARKER = re.compile(r"^@pytest\.mark\.smoke$", re.MULTILINE)
 
@@ -65,3 +67,13 @@ def test_smoke_lane_size_is_pinned() -> None:
         "EXPECTED_SMOKE_TEST_COUNT in this file to match; if you did not, "
         "find the drift with `grep -rn '@pytest.mark.smoke' services/*/tests/`"
     )
+
+
+def test_no_service_smoke_step_tolerates_empty_selection() -> None:
+    """#258: an exit-5 tolerance would hide a service that lost every smoke test."""
+    workflow = (REPO_ROOT / ".github/workflows/e2e-smoke.yml").read_text()
+    assert "-eq 5" not in workflow
+    ingestion = REPO_ROOT / "services/inh-ingestion-svc/tests"
+    assert any(
+        _SMOKE_MARKER.search(p.read_text()) for p in ingestion.rglob("*.py")
+    ), "inh-ingestion-svc must keep at least one @pytest.mark.smoke test"

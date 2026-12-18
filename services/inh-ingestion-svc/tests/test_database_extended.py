@@ -21,7 +21,7 @@ class TestDatabaseServiceExtended:
 
         msg = DocumentUploadMessage(
             event_type="document.uploaded",
-            document_id="doc_tenant_test",
+            document_id="test_doc_tenant_test",
             workspace_id="ws_tenant",
             user_id="user_tenant_test",
             filename="file.txt",
@@ -45,7 +45,7 @@ class TestDatabaseServiceExtended:
         # Test get_documents_by_tenant
         docs = await db_service.get_documents_by_tenant(tenant_id)
         assert len(docs) == 1
-        assert docs[0]["document_id"] == "doc_tenant_test"
+        assert docs[0]["document_id"] == "test_doc_tenant_test"
 
         # Test filters
         docs_ws = await db_service.get_documents_by_tenant(tenant_id, workspace_id="ws_tenant")
@@ -81,7 +81,7 @@ class TestDatabaseServiceExtended:
 
         msg = DocumentUploadMessage(
             event_type="document.uploaded",
-            document_id="doc_chunks_test",
+            document_id="test_doc_chunks_test",
             workspace_id="ws_chunks",
             user_id="user_chunks",
             filename="file.txt",
@@ -94,8 +94,8 @@ class TestDatabaseServiceExtended:
         )
 
         chunks = [
-            DocumentChunk(document_id="doc_chunks_test", content="c1", chunk_index=0),
-            DocumentChunk(document_id="doc_chunks_test", content="c2", chunk_index=1),
+            DocumentChunk(document_id="test_doc_chunks_test", content="c1", chunk_index=0),
+            DocumentChunk(document_id="test_doc_chunks_test", content="c2", chunk_index=1),
         ]
 
         await db_service.store_processed_document(
@@ -119,7 +119,7 @@ class TestDatabaseServiceExtended:
 
         msg = DocumentUploadMessage(
             event_type="document.uploaded",
-            document_id="doc_search_test",
+            document_id="test_doc_search_test",
             workspace_id="ws_search",
             user_id="user_search",
             filename="file.txt",
@@ -133,10 +133,10 @@ class TestDatabaseServiceExtended:
 
         chunks = [
             DocumentChunk(
-                document_id="doc_search_test", content="The quick brown fox", chunk_index=0
+                document_id="test_doc_search_test", content="The quick brown fox", chunk_index=0
             ),
             DocumentChunk(
-                document_id="doc_search_test", content="jumps over the lazy dog", chunk_index=1
+                document_id="test_doc_search_test", content="jumps over the lazy dog", chunk_index=1
             ),
         ]
 
@@ -163,7 +163,7 @@ class TestDatabaseServiceExtended:
 
         msg = DocumentUploadMessage(
             event_type="document.uploaded",
-            document_id="doc_stats_test",
+            document_id="test_doc_stats_test",
             workspace_id="ws_stats",
             user_id="user_stats_test",
             filename="file.txt",

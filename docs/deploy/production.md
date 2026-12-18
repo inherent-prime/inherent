@@ -212,7 +212,8 @@ Application keys must start with `ink_` (any other prefix is rejected). Rotate
 the `INGESTION_API_KEY` on the same schedule as your other secrets.
 
 **The script also knows about a second, tenancy-test principal
-(`ink_dev_local_key_002` / `ws_local_002`) and deliberately does NOT create it
+(`ink_dev_local_key_002` / `ws_local_002`, plus a user-scoped key
+`ink_dev_local_key_003` for the fan-out test) and deliberately does NOT create it
 here.** It is seeded only when `API_KEY` is left at the local dev default
 `ink_dev_local_key_001`, or when `SEED_PRINCIPAL_B=1` is passed explicitly.
 Overriding `API_KEY` as above — which every non-local caller does — skips it,

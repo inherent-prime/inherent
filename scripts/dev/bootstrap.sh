@@ -65,6 +65,15 @@ USER_ID_B="${USER_ID_B:-user_local_002}"
 KEY_NAME_B="${KEY_NAME_B:-Local Dev Key B (tenancy isolation)}"
 WORKSPACE_NAME_B="${WORKSPACE_NAME_B:-Local Dev Workspace B}"
 
+# Principal C -- a USER-scoped key (api_keys.workspace_id NULL) for a user who
+# owns TWO workspaces, so the live E2E can exercise get_authorized_workspace_ids'
+# user-scoped fan-out (#261). Seeded together with B (same gate); separate user
+# and workspaces, so it cannot affect A's or B's tests.
+API_KEY_C="${API_KEY_C:-ink_dev_local_key_003}"
+USER_ID_C="${USER_ID_C:-user_local_003}"
+WORKSPACE_ID_C1="${WORKSPACE_ID_C1:-ws_local_003}"
+WORKSPACE_ID_C2="${WORKSPACE_ID_C2:-ws_local_004}"
+
 PG_CONTAINER="${PG_CONTAINER:-inherent-oss-postgres}"
 PG_USER="${PG_USER:-postgres}"
 PG_DB="${PG_DB:-knowledge_base}"
@@ -105,7 +114,7 @@ fi
 
 keys_to_check=("$API_KEY")
 if [[ "$seed_b" == true ]]; then
-  keys_to_check+=("$API_KEY_B")
+  keys_to_check+=("$API_KEY_B" "$API_KEY_C")
 fi
 for key in "${keys_to_check[@]}"; do
   if [[ "$key" != ink_* ]]; then
@@ -131,6 +140,13 @@ for c in "$PG_CONTAINER" "$MONGO_CONTAINER"; do
     exit 1
   fi
 done
+
+# sql_ws <workspace_id>: SQL literal for api_keys.workspace_id. Empty means a
+# USER-scoped key (workspace_id NULL), which is how get_authorized_workspace_ids
+# fans out to every workspace the user owns (#261).
+sql_ws() {
+  if [[ -z "$1" ]]; then echo "NULL"; else echo "'$1'"; fi
+}
 
 # seed_principal <api_key> <key_id> <user_id> <workspace_id> <key_name> <workspace_name>
 #
@@ -166,7 +182,7 @@ seed_principal() {
        encode(sha256('${api_key}'::bytea), 'hex'),
        left('${api_key}', 12),
        '${user_id}',
-       '${workspace_id}',
+       $(sql_ws "${workspace_id}"),
        '${key_name}',
        'active',
        '[\"read\",\"write\",\"search\"]',
@@ -180,6 +196,13 @@ seed_principal() {
 
   # 2. MongoDB workspaces doc. Ownership lookup matches on user_id and returns
   #    str(_id) as the workspace id, so _id must equal the workspace id.
+  [[ -n "$workspace_id" ]] && seed_workspace "$user_id" "$workspace_id" "$workspace_name"
+  return 0
+}
+
+# seed_workspace <user_id> <workspace_id> <workspace_name>
+seed_workspace() {
+  local user_id="$1" workspace_id="$2" workspace_name="$3"
   echo "  - MongoDB workspaces ($MONGO_DB): ${workspace_id} owned by ${user_id} ..."
   docker exec -i "$MONGO_CONTAINER" mongosh --quiet "$MONGO_DB" --eval \
     "db.workspaces.updateOne(
@@ -196,6 +219,10 @@ seed_principal "$API_KEY" "$KEY_ID" "$USER_ID" "$WORKSPACE_ID" "$KEY_NAME" "$WOR
 if [[ "$seed_b" == true ]]; then
   echo "Seeding second principal for tenancy tests (${seed_b_reason})..."
   seed_principal "$API_KEY_B" "$KEY_ID_B" "$USER_ID_B" "$WORKSPACE_ID_B" "$KEY_NAME_B" "$WORKSPACE_NAME_B"
+  echo "Seeding user-scoped principal C (workspace fan-out test)..."
+  seed_workspace "$USER_ID_C" "$WORKSPACE_ID_C1" "Local Dev Workspace C1"
+  seed_workspace "$USER_ID_C" "$WORKSPACE_ID_C2" "Local Dev Workspace C2"
+  seed_principal "$API_KEY_C" "" "$USER_ID_C" "" "Local Dev Key C (user-scoped)" ""
 else
   echo "Skipping the second (tenancy-test) principal: ${seed_b_reason}."
   echo "  No '${API_KEY_B:0:12}...' key was created. Set SEED_PRINCIPAL_B=1 (and"
@@ -221,6 +248,10 @@ Second principal (tenancy isolation tests; separate user AND workspace):
   API key       : ${API_KEY_B}
   Workspace ID  : ${WORKSPACE_ID_B}
   User ID       : ${USER_ID_B}
+
+User-scoped key (workspace_id NULL; owns ${WORKSPACE_ID_C1} and ${WORKSPACE_ID_C2}):
+
+  API key       : ${API_KEY_C}
 EOF
 fi
 

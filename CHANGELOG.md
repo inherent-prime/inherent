@@ -71,6 +71,7 @@ All notable changes to Inherent are documented here. The format follows
 - **Conversation memory counted only the first flush per run in workspace stats (#381).** `workspace_stats_ledger` was keyed on the workflow run, so every flush after the first within a `continue_as_new` segment was dropped. `ConversationMemoryWorkflow` now keys each flush's increment on `<run_id>:flush-<n>` (deterministic, so an activity retry of one flush still counts once). No migration: the key column is already `TEXT`; `DocumentIngestionWorkflow` is unchanged. (#381)
 - **Redis MQ poison-message drops are now counted.** `ingestion_mq_messages_dropped_total{stream}` increments when a message exceeds the max-delivery cap (#182).
 - **Ingestion business metrics now increment.** `ingestion_workflow_runs_total`, `ingestion_workflow_duration_seconds`, `ingestion_chunks_created_total` and `ingestion_documents_processed_total` are recorded by the completion activity in the worker process (#411).
+- `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is now `0.8.0`, in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 
 - **OAuth identity: an unlinked subject is now diagnosable (#424).** The `tools/call` error for a token whose `sub` maps to no user now names `OAUTH_SUBJECT_LOOKUP_FIELD` (the production path) alongside `OAUTH_USER_ID_CLAIM` and `OAUTH_SUBJECT_USERS`, and a lookup that matches nothing logs `oauth_identity_not_found` (no subject in the log). Behaviour is unchanged otherwise.
@@ -90,6 +91,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Changed
 
+- `inherent up` streams Compose download and startup progress to stderr during detached startup; the readiness banner stays on stdout, and the Compose output no longer echoes the API key. (#426)
 - DOCX/PDF extraction now preserves document structure instead of flattening it: DOCX walks paragraphs and tables in document order, keeps each heading on its own line, resolves automatic outline/list numbering (decimal, letter, roman, bullet) inline, and renders tables as markdown tables; PDF extraction keeps per-page line breaks intact and conservatively rejoins line-wrap hyphenation. (#389)
 
 ### Fixed

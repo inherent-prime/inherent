@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from typing import Literal
 
 import structlog
@@ -231,6 +233,18 @@ class PurgeWorkspaceReportResponse(BaseModel):
 # =============================================================================
 
 
+def _service_version() -> str:
+    """Installed package version (pyproject.toml), so /health can't go stale (#410).
+
+    Mirrors ``src.main.__version__``; read here directly to avoid importing the
+    worker entrypoint from the API module.
+    """
+    try:
+        return _pkg_version("inh-ingestion-svc")
+    except PackageNotFoundError:  # raw checkout, package not installed
+        return "0.0.0+local"
+
+
 def create_app(settings: Settings) -> FastAPI:
     """Create the FastAPI application with embedded Temporal worker.
 
@@ -288,7 +302,7 @@ def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(
         title="Inherent Ingestion Service",
         description="Standalone HTTP API for triggering document ingestion via Temporal.",
-        version="0.6.0",
+        version=_service_version(),
         lifespan=lifespan,
     )
 
@@ -306,7 +320,7 @@ def create_app(settings: Settings) -> FastAPI:
         return HealthResponse(
             status="healthy" if manager.is_running else "degraded",
             temporal_worker=manager.is_running,
-            version="0.6.0",
+            version=_service_version(),
         )
 
     # ------------------------------------------------------------------
