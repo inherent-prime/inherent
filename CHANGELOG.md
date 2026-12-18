@@ -41,6 +41,8 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Fixed
 
+- **Redis MQ poison-message drops are now counted.** `ingestion_mq_messages_dropped_total{stream}` increments when a message exceeds the max-delivery cap (#182).
+- **Ingestion business metrics now increment.** `ingestion_workflow_runs_total`, `ingestion_workflow_duration_seconds`, `ingestion_chunks_created_total` and `ingestion_documents_processed_total` are recorded by the completion activity in the worker process (#411).
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 
 - **OAuth identity: an unlinked subject is now diagnosable (#424).** The `tools/call` error for a token whose `sub` maps to no user now names `OAUTH_SUBJECT_LOOKUP_FIELD` (the production path) alongside `OAUTH_USER_ID_CLAIM` and `OAUTH_SUBJECT_USERS`, and a lookup that matches nothing logs `oauth_identity_not_found` (no subject in the log). Behaviour is unchanged otherwise.
