@@ -67,7 +67,7 @@ it does NOT prove.
 from __future__ import annotations
 
 import posixpath
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from fastapi import HTTPException
@@ -173,7 +173,7 @@ async def resolve_owned_document(
             status_code=404,
             detail=f"Document {document_id} not found in workspace {workspace_id}.",
         )
-    return document
+    return cast("dict[str, Any]", document)
 
 
 async def resolve_owned_dead_letter_job(
@@ -220,7 +220,7 @@ async def resolve_owned_dead_letter_job(
             status_code=404,
             detail=f"Dead-letter job {job_id} not found in workspace {workspace_id}.",
         )
-    return job
+    return cast("dict[str, Any]", job)
 
 
 def require_storage_path_workspace_prefix(storage_path: str, workspace_id: str) -> str:

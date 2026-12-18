@@ -35,18 +35,16 @@ from email import policy
 from typing import Any
 from urllib.parse import unquote
 
-# The three ET.fromstring() calls below parse XML pulled out of a
-# customer-uploaded archive (EPUB container.xml / content.opf, ODT
-# content.xml), so bandit flags the import as B405 and each call as B314.
-# CPython >= 3.7.1 does not resolve external entities, which rules out classic
-# XXE, but a hostile archive can still drive entity-expansion CPU burn -- so
-# each call carries a `# nosec B314` pointing here, and #247 tracks moving all
-# three to defusedxml (a runtime dependency add, out of scope for the CI
-# change that first surfaced these).
-from xml.etree import ElementTree as ET  # nosec B405 -- see above
-
 import charset_normalizer
+
+# EPUB container.xml / content.opf and ODT content.xml come from a
+# customer-uploaded archive, so they are parsed with defusedxml (rejects
+# entity-expansion / quadratic-blowup bombs) rather than stdlib ElementTree
+# (#247). defusedxml raises DefusedXmlException (not ParseError) on a bomb, so
+# the call sites catch both.
+import defusedxml.ElementTree
 import structlog
+from defusedxml.common import DefusedXmlException
 from inh_contracts.file_types import all_mime_types, get_spec_for_upload
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -1434,7 +1432,7 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
         )
         return placeholder
 
-    return text
+    return str(text)
 
 
 def _extract_html_text(content: bytes) -> str:
@@ -1647,8 +1645,8 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        container_root = ET.fromstring(container_xml)  # nosec B314 -- see import note
-    except ET.ParseError as e:
+        container_root = defusedxml.ElementTree.fromstring(container_xml)
+    except (defusedxml.ElementTree.ParseError, DefusedXmlException) as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' has an unparseable META-INF/container.xml: {e}",
             type="EpubUnparseableContainerXml",
@@ -1675,8 +1673,8 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        opf_root = ET.fromstring(opf_xml)  # nosec B314 -- see import note
-    except ET.ParseError as e:
+        opf_root = defusedxml.ElementTree.fromstring(opf_xml)
+    except (defusedxml.ElementTree.ParseError, DefusedXmlException) as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' has an unparseable content.opf: {e}",
             type="EpubUnparseableContentOpf",
@@ -1916,7 +1914,7 @@ _ODF_SPACE_TAG = f"{{{_ODF_TEXT_NS}}}s"
 _ODF_TAB_TAG = f"{{{_ODF_TEXT_NS}}}tab"
 
 
-def _odf_extract_text(element: ET.Element) -> list[str]:
+def _odf_extract_text(element: Any) -> list[str]:
     """Recursively collect real body text fragments from an ODF element
     tree, in document order -- excluding `_ODF_EXCLUDED_TAGS` subtrees
     entirely and translating whitespace elements to literal whitespace
@@ -2012,8 +2010,8 @@ def _extract_odt_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        root = ET.fromstring(content_xml)  # nosec B314 -- see import note
-    except ET.ParseError as e:
+        root = defusedxml.ElementTree.fromstring(content_xml)
+    except (defusedxml.ElementTree.ParseError, DefusedXmlException) as e:
         raise ApplicationError(
             f"ODT extraction failed: '{filename}' has an unparseable content.xml: {e}",
             type="OdtUnparseableContentXml",
@@ -2278,7 +2276,7 @@ def _probe_audio_duration_seconds(path: str) -> float | None:
                 return None
             # container.duration is in av.time_base units (microseconds).
             # av.time_base is the int 1_000_000, so divide (not multiply).
-            return float(container.duration) / av.time_base
+            return float(container.duration) / float(av.time_base)
     except MemoryError:
         # OOM must stay visible/retryable, never look like "unknown duration" (#206).
         raise

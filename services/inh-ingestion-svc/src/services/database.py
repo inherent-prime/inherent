@@ -5,7 +5,7 @@ import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from sqlalchemy import (
@@ -2636,7 +2636,7 @@ class DatabaseService:
                 document_id=document_id,
                 error_type=error_type,
             )
-            return job_id
+            return cast(int, job_id)
 
     async def get_dead_letter_jobs(
         self,
