@@ -41,7 +41,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Fixed
 
-- `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is now `0.8.0`, in lockstep with ingestion and the CLI. (#410)
+- `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is now `0.8.0`, in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 
 - **OAuth identity: an unlinked subject is now diagnosable (#424).** The `tools/call` error for a token whose `sub` maps to no user now names `OAUTH_SUBJECT_LOOKUP_FIELD` (the production path) alongside `OAUTH_USER_ID_CLAIM` and `OAUTH_SUBJECT_USERS`, and a lookup that matches nothing logs `oauth_identity_not_found` (no subject in the log). Behaviour is unchanged otherwise.
