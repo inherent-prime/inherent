@@ -21,6 +21,7 @@ from src.services.audit_publisher import (
     publish_audit_event,
 )
 from src.services.auth import ResolvedAuth, resolve_workspace_search
+from src.services.chunk_math import estimate_tokens
 from src.services.data_plane import data_plane_user_id, data_plane_user_ids
 from src.services.database import get_database
 from src.services.eval_capture import (
@@ -61,7 +62,9 @@ def _compute_total_tokens(results: list[SearchResult]) -> int:
         if isinstance(tc, int):
             total += tc
         else:
-            missing += 1
+            # Weaviate has no token_count property (it lives only in Postgres),
+            # so estimate from content with the same formula ingestion uses.
+            total += estimate_tokens(r.content or "")
         for ctx in list(r.context_before or []) + list(r.context_after or []):
             if ctx.token_count:
                 total += ctx.token_count

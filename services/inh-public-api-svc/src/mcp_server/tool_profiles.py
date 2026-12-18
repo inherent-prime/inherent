@@ -219,6 +219,8 @@ def _make_profile_handler(profile: "ToolProfile", workspace_id: str):
                     "document_id": result.document_id,
                     "document_name": result.document_name,
                     "section_heading": section_heading,
+                    # None for chunks indexed before the property existed.
+                    "chunking_strategy": (result.metadata or {}).get("chunking_strategy"),
                     "content": result.content,
                     "score": result.score,
                     "tags": result.tags,

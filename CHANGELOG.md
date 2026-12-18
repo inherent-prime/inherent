@@ -5,6 +5,10 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Search `include_context` `total_tokens` is no longer always 0.** Matched chunks are estimated from content (same formula as ingestion), since `token_count` is not a Weaviate property. (#410)
+
 ### Security
 
 - **CORS credentials default off; app security headers can be disabled (#412).** `CORS_ALLOW_CREDENTIALS` now defaults to `false` (the API authenticates with API-key headers). **Upgrade:** set `CORS_ALLOW_CREDENTIALS=true` if you relied on credentialed CORS. New `SECURITY_HEADERS=off` stops the app setting security headers/HSTS when a proxy owns them. (#412)
@@ -20,6 +24,7 @@ All notable changes to Inherent are documented here. The format follows
 
 - **MCP `remember` tool.** Saves a short memory (`text`, optional `conversation_id`, `workspace_id`) through the conversation ingestion path, so agents can store a fact without building a file. Idempotent on retry; on stdio and HTTP; needs `write`. (#308)
 - **MCP tool behaviour annotations.** Every tool now advertises `readOnlyHint` / `destructiveHint` / `idempotentHint` (and `openWorldHint: false`) on `tools/list`. `delete_document`, `delete_chunk` and `edit_chunk` are marked destructive. (#308)
+- **Search results expose `metadata.chunking_strategy`** (REST and the MCP profile search tool); null for chunks indexed before the property existed. (#196)
 - **Image OCR for JPEG, WebP, TIFF, and BMP (#120).** Extends the existing
   PNG OCR path (`image_ocr` extractor, optional `ocr` extra, placeholder
   degradation) to `image/jpeg` (`.jpg`/`.jpeg`), `image/webp`, `image/tiff`
