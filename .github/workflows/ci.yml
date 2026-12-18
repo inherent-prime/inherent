@@ -118,6 +118,13 @@ jobs:
           - service: inh-ingestion-svc
             path: services/inh-ingestion-svc
             python-version: "3.11"
+            # #433: without the `ocr` extra (pytesseract + Pillow) and the
+            # tesseract binary (installed below), every real-OCR test skipped
+            # and an OCR regression still went green. Other rows leave
+            # `extras` unset (empty). The `asr` extra is NOT added here: it
+            # is large and needs a model download, so real speech-to-text
+            # runs in integration.yml's asr-integration job instead.
+            extras: --extra ocr
             lint: uv run ruff check src tests
             format: uv run black --check src tests
             # mypy/bandit previously ran for public-api ONLY, so the largest
@@ -206,7 +213,17 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen --extra dev --group dev
+        run: uv sync --frozen --extra dev --group dev ${{ matrix.extras }}
+
+      # The system binary the `ocr` extra drives (#433). Same package the
+      # ingestion Dockerfile installs. Adds roughly 20-30 s to this job.
+      - name: Install Tesseract OCR (ingestion)
+        if: ${{ matrix.service == 'inh-ingestion-svc' }}
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr
+          tesseract --version
 
       # inh-ingestion-svc's tests exercise real constraints (e.g.
       # fk_workspace_tenant, added by migration 012) that only the raw SQL
@@ -249,6 +266,21 @@ jobs:
       # over time as the core modules listed in the matrix comment gain tests.
       - name: Test
         run: ${{ matrix.test }} --cov-fail-under=${{ matrix.cov_fail_under }}
+
+      # #433: the Test step above already runs tests/test_image_ocr.py, but a
+      # skipped test is still a pass there. Re-run that file (a few seconds)
+      # with pytest's skip report and fail on any SKIPPED line, so a missing
+      # binary, extra or Pillow feature can never silently turn the real-OCR
+      # tests off again.
+      - name: Real OCR tests (skips forbidden)
+        if: ${{ matrix.service == 'inh-ingestion-svc' }}
+        run: |
+          set -o pipefail
+          uv run pytest tests/test_image_ocr.py --no-cov -rs | tee pytest.log
+          if grep -q '^SKIPPED' pytest.log; then
+            echo "::error::Real-OCR tests skipped. CI must run them against real tesseract (#433)."
+            exit 1
+          fi
 
       # Risk-based per-core-module coverage floors (#38). The Test step above
       # writes a .coverage file (pyproject addopts adds --cov); here we re-read

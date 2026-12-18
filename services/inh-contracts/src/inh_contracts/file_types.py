@@ -272,6 +272,28 @@ class FileTypeSpec:
 #   3. `uv run python scripts/generate_supported_formats.py` to refresh docs.
 # REST validation, MCP exposure (if `surfaces` includes "mcp"), extraction
 # dispatch, and the docs table all pick it up with no other edits.
+# Per-format upload cap for audio (mp3/wav/m4a), in bytes (#431).
+#
+# Before #431 audio left `max_size_bytes=None` and inherited the public API's
+# global MAX_UPLOAD_SIZE_BYTES. That coupled two unrelated decisions: raising
+# the global cap for large PDFs would silently admit longer recordings, whose
+# cost (CPU minutes of Whisper) scales with duration, not bytes. Pinning audio
+# to its own value decouples them.
+#
+# 50 MiB equals today's global cap on purpose -- the upload body is buffered in
+# memory, so audio must never exceed it. What 50 MiB holds depends on encoding:
+#   wav 16-bit 44.1 kHz stereo (CD)   ~5 min
+#   wav 16-bit 16 kHz mono (speech)   ~27 min
+#   mp3/m4a 128 kbps                  ~55 min
+#   mp3/m4a 64 kbps                   ~1 h 49 min
+#   mp3/m4a 32 kbps                   ~3 h 38 min
+# Recordings over ASR_MAX_DURATION_SECONDS (default 2 h) still pass this byte
+# check and fail later in ingestion's duration guard; bytes cannot bound
+# duration for compressed formats without rejecting ordinary files.
+# Documented in docs/reference/file-types.md ("Size limits").
+AUDIO_MAX_SIZE_BYTES = 50 * 1024 * 1024
+
+
 FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
     FileTypeSpec(
         key="txt",
@@ -727,8 +749,9 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
     # -- #128: audio (speech-to-text behind optional `asr` extra) ----------
     # Mirror PNG OCR: REST-only binary, optional_extra + placeholder
     # degradation. Shared extractor key `audio_asr` (Sprint 1 stub returns
-    # the placeholder; Sprint 2/3 wire faster-whisper). Size inherits the
-    # global 50 MiB upload cap (`max_size_bytes=None`) -- do NOT raise it.
+    # the placeholder; Sprint 2/3 wire faster-whisper). Size is capped by
+    # AUDIO_MAX_SIZE_BYTES (#431; see its comment) -- do NOT raise it above
+    # the public API's global upload cap.
     # Magic choices (Sprint 0): wav=`RIFF` (always at byte 0); m4a=`ftyp`
     # (ISO BMFF, typically at offset 4); mp3=`None` because ID3 is optional
     # and MPEG frame-sync bytes false-positive too easily in a wide window.
@@ -745,6 +768,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         chunking_hint="prose",
         optional_extra="asr",
         degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
     ),
     FileTypeSpec(
         key="wav",
@@ -762,6 +786,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         chunking_hint="prose",
         optional_extra="asr",
         degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
     ),
     FileTypeSpec(
         key="m4a",
@@ -777,6 +802,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         chunking_hint="prose",
         optional_extra="asr",
         degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
     ),
 )
 

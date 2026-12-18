@@ -135,13 +135,26 @@ _MISSING_IMAGE_MARKERS = (
 )
 
 
-def _up_failure(error: ClientError, version: str, *, explicit: bool) -> ClientError:
+def _up_failure(
+    error: ClientError, version: str, *, explicit: bool, asr: bool = False
+) -> ClientError:
     """Explain a failed `up`, naming the image tag when that is the cause."""
 
     message = str(error)
     if not any(marker in message.lower() for marker in _MISSING_IMAGE_MARKERS):
         return error
     chosen = "--engine-version" if explicit else "this CLI's version"
+    if asr:
+        # The -asr ingestion variant exists only for releases published after
+        # #430, so name the exact tag and the way back to the default image.
+        return ClientError(
+            f"No ASR engine image published for version {version} "
+            f"(ingestion-svc:{version}-asr, taken from {chosen}). "
+            "Pick a release that ships it with `inherent up --asr --engine-version <version>`, "
+            "or drop --asr to use the default image.\n\n"
+            f"{message}",
+            exit_code=1,
+        )
     return ClientError(
         f"No engine images published for version {version} (taken from {chosen}). "
         f"Pick a published release with `inherent up --engine-version <version>`.\n\n"
@@ -172,6 +185,14 @@ def up(
             "--force", help="Start anyway when --engine-version has a different major version."
         ),
     ] = False,
+    asr: Annotated[
+        bool,
+        typer.Option(
+            "--asr",
+            help="Use the ingestion image with speech-to-text for mp3/wav/m4a "
+            "(larger download; Whisper weights fetched on first audio upload).",
+        ),
+    ] = False,
 ) -> None:
     """Pull images, start the stack, seed a workspace, and save config."""
 
@@ -184,7 +205,11 @@ def up(
             "Pass --force to start it anyway.",
             exit_code=2,
         )
-    child_env = {"INHERENT_VERSION": version}
+    # INHERENT_ASR drives `${INHERENT_ASR:+-asr}` in the release compose file
+    # (#430): non-empty selects ingestion-svc:<version>-asr. Always set it, to
+    # "" when the flag is off, so a stray INHERENT_ASR in the caller's shell
+    # cannot switch images behind the flag's back.
+    child_env = {"INHERENT_VERSION": version, "INHERENT_ASR": "1" if asr else ""}
     if registry:
         child_env["INHERENT_REGISTRY"] = registry
 
@@ -195,7 +220,7 @@ def up(
         else:
             run_compose(["up"], env_file=env_path, env=child_env, capture=False)
     except ClientError as error:
-        raise _up_failure(error, version, explicit=engine_version is not None) from error
+        raise _up_failure(error, version, explicit=engine_version is not None, asr=asr) from error
 
     api_key = values["INHERENT_API_KEY"]
     workspace_id = values["INHERENT_WORKSPACE_ID"]

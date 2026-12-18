@@ -9,7 +9,8 @@ name: Publish images and Python packages
 #   1. A release candidate is cut by pushing a version tag, e.g.
 #        git tag v0.4.0-rc1 && git push origin v0.4.0-rc1   (candidate)
 #        git tag v0.4.0     && git push origin v0.4.0        (final)
-#   2. The `build` job validates BOTH images build (multi-arch, no push).
+#   2. The `build` job validates every image builds (multi-arch, no push),
+#      including the ingestion-svc `-asr` variant (#430).
 #   3. The `publish` job is gated on the `release-publish` Environment, which
 #      must be configured in repo Settings → Environments with "Required
 #      reviewers". GitHub pauses the job until a human approves — nothing is
@@ -180,20 +181,33 @@ jobs:
           repository-url: ${{ (github.ref_type == 'tag' && !contains(github.ref_name, '-')) && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
           skip-existing: true
 
-  # Stage 1 — build both images (multi-arch) WITHOUT pushing, so reviewers are
+  # Stage 1 — build every image (multi-arch) WITHOUT pushing, so reviewers are
   # only asked to approve a release that actually builds. The gha cache is
   # populated here and reused by the publish stage for a fast second build.
   build:
-    name: build ${{ matrix.image }}
+    name: build ${{ matrix.image }}${{ matrix.suffix }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        # `suffix` and `build-args` are empty except on the ASR row (#430):
+        # the same ingestion Dockerfile with WITH_ASR=1 (adds faster-whisper),
+        # published as ingestion-svc:<tag>-asr. Release installs select it
+        # with INHERENT_ASR=1 / `inherent up --asr`; the default image stays
+        # OCR-only and small.
         include:
           - image: ingestion-svc
+            suffix: ""
             dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: ""
+          - image: ingestion-svc
+            suffix: "-asr"
+            dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: WITH_ASR=1
           - image: public-api-svc
+            suffix: ""
             dockerfile: services/inh-public-api-svc/Dockerfile
+            build-args: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -213,25 +227,42 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: ${{ matrix.build-args }}
+          # One gha cache scope per matrix row: rows sharing the default
+          # scope overwrite each other's cache index, so the publish stage
+          # below would rebuild from cold.
+          cache-from: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}${{ matrix.suffix }}
 
   # Stage 2 — push to GHCR. Gated on the `release-publish` Environment: with
   # required reviewers configured, this job waits for human approval before it
   # runs, so the push cannot happen unattended.
   publish:
-    name: publish ${{ matrix.image }}
+    name: publish ${{ matrix.image }}${{ matrix.suffix }}
     needs: build
     runs-on: ubuntu-latest
     environment: release-publish
     strategy:
       fail-fast: false
       matrix:
+        # `suffix` and `build-args` are empty except on the ASR row (#430):
+        # the same ingestion Dockerfile with WITH_ASR=1 (adds faster-whisper),
+        # published as ingestion-svc:<tag>-asr. Release installs select it
+        # with INHERENT_ASR=1 / `inherent up --asr`; the default image stays
+        # OCR-only and small.
         include:
           - image: ingestion-svc
+            suffix: ""
             dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: ""
+          - image: ingestion-svc
+            suffix: "-asr"
+            dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: WITH_ASR=1
           - image: public-api-svc
+            suffix: ""
             dockerfile: services/inh-public-api-svc/Dockerfile
+            build-args: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -268,15 +299,18 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=ref,event=branch
             type=sha,prefix=sha-
+          # suffix= tags every variant consistently (0.9.0-asr, 0.9-asr,
+          # sha-<sha>-asr); empty for the default images.
           flavor: |
             latest=false
+            suffix=${{ matrix.suffix }}
 
       - name: Promote :latest on final releases only
         id: latest
         run: |
           ref="${GITHUB_REF_NAME}"
           if [[ "$ref" == v* && "$ref" != *-* ]]; then
-            echo "tags=ghcr.io/${{ steps.ns.outputs.owner }}/${{ matrix.image }}:latest" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/${{ steps.ns.outputs.owner }}/${{ matrix.image }}:latest${{ matrix.suffix }}" >> "$GITHUB_OUTPUT"
           else
             echo "tags=" >> "$GITHUB_OUTPUT"
           fi
@@ -299,5 +333,6 @@ jobs:
           # shows "No description provided" even though metadata-action
           # generated the values (#112).
           annotations: ${{ steps.meta.outputs.annotations }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: ${{ matrix.build-args }}
+          cache-from: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}${{ matrix.suffix }}

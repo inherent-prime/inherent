@@ -154,6 +154,12 @@ ingestion image.
 docker compose -f docker-compose.yml -f docker-compose.asr.yml up --build -d
 ```
 
+**Enable (release images, #430):** `inherent up --asr`, or
+`INHERENT_ASR=1 docker compose -f docker-compose.release.yml up -d`. Both run
+the published `ingestion-svc:<version>-asr` image (built with `WITH_ASR=1`);
+the release compose file already passes the variables below and mounts
+`asr_hf_cache`.
+
 **Enable (host venv):** `uv sync --extra asr` in `inh-ingestion-svc`.
 
 Decode uses PyAV (pulled by `faster-whisper`); system `ffmpeg` is optional.
@@ -319,6 +325,7 @@ with whatever this same var tells the sidecar to load):
 | `POSTGRES_PASSWORD` | dev `postgres`; **release: required** | Postgres password (embedded into `DATABASE_URL`) | yes |
 | `WEAVIATE_API_KEY` | dev `local-dev-weaviate-key`; **release: required** | Configures Weaviate's accepted keys AND both clients | yes |
 | `INHERENT_REGISTRY` / `INHERENT_VERSION` | `ghcr.io/inherent-prime` / `latest` | Release-stack image source + tag | no |
+| `INHERENT_ASR` | unset | Any non-empty value (e.g. `1`) makes the release stack run `ingestion-svc:<version>-asr`, which transcribes audio (#430). Unset it to turn ASR off; `0` still turns it on. `inherent up --asr` sets it | no |
 
 ## Embedding provider & model-identity guard
 

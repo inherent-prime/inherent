@@ -308,7 +308,18 @@ Default Compose leaves audio extraction as a **placeholder**
 See **[Optional audio ASR](../reference/audio-asr.md)** for the full flow,
 why `docker-compose.asr.yml` exists, extraction behavior, and guardrails.
 
-### Enable with Compose overlay
+### Enable with published images (no checkout)
+
+```bash
+inherent up --asr
+# or, with the release compose file directly:
+INHERENT_ASR=1 docker compose -f docker-compose.release.yml up -d
+```
+
+Both pull `ingestion-svc:<version>-asr`, the release image built with
+`WITH_ASR=1` (#430). Releases before #430 do not publish it.
+
+### Enable with Compose overlay (source build)
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.asr.yml up --build -d

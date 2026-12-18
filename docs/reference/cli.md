@@ -61,6 +61,15 @@ and checks `GET /v1/whoami`. Service counts come from
 `inherent up --registry localhost/inherent --engine-version X.Y.Z` when
 testing locally tagged service images.
 
+`inherent up --asr` starts the ingestion image with speech-to-text
+(`ingestion-svc:<version>-asr`), so mp3/wav/m4a uploads are transcribed
+instead of stored as a placeholder. It sets `INHERENT_ASR=1` for compose.
+The image is larger, and the first audio upload downloads the Whisper weights
+(~148 MB for `base`) into the `asr_hf_cache` volume. The flag applies per
+run: `inherent up` without it switches back to the default image. If the
+chosen version has no `-asr` image, `up` names the missing tag. See
+[Optional audio ASR](audio-asr.md).
+
 ## Documents, chunks, search
 
 These commands work against a remote deployment with only env vars set.

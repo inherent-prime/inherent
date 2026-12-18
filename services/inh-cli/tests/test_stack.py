@@ -314,3 +314,64 @@ def test_up_does_not_rewrite_unrelated_compose_failures(inherent_home, runner, m
     assert result.exit_code == 1
     assert "port is already allocated" in result.output
     assert "No engine images published" not in result.output
+
+
+def _capture_up_env(monkeypatch) -> dict:
+    """Stub docker + whoami for `up` and return the env compose would get."""
+
+    seen: dict = {}
+
+    def fake_run(args, **kwargs):
+        seen["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(["docker"], 0, stdout="", stderr="")
+
+    monkeypatch.setattr("inh_cli.stack.preflight_docker", lambda: None)
+    monkeypatch.setattr("inh_cli.stack.run_compose", fake_run)
+    monkeypatch.setattr("inh_cli.stack.compose_ps", lambda **_: PS_PAYLOAD)
+    monkeypatch.setattr(
+        client_mod,
+        "_transport",
+        httpx.MockTransport(lambda req: httpx.Response(200, json={}, request=req)),
+    )
+    return seen
+
+
+def test_up_asr_selects_the_asr_ingestion_image(inherent_home, runner, monkeypatch) -> None:
+    """#430: `--asr` sets INHERENT_ASR, which the release compose file turns
+    into the ingestion-svc:<version>-asr tag."""
+
+    seen = _capture_up_env(monkeypatch)
+    result = runner.invoke(app, ["up", "--asr", "--engine-version", "0.9.0"])
+    assert result.exit_code == 0, result.output
+    assert seen["env"]["INHERENT_ASR"] == "1"
+    assert seen["env"]["INHERENT_VERSION"] == "0.9.0"
+
+
+def test_up_without_asr_forces_the_default_image(inherent_home, runner, monkeypatch) -> None:
+    """#430: the flag is the single source of truth. An INHERENT_ASR left in
+    the caller's shell must not silently pull the larger ASR image."""
+
+    monkeypatch.setenv("INHERENT_ASR", "1")
+    seen = _capture_up_env(monkeypatch)
+    result = runner.invoke(app, ["up"])
+    assert result.exit_code == 0, result.output
+    assert seen["env"]["INHERENT_ASR"] == ""
+
+
+def test_up_asr_names_the_asr_tag_when_the_image_is_missing(
+    inherent_home, runner, monkeypatch
+) -> None:
+    """#430: an engine release without the -asr variant must say which tag
+    was missing, not the plain version."""
+
+    def fail(*_a, **_k):
+        raise client_mod.ClientError(
+            "ingestion-svc Error manifest unknown: manifest unknown", exit_code=1
+        )
+
+    monkeypatch.setattr("inh_cli.stack.preflight_docker", lambda: None)
+    monkeypatch.setattr("inh_cli.stack.run_compose", fail)
+    result = runner.invoke(app, ["up", "--asr", "--engine-version", "0.9.0"])
+    assert result.exit_code == 1
+    assert "0.9.0-asr" in result.output
+    assert "--asr" in result.output
