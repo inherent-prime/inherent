@@ -277,10 +277,22 @@ async def intake_document(
         # 'failed'), return it as-is without re-uploading, resetting the row, or
         # re-enqueuing. Filename dedup and edited-content re-uploads (#60) have a
         # DIFFERENT content_hash, so they still fall through and re-index.
+        #
+        # Exception (#198): a chunking_strategy override that differs from the
+        # stored one must NOT be swallowed ("success" while chunks stay as
+        # before). We fall through and reindex the same document_id so the
+        # override applies; an identical override, or none, keeps the shortcut.
         if dedup_reason == "content_hash":
             existing = await database.get_document(document_id, workspace_id)
-            if existing is not None and existing.status != "failed":
-                upload_fields = await database.get_document_upload_fields(document_id, workspace_id)
+            upload_fields = (
+                await database.get_document_upload_fields(document_id, workspace_id)
+                if existing is not None
+                else None
+            )
+            override_changed = chunking_strategy is not None and chunking_strategy != (
+                (upload_fields or {}).get("chunking_strategy")
+            )
+            if existing is not None and existing.status != "failed" and not override_changed:
                 logger.info(
                     "Identical content already ingested; skipping redundant re-index",
                     document_id=document_id,
@@ -342,6 +354,7 @@ async def intake_document(
             storage_bucket=storage._bucket,
             storage_url=storage_url,
             content_hash=content_hash,
+            chunking_strategy=chunking_strategy,
         )
     except Exception as exc:
         logger.error(

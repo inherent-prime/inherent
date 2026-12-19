@@ -361,6 +361,7 @@ async def refresh_document(
             storage_path=fields["storage_path"],
             storage_bucket=fields.get("storage_bucket"),
             storage_url=fields.get("storage_url"),
+            chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
         )
     except Exception as exc:
         logger.error(
@@ -388,6 +389,7 @@ async def refresh_document(
         "storage_path": fields["storage_path"],
         "storage_bucket": fields.get("storage_bucket"),
         "storage_url": fields.get("storage_url"),
+        "chunking_strategy": fields.get("chunking_strategy"),
         "timestamp": now_iso,
         "contract_version": "1.0.0",
         # Trace id of THIS refresh request (#411), not the original upload's.

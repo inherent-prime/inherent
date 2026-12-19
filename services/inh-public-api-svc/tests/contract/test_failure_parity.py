@@ -158,6 +158,26 @@ class TestRefreshMqDownParity:
         # ...and the caller must see a real error, not a success summary.
         assert "Error" in result[0].text
 
+    async def test_mcp_refresh_keeps_chunking_override(self):
+        """#198: MCP refresh replays the stored override like REST refresh."""
+        db = _mock_db()
+        db.get_document_upload_fields = AsyncMock(
+            return_value={**_upload_fields(), "chunking_strategy": "tokens"}
+        )
+        mq = AsyncMock()
+        mq.publish = AsyncMock(return_value="1-0")
+
+        with patch("src.services.mq.get_mq_service", new=AsyncMock(return_value=mq)):
+            await _call_mcp_tool(
+                "refresh_stale_source",
+                {"api_key": "ink_k", "document_id": "doc-1"},
+                db,
+            )
+
+        assert mq.publish.await_args.args[1]["chunking_strategy"] == "tokens"
+        kwargs = db.create_or_reset_pending_document.await_args.kwargs
+        assert kwargs["chunking_strategy"] == "tokens"
+
     async def test_mcp_refresh_mq_down_never_reports_success(self):
         """Even before #98 is fixed, an MQ outage must not read as success —
         this half of the contract already holds (the dispatcher catch-all

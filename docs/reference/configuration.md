@@ -258,10 +258,12 @@ fires for a content type outside `FILE_TYPE_REGISTRY`:
    the MCP `upload_document` tool, or ingestion's `POST /ingest`. It travels
    on the `document.uploaded` event to
    `DocumentIngestionInput.chunking_strategy`. Wins outright; format-aware
-   dispatch below never runs (#198). Limits: re-uploading identical content
-   returns the existing document without re-chunking, and
-   `POST /v1/documents/{id}/refresh` does not keep the override (it is not
-   stored on the document row).
+   dispatch below never runs (#198). The override is stored on the document row
+   (`processed_documents.chunking_strategy`, migration 026; NULL = format
+   default), so `POST /v1/documents/{id}/refresh` and the MCP
+   `refresh_stale_source` keep it. Re-uploading identical content with a
+   different override reindexes the same document so the override applies;
+   the same override, or none, still returns the existing document.
 2. **Registry `chunking_hint`** — looked up from the document's content type
    against [`FILE_TYPE_REGISTRY`](file-types.md) (`prose` / `tabular` /
    `structured` / `media`). Maps to one of three shape-aware strategies:

@@ -686,6 +686,52 @@ class TestIntakeDocumentDedup:
         mock_mq.publish.assert_not_awaited()
         mock_storage.upload_file.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        "stored,requested,reindexes",
+        [
+            (None, "tokens", True),  # override added to a default-chunked doc
+            ("sentences", "tokens", True),  # override changed
+            ("tokens", "tokens", False),  # same override: still dedups
+            ("tokens", None, False),  # no override: still dedups
+            (None, None, False),  # legacy NULL row: unchanged behavior
+        ],
+    )
+    async def test_content_hash_match_chunking_override(
+        self, mock_db, mock_storage, mock_mq, stored, requested, reindexes
+    ):
+        """#198: a changed override must reindex the same document, not be dropped."""
+        existing_id = "already-ingested-id"
+        mock_db.get_document_id_by_content_hash = AsyncMock(return_value=existing_id)
+        mock_db.get_document = AsyncMock(
+            return_value=SimpleNamespace(
+                status="processed", name="a.txt", mime_type="text/plain", size_bytes=8
+            )
+        )
+        mock_db.get_document_upload_fields = AsyncMock(
+            return_value={"storage_url": "s3://b/a.txt", "chunking_strategy": stored}
+        )
+
+        p1, p2 = _patches(mock_storage, mock_mq)
+        with p1, p2:
+            result = await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=b"verbatim",
+                filename="a.txt",
+                content_type="text/plain",
+                chunking_strategy=requested,
+            )
+
+        assert result.document_id == existing_id
+        if reindexes:
+            kwargs = mock_db.create_or_reset_pending_document.await_args.kwargs
+            assert kwargs["chunking_strategy"] == requested
+            assert mock_mq.publish.await_args.args[1]["chunking_strategy"] == requested
+        else:
+            mock_db.create_or_reset_pending_document.assert_not_awaited()
+            mock_mq.publish.assert_not_awaited()
+
     async def test_content_hash_match_failed_doc_reindexes(self, mock_db, mock_storage, mock_mq):
         """A content match on a 'failed' document must still re-index to recover."""
         existing_id = "failed-doc-id"

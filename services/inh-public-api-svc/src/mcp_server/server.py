@@ -1101,6 +1101,7 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         storage_path=fields["storage_path"],
         storage_bucket=fields.get("storage_bucket"),
         storage_url=fields.get("storage_url"),
+        chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
     )
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1118,6 +1119,7 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         "storage_path": fields["storage_path"],
         "storage_bucket": fields.get("storage_bucket"),
         "storage_url": fields.get("storage_url"),
+        "chunking_strategy": fields.get("chunking_strategy"),
         "timestamp": now_iso,
         "contract_version": "1.0.0",
         # Trace id of THIS refresh request, as on REST refresh (#411).
