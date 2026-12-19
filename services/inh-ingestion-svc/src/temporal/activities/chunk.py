@@ -408,6 +408,8 @@ def _chunk_by_size(text: str, document_id: str, max_size: int, overlap: int) -> 
             )
             chunk_index += 1
 
+        if end >= len(text):
+            break  # a further overlapped window would be redundant
         # Move to next chunk with overlap
         start = end - overlap if end - overlap > start else end
 
@@ -421,6 +423,8 @@ def _split_oversized(piece: str, start: int, max_size: int) -> list[tuple[str, i
     line) it hard-splits at `max_size`. Returns (text, start, end) with offsets
     exact against the source; text that already fits is returned unchanged.
     """
+    if max_size <= 0:
+        raise ValueError(f"max_size must be positive, got {max_size}")
     if len(piece) <= max_size:
         return [(piece, start, start + len(piece))]
     out: list[tuple[str, int, int]] = []
@@ -454,6 +458,8 @@ def _chunk_by_sentences(
     and last sentence spans rather than accumulated join-length guesses. The
     source span is preserved even with overlap or non-single-space separators.
     """
+    if max_size <= 0:
+        raise ValueError(f"max_size must be positive, got {max_size}")
     sentences = re.split(r"(?<=[.!?])\s+", text)
 
     # Precompute each sentence's (start, end) in the source by scanning forward.
@@ -1145,6 +1151,10 @@ def _chunk_prose(
 
     header_block = _bound_header_block(header_block)
     reserved = len(header_block) + 2  # +2 for the "\n\n" separator
+    # Header-only documents and headers leaving a sliver of budget for the body
+    # (one chunk per few characters) use plain sentence chunking over the full text (#227).
+    if not text[header_end:].strip() or max_size - reserved < max_size // 8:
+        return _chunk_by_sentences(text, document_id, max_size, overlap)
     # If the header alone would consume the whole budget (a pathological
     # tiny max_size, or a very long multi-line header), fall back to plain
     # sentence chunking rather than starving the body down to near-nothing.
