@@ -1719,3 +1719,15 @@ class TestTextContentCheckWide:
             b"Content-Transfer-Encoding: binary\r\n\r\n" + b"\x00\x01\x02" * 200 + b"\r\n--XX--\r\n"
         )
         assert sniff_content_type(eml, "message/rfc822").key == "eml"
+
+
+class TestTextContentCheckRound2:
+    @pytest.mark.parametrize("data", [b"\xff\xfeA\x00B", b"\xff\xfe\x00\x00\xff"])
+    def test_truncated_wide_whole_content_rejected(self, data):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(data, "text/plain")
+
+    @pytest.mark.parametrize("enc", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    @pytest.mark.parametrize("text", ["0", '{"k":"日本語"}', '"日本語テキスト"'])
+    def test_bomless_wide_json_short_or_cjk_accepted(self, text, enc):
+        assert sniff_content_type(text.encode(enc), "application/json").key == "json"

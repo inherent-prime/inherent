@@ -489,7 +489,9 @@ def test_upload_event_unwraps_avro_chunking_strategy() -> None:
     assert DocumentUploadMessage(**event).chunking_strategy == "tokens"
 
 
-@pytest.mark.parametrize("bad", [["tokens"], {"string": 42}, {"other": "tokens"}, 5])
+@pytest.mark.parametrize(
+    "bad", [["tokens"], {"string": None}, {"string": 42}, {"other": "tokens"}, 5]
+)
 def test_upload_event_rejects_malformed_chunking_strategy(bad: object) -> None:
     event = _canonical_upload_event()
     event["chunking_strategy"] = bad
