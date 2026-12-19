@@ -303,6 +303,28 @@ async def _workspace_ids_for_quota(key_info: APIKeyInfo) -> list[str]:
     return await get_authorized_workspace_ids(key_info, database)
 
 
+async def _creates_new_document(key_info: APIKeyInfo, arguments: dict) -> bool:
+    """Whether a ``remember`` call would create a NEW conversation document (#308).
+
+    No ``conversation_id`` always does. With one, the conversation exists only
+    once its first flush has written a row, so this looks it up in the target
+    workspace (explicit ``workspace_id``, else the key's single workspace). A
+    conversation whose first turn is still buffered reads as new, and an
+    unresolvable workspace counts as new (conservative: never bypass the cap).
+    """
+    conversation_id = (arguments or {}).get("conversation_id")
+    if not conversation_id:
+        return True
+    workspace_id = arguments.get("workspace_id")
+    database = await get_database()
+    if not workspace_id:
+        ids = await get_authorized_workspace_ids(key_info, database)
+        if len(ids) != 1:
+            return True
+        workspace_id = ids[0]
+    return await database.get_conversation(workspace_id, conversation_id) is None
+
+
 async def _resolve_profile_tools_safe(key_info: APIKeyInfo) -> dict[str, ToolDef]:
     """``tool_profiles.resolve_profile_tools``, fail-open on ANY error
     (inherent#392) -- one function, used by ``list_tools`` and BOTH
@@ -499,6 +521,7 @@ def create_http_mcp_server() -> Server:
             name,
             tool.permission,
             workspace_ids_for_max_documents=lambda: _workspace_ids_for_quota(key_info),
+            creates_new_document=lambda: _creates_new_document(key_info, arguments),
         )
         if denial is not None:
             publish_usage_event(principal, name, allowed=False)
@@ -659,6 +682,9 @@ async def _call_tool_oauth(name: str, arguments: dict, principal: Principal) -> 
         tool.permission,
         workspace_ids_for_max_documents=(
             (lambda: _workspace_ids_for_quota(key_info)) if key_info is not None else None
+        ),
+        creates_new_document=(
+            (lambda: _creates_new_document(key_info, arguments)) if key_info is not None else None
         ),
     )
     if denial is not None:

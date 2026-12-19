@@ -203,3 +203,36 @@ async def test_mq_failure_is_a_retryable_tool_error():
     assert result.isError is True
     assert result.structuredContent["error_class"] != "internal_error"
     assert "retry" in result.content[0].text.lower()
+
+
+async def test_overlong_conversation_id_is_rejected_before_publish():
+    """`conv-<ws>-<id>` must fit processed_documents.document_id VARCHAR(100) (#308)."""
+    with _patches() as mq:
+        result = await _remember({"text": "x", "conversation_id": "c" * 120})
+
+    assert result.isError is True
+    assert "too long" in result.content[0].text
+    mq.publish.assert_not_called()
+
+
+async def test_conversation_id_at_the_limit_is_accepted():
+    ext = "c" * (100 - len("conv-ws-1-"))
+    with _patches() as mq:
+        result = await _remember({"text": "x", "conversation_id": ext})
+
+    assert result.isError is False
+    mq.publish.assert_awaited_once()
+
+
+async def test_remember_counts_toward_max_documents_only_for_new_conversations():
+    from src.mcp_server.http_transport import _creates_new_document
+
+    db = AsyncMock()
+    db.get_user_workspace_ids = AsyncMock(return_value=["ws-1"])
+    db.get_read_only_workspace_ids_in_mongo = AsyncMock(return_value=[])
+    db.get_workspace_owners_in_mongo = AsyncMock(return_value={})
+    db.get_conversation = AsyncMock(side_effect=[{"turn_count": 2}, None])
+    with patch("src.mcp_server.http_transport.get_database", AsyncMock(return_value=db)):
+        assert await _creates_new_document(_key(), {"text": "x"}) is True
+        assert await _creates_new_document(_key(), {"conversation_id": "c1"}) is False
+        assert await _creates_new_document(_key(), {"conversation_id": "c2"}) is True

@@ -206,3 +206,22 @@ def test_delete_topic_setting_defaults_and_env_name():
     field = Settings.model_fields["mq_topic_document_deleted"]
     assert field.default == TOPIC
     assert field.alias == "MQ_DELETE_TOPIC"
+
+
+class TestPublishTimeout:
+    async def test_stalled_publisher_times_out_and_counts_failure(self):
+        import asyncio
+
+        async def never(*_a, **_k):
+            await asyncio.Event().wait()
+
+        mq = AsyncMock()
+        mq.publish = never
+        before = _failures()
+        p1, p2, p3 = _services(mq)
+        with p1, p2, p3, patch.object(settings, "mq_publish_timeout_seconds", 0.05):
+            outcome = await asyncio.wait_for(delete_document_everywhere(_db(), "doc-1", WS), 5)
+
+        assert outcome.found is True
+        assert outcome.event_published is False
+        assert _failures() == before + 1

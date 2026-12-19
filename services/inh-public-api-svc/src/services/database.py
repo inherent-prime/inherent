@@ -818,10 +818,13 @@ class DatabaseService:
                     SELECT document_id, chunk_count, size_bytes
                     FROM processed_documents
                     WHERE document_id = :document_id AND workspace_id = :workspace_id
+                    FOR UPDATE
                 """
                 ),
                 {"document_id": document_id, "workspace_id": workspace_id},
             )
+            # FOR UPDATE makes a concurrent delete wait here, then re-read an
+            # absent row: exactly one transaction wins (#406).
             row = result.fetchone()
             if not row:
                 return None
@@ -833,7 +836,7 @@ class DatabaseService:
                 text("DELETE FROM document_chunks WHERE document_id = :document_id"),
                 {"document_id": document_id},
             )
-            await session.execute(
+            removed = await session.execute(
                 text(
                     """
                     DELETE FROM processed_documents
@@ -842,6 +845,11 @@ class DatabaseService:
                 ),
                 {"document_id": document_id, "workspace_id": workspace_id},
             )
+            if removed.rowcount != 1:
+                # Defence in depth: never decrement counters for a row this
+                # transaction did not remove.
+                await session.rollback()
+                return None
             # Keep the workspace counters truthful (ingestion incremented them);
             # clamp at zero so a drifted counter can't go negative.
             await session.execute(

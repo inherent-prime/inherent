@@ -126,13 +126,14 @@ from sqlalchemy import text
 from src.api.v1.whoami import build_whoami
 from src.config.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from src.config.settings import settings
-from src.core.exceptions import ServiceUnavailableError
+from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.mcp_server.audit import (
     audit_denied,
     dispatch_and_audit,
     record_returned_chunk_ids,
     record_workspace_ids,
 )
+from src.middleware.request_context import current_correlation_id
 from src.models.api_key import APIKeyInfo
 from src.models.conversation import ConversationTurnIn
 from src.models.document import (
@@ -274,6 +275,11 @@ _WRITE_ADDITIVE = ToolAnnotations(
 # Removes or overwrites stored data; repeating it has no further effect.
 _DESTRUCTIVE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
+)
+# Overwrites stored data and each call re-runs the work (refresh re-chunks the
+# document, discarding manual chunk edits), so a retry is not a no-op (#308).
+_DESTRUCTIVE_NON_IDEMPOTENT = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
 )
 
 
@@ -1114,6 +1120,8 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         "storage_url": fields.get("storage_url"),
         "timestamp": now_iso,
         "contract_version": "1.0.0",
+        # Trace id of THIS refresh request, as on REST refresh (#411).
+        "correlation_id": current_correlation_id(),
     }
 
     mq = await get_mq_service()
@@ -1874,6 +1882,8 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
             external_id=conversation_id,
             turns=[turn],
         )
+    except BadRequestError as exc:
+        return [TextContent(type="text", text=f"Error: memory not saved: {exc.detail}")]
     except ServiceUnavailableError as exc:
         # intake_turns' own message already says a retry is safe.
         return [TextContent(type="text", text=f"Error: memory not saved: {exc.detail}")]
@@ -2093,7 +2103,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_refresh_stale_source,
-        annotations=_WRITE_IDEMPOTENT,
+        annotations=_DESTRUCTIVE_NON_IDEMPOTENT,
     ),
     "report_feedback": ToolDef(
         description="ALWAYS call this after using search results: report whether the "
@@ -2332,7 +2342,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_upload_document,
-        annotations=_WRITE_IDEMPOTENT,
+        annotations=_DESTRUCTIVE,
     ),
     "list_workspaces": ToolDef(
         description="List the caller's authorized workspaces with their metadata "

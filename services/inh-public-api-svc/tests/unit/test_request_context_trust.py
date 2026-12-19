@@ -94,3 +94,26 @@ def test_settings_reject_invalid_proxy_entry():
 
     with pytest.raises(ValidationError):
         Settings.model_validate({"trusted_proxies": "10.0.0.1,not-an-ip"})
+
+
+# --- right-to-left X-Forwarded-For walk (#336) -----------------------------
+
+
+def _xff(peer: str, header: str, entries: list[str]):
+    req = _req(peer, {"X-Forwarded-For": header})
+    with patch("src.middleware.request_context.settings") as s:
+        s.trusted_proxies = entries
+        return _get_client_ip(req)
+
+
+def test_appending_ingress_ignores_client_forged_leftmost():
+    # client forged 192.0.2.5; ingress appended the real peer 203.0.113.9
+    assert _xff("10.0.0.1", "192.0.2.5, 203.0.113.9", ["10.0.0.0/8"]) == "203.0.113.9"
+
+
+def test_trusted_hops_in_chain_are_skipped():
+    assert _xff("10.0.0.1", "192.0.2.5, 203.0.113.9, 10.0.0.7", ["10.0.0.0/8"]) == "203.0.113.9"
+
+
+def test_malformed_entry_falls_back_to_peer():
+    assert _xff("10.0.0.1", "1.2.3.4, garbage", ["10.0.0.0/8"]) == "10.0.0.1"

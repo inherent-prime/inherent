@@ -152,8 +152,18 @@ def _get_client_ip(request: Request) -> str | None:
     if peer and _is_trusted_proxy(peer, settings.trusted_proxies):
         forwarded_for = request.headers.get("X-Forwarded-For")
         if forwarded_for:
-            # Client-closest untrusted IP is the first entry.
-            return forwarded_for.split(",")[0].strip()
+            # Walk right-to-left: the leftmost entries are client-controlled,
+            # so the real client is the first entry not added by a trusted
+            # proxy (#336). A malformed entry means the chain is unreliable.
+            for entry in reversed(forwarded_for.split(",")):
+                candidate = entry.strip()
+                try:
+                    ipaddress.ip_address(candidate)
+                except ValueError:
+                    return peer
+                if not _is_trusted_proxy(candidate, settings.trusted_proxies):
+                    return candidate
+            return peer
         real_ip = request.headers.get("X-Real-IP")
         if real_ip:
             return real_ip

@@ -76,10 +76,12 @@ Four limits, all optional (absent = unlimited):
 | `calls_per_minute` | Burst ceiling | every tool call |
 | `calls_per_month` | Total tool calls | every tool call |
 | `writes_per_day` | Calls to `permission: "write"` tools | write tools only |
-| `max_documents` | Existing-document cap | `upload_document` only |
+| `max_documents` | Existing-document cap | `upload_document`, and `remember` when it starts a new conversation |
 
-`max_documents` is deliberately checked only against `upload_document` —
-the one tool that can increase a workspace's document count — never
+`max_documents` is deliberately checked only against the tools that can
+increase a workspace's document count — `upload_document`, and `remember`
+when it creates a new conversation (no `conversation_id`, or one with no
+stored conversation yet; appending to an existing one is not counted) — never
 against `delete_document` or `refresh_stale_source`. Both of those also
 carry `permission: "write"` (so `writes_per_day` still counts them), but
 blocking `delete_document` at the cap would trap a caller with no way back
@@ -373,9 +375,10 @@ Clients use them to decide which calls need a confirmation. All tools set
 | Kind | Hints | Tools |
 | --- | --- | --- |
 | Read-only | `readOnlyHint: true` | `search_documents`, `search_memory`, `get_citations`, `list_documents`, `get_document`, `list_chunks`, `get_document_context`, `explain_lineage`, `verify_claim`, `get_retrieval_health`, `list_workspaces`, `whoami`, vertical-pack profile tools |
-| Write, idempotent | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` | `remember`, `upload_document`, `refresh_stale_source`, `report_feedback` |
+| Write, idempotent | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` | `remember`, `report_feedback` |
 | Write, additive | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false` | `create_chunk`, `create_workspace` |
-| Destructive | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` | `delete_document`, `delete_chunk`, `edit_chunk` |
+| Destructive | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` | `delete_document`, `delete_chunk`, `edit_chunk`, `upload_document` (filename dedup replaces content) |
+| Destructive, not idempotent | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` | `refresh_stale_source` (replaces chunks, discarding manual edits) |
 
 `ToolDef.annotations` has no default, and
 `tests/contract/test_mcp_tool_annotations.py` pins every tool's hints, so a
