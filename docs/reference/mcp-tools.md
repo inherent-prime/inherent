@@ -76,10 +76,12 @@ Four limits, all optional (absent = unlimited):
 | `calls_per_minute` | Burst ceiling | every tool call |
 | `calls_per_month` | Total tool calls | every tool call |
 | `writes_per_day` | Calls to `permission: "write"` tools | write tools only |
-| `max_documents` | Existing-document cap | `upload_document` only |
+| `max_documents` | Existing-document cap | `upload_document`, and `remember` when it starts a new conversation |
 
-`max_documents` is deliberately checked only against `upload_document` —
-the one tool that can increase a workspace's document count — never
+`max_documents` is deliberately checked only against the tools that can
+increase a workspace's document count — `upload_document`, and `remember`
+when it creates a new conversation (no `conversation_id`, or one with no
+stored conversation yet; appending to an existing one is not counted) — never
 against `delete_document` or `refresh_stale_source`. Both of those also
 carry `permission: "write"` (so `writes_per_day` still counts them), but
 blocking `delete_document` at the cap would trap a caller with no way back

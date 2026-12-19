@@ -222,3 +222,17 @@ async def test_conversation_id_at_the_limit_is_accepted():
 
     assert result.isError is False
     mq.publish.assert_awaited_once()
+
+
+async def test_remember_counts_toward_max_documents_only_for_new_conversations():
+    from src.mcp_server.http_transport import _creates_new_document
+
+    db = AsyncMock()
+    db.get_user_workspace_ids = AsyncMock(return_value=["ws-1"])
+    db.get_read_only_workspace_ids_in_mongo = AsyncMock(return_value=[])
+    db.get_workspace_owners_in_mongo = AsyncMock(return_value={})
+    db.get_conversation = AsyncMock(side_effect=[{"turn_count": 2}, None])
+    with patch("src.mcp_server.http_transport.get_database", AsyncMock(return_value=db)):
+        assert await _creates_new_document(_key(), {"text": "x"}) is True
+        assert await _creates_new_document(_key(), {"conversation_id": "c1"}) is False
+        assert await _creates_new_document(_key(), {"conversation_id": "c2"}) is True
