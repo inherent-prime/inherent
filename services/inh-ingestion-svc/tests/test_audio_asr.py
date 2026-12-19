@@ -307,3 +307,34 @@ class TestRealWhisperTranscription:
         assert "transcription unavailable" not in text
         assert text.startswith("[t=00:00]")
         assert "country" in text.lower(), text
+
+
+class TestGenericMimeAudioClassification:
+    """application/octet-stream + audio extension routes like audio (#429)."""
+
+    def test_generic_mime_with_audio_filename_is_audio(self):
+        from datetime import timedelta
+
+        from src.temporal.workflows.document_ingestion import (
+            _extract_timeout_for_content_type,
+            _is_audio_content_type,
+        )
+
+        assert _is_audio_content_type("application/octet-stream", "meeting.mp3")
+        assert _extract_timeout_for_content_type(
+            "application/octet-stream", "meeting.mp3"
+        ) == timedelta(minutes=60)
+
+    def test_generic_mime_with_non_audio_filename_is_not_audio(self):
+        from datetime import timedelta
+
+        from src.temporal.workflows.document_ingestion import (
+            _extract_timeout_for_content_type,
+            _is_audio_content_type,
+        )
+
+        assert not _is_audio_content_type("application/octet-stream", "report.pdf")
+        assert not _is_audio_content_type("application/octet-stream", "")
+        assert _extract_timeout_for_content_type(
+            "application/octet-stream", "report.pdf"
+        ) == timedelta(minutes=5)
