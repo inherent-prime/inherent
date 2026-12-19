@@ -220,6 +220,10 @@ class DocumentIngestionWorkflow:
             "storage_bucket": input.storage_bucket,
             "storage_url": input.storage_url,
             "timestamp": input.timestamp,
+            # A retry must keep the per-document chunking override (#198) and
+            # the producer trace id (#411), or it silently changes behaviour.
+            "chunking_strategy": input.chunking_strategy,
+            "correlation_id": input.correlation_id,
         }
 
     async def _record_dead_letter_best_effort(
