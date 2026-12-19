@@ -20,6 +20,7 @@ never drift. Deletion spans three stores, in a deliberate order:
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
@@ -77,9 +78,14 @@ async def _publish_document_deleted(
         # Trace id of the delete request (#411).
         correlation_id=current_correlation_id(),
     )
-    try:
+
+    async def _connect_and_publish() -> None:
         mq = await get_mq_service()
         await mq.publish(topic, message.model_dump())
+
+    try:
+        # Bounded: the delete is already committed and must not hang on Redis.
+        await asyncio.wait_for(_connect_and_publish(), settings.mq_publish_timeout_seconds)
     except Exception as exc:
         # The document is gone, but a downstream mirror will keep it until
         # something reconciles. Loud log + counter so that is visible.
@@ -88,7 +94,7 @@ async def _publish_document_deleted(
             document_id=document_id,
             workspace_id=workspace_id,
             topic=topic,
-            error=str(exc),
+            error=str(exc) or type(exc).__name__,
         )
         document_event_publish_failed_total.labels(event_type="document.deleted").inc()
         return False

@@ -247,6 +247,16 @@ class Settings(BaseSettings):
         description="MQ topic for document-deletion events (#406); empty disables them",
     )
 
+    mq_publish_timeout_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        alias="MQ_DELETE_PUBLISH_TIMEOUT_SECONDS",
+        description=(
+            "Upper bound for connecting and publishing the best-effort "
+            "document.deleted event, so a stalled Redis cannot hang a committed delete (#406)"
+        ),
+    )
+
     # Redis (optional - for distributed rate limiting)
     redis_url: str | None = Field(
         default=None,
