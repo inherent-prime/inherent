@@ -775,6 +775,9 @@ class DatabaseService:
         original ``document.uploaded`` MQ message carried. Returns ``None`` when
         the row does not exist (or is not in this workspace), so the caller can
         404 without leaking cross-workspace existence.
+
+        ``external_id`` (conversation documents, #306) is included so the
+        delete path can put it on the ``document.deleted`` event (#406).
         """
         async with self.session() as session:
             result = await session.execute(
@@ -782,7 +785,8 @@ class DatabaseService:
                     """
                     SELECT document_id, workspace_id, user_id, uploaded_by,
                            filename, original_filename, content_type, size_bytes,
-                           storage_backend, storage_path, storage_bucket, storage_url
+                           storage_backend, storage_path, storage_bucket, storage_url,
+                           external_id
                     FROM processed_documents
                     WHERE document_id = :document_id AND workspace_id = :workspace_id
                 """

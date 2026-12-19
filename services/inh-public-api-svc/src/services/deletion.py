@@ -12,13 +12,24 @@ never drift. Deletion spans three stores, in a deliberate order:
 3. **S3 object bytes** — best-effort; a failure is logged but the delete has
    already succeeded from the caller's perspective (the bytes are unreachable
    through the API once 1–2 are done).
+4. **``document.deleted`` event** (#406) — best-effort, after 1–2 succeeded,
+   so downstream mirrors drop the document. A publish failure is logged and
+   counted (``document_event_publish_failed_total``) but never fails the
+   delete, which has already happened.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from inh_contracts.events import CONTRACT_VERSION, DocumentDeletedMessage
+
+from src.config import settings
+from src.middleware.request_context import current_correlation_id
+from src.services.metrics import document_event_publish_failed_total
+from src.services.mq import get_mq_service
 from src.services.search import get_search_service
 from src.services.storage import get_storage_service
 from src.utils import get_logger
@@ -37,6 +48,51 @@ class DeletionOutcome:
     vectors_deleted: int = 0
     chunks_deleted: int = 0
     storage_deleted: bool = False
+    # Whether the document.deleted event reached the MQ (#406). False when
+    # the topic is disabled or the publish failed; the delete stands either way.
+    event_published: bool = False
+
+
+async def _publish_document_deleted(
+    document_id: str, workspace_id: str, external_id: str | None
+) -> bool:
+    """Publish one ``document.deleted`` event; best-effort (#406).
+
+    Built through the shared ``DocumentDeletedMessage`` contract so the
+    payload is validated here, at the producer. Returns True when the event
+    was published, False when the topic is disabled or publishing failed.
+    Never raises: the delete this reports has already happened.
+    """
+    topic = settings.mq_topic_document_deleted
+    if not topic:
+        return False
+
+    message = DocumentDeletedMessage(
+        event_type="document.deleted",
+        document_id=document_id,
+        workspace_id=workspace_id,
+        external_id=external_id,
+        deleted_at=datetime.now(timezone.utc).isoformat(),
+        contract_version=CONTRACT_VERSION,
+        # Trace id of the delete request (#411).
+        correlation_id=current_correlation_id(),
+    )
+    try:
+        mq = await get_mq_service()
+        await mq.publish(topic, message.model_dump())
+    except Exception as exc:
+        # The document is gone, but a downstream mirror will keep it until
+        # something reconciles. Loud log + counter so that is visible.
+        logger.error(
+            "Failed to publish document.deleted event; downstream mirrors may be stale",
+            document_id=document_id,
+            workspace_id=workspace_id,
+            topic=topic,
+            error=str(exc),
+        )
+        document_event_publish_failed_total.labels(event_type="document.deleted").inc()
+        return False
+    return True
 
 
 async def delete_document_everywhere(
@@ -88,6 +144,12 @@ async def delete_document_everywhere(
                 error=str(exc),
             )
 
+    # 4. Tell downstream consumers (#406). Only reached when THIS call
+    # removed the row, so a lost race or a not-found never emits an event.
+    event_published = await _publish_document_deleted(
+        document_id, workspace_id, fields.get("external_id")
+    )
+
     logger.info(
         "Document deleted",
         document_id=document_id,
@@ -95,10 +157,12 @@ async def delete_document_everywhere(
         vectors_deleted=vectors_deleted,
         chunks_deleted=deleted["chunk_count"],
         storage_deleted=storage_deleted,
+        event_published=event_published,
     )
     return DeletionOutcome(
         found=True,
         vectors_deleted=vectors_deleted,
         chunks_deleted=deleted["chunk_count"],
         storage_deleted=storage_deleted,
+        event_published=event_published,
     )

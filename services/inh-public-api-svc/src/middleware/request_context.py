@@ -67,6 +67,16 @@ def get_request_context() -> RequestContext | None:
     return _request_context.get()
 
 
+def current_correlation_id() -> str | None:
+    """The current request's correlation id, or None outside a request (#411).
+
+    Event producers copy this onto every MQ message so the consuming service
+    can bind the same id into its logs. Already sanitized by the middleware.
+    """
+    ctx = get_request_context()
+    return ctx.correlation_id if ctx else None
+
+
 def set_request_context(context: RequestContext) -> None:
     """Set the current request context."""
     _request_context.set(context)

@@ -18,6 +18,7 @@ from typing import Literal
 import structlog
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from inh_contracts.events import ChunkingStrategy
 from inh_contracts.source_url import sanitize_source_url
 from pydantic import BaseModel, Field
 from temporalio.client import Client, WorkflowFailureError
@@ -100,6 +101,11 @@ class IngestRequest(BaseModel):
     # below before it ever reaches DocumentIngestionInput.
     source_url: str | None = Field(
         None, description="Link to the original file in its source system, if any"
+    )
+    # Per-document chunking override (#198), same values as the
+    # document.uploaded event. Omitted keeps the format's default strategy.
+    chunking_strategy: ChunkingStrategy | None = Field(
+        None, description="Optional: force tokens | sentences | paragraphs for this document"
     )
 
     model_config = {
@@ -415,6 +421,8 @@ def create_app(settings: Settings) -> FastAPI:
             # boundary — never an error, a bad value just becomes None.
             source_url=sanitize_source_url(body.source_url),
             timestamp=datetime.now(UTC).isoformat(),
+            # Per-document chunking override (#198); None keeps the default.
+            chunking_strategy=body.chunking_strategy,
             # Vertical pack binding (inherent#390 follow-up): resolved HERE,
             # in plain application code, from the operator-configured
             # WORKSPACE_VERTICAL_PACKS mapping -- never inside the workflow

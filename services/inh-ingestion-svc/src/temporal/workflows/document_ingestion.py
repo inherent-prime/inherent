@@ -347,6 +347,9 @@ class DocumentIngestionWorkflow:
                     chunks_created=chunks_created,
                     error=error,
                     processing_time_ms=processing_time_ms,
+                    # Echo the upload request's trace id (#411). Activity
+                    # input only, so this is replay-safe.
+                    correlation_id=input.correlation_id,
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(
