@@ -74,6 +74,11 @@ class DocumentIngestionInput:
     # requiring any change here.
     vertical_pack: str | None = None
 
+    # The producer's request trace id (#411), from the document.uploaded
+    # event. Carried only to be echoed on the completion event; None for
+    # events without one and for workflows started before this field existed.
+    correlation_id: str | None = None
+
 
 @dataclass
 class WorkflowResult:
@@ -148,6 +153,8 @@ class PublishCompletionInput:
     chunks_created: int = 0
     error: str | None = None
     processing_time_ms: int = 0
+    # Echoed onto DocumentCompletionMessage.correlation_id (#411).
+    correlation_id: str | None = None
 
 
 # =============================================================================

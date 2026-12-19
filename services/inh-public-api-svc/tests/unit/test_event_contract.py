@@ -56,6 +56,8 @@ CANONICAL_V1_KEYS = {
     "uploaded_by",
     # Per-document chunking override (#198): always present, None when unset.
     "chunking_strategy",
+    # Request trace id (#411): always present, None outside a request.
+    "correlation_id",
 }
 
 

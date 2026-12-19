@@ -29,12 +29,15 @@ from inh_contracts.embedding import (
 from inh_contracts.events import (
     CHUNKING_STRATEGIES,
     CONTRACT_VERSION,
+    CORRELATION_ID_MAX_LENGTH,
     ChunkingStrategy,
     ConversationTurnMessage,
+    CorrelationId,
     DocumentCompletionMessage,
     DocumentDeletedMessage,
     DocumentUploadMessage,
     StorageBackend,
+    coerce_correlation_id,
 )
 from inh_contracts.file_types import (
     FILE_TYPE_REGISTRY,
@@ -86,7 +89,10 @@ from inh_contracts.workspace_packs import (
 __all__ = [
     "CHUNKING_STRATEGIES",
     "CONTRACT_VERSION",
+    "CORRELATION_ID_MAX_LENGTH",
     "ChunkingStrategy",
+    "CorrelationId",
+    "coerce_correlation_id",
     "DocumentUploadMessage",
     "DocumentCompletionMessage",
     "DocumentDeletedMessage",

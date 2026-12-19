@@ -38,6 +38,7 @@ from src.config.settings import Settings
 from src.temporal.conversation_identity import conversation_workflow_id
 from src.temporal.models import ConversationMemoryInput, ConversationTurnSignal
 from src.temporal.workflows import ConversationMemoryWorkflow
+from src.utils.logger import logs_bound_to_message_correlation_id
 
 if TYPE_CHECKING:
     from src.services.database import DatabaseService
@@ -73,6 +74,7 @@ class ConversationTurnTrigger:
         self._initialized = True
         logger.info("Temporal client connected for conversation-turn triggering")
 
+    @logs_bound_to_message_correlation_id  # #411: trace id in every log line
     async def trigger_turn_async(self, message: dict) -> str:
         """Validate `message` as a `ConversationTurnMessage` and deliver it
         to `ConversationMemoryWorkflow` via `signal_with_start`.

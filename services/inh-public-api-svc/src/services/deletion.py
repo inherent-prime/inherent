@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from inh_contracts.events import CONTRACT_VERSION, DocumentDeletedMessage
 
 from src.config import settings
+from src.middleware.request_context import current_correlation_id
 from src.services.metrics import document_event_publish_failed_total
 from src.services.mq import get_mq_service
 from src.services.search import get_search_service
@@ -73,6 +74,8 @@ async def _publish_document_deleted(
         external_id=external_id,
         deleted_at=datetime.now(timezone.utc).isoformat(),
         contract_version=CONTRACT_VERSION,
+        # Trace id of the delete request (#411).
+        correlation_id=current_correlation_id(),
     )
     try:
         mq = await get_mq_service()

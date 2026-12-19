@@ -50,6 +50,8 @@ CANONICAL_UPLOAD_KEYS_V1 = {
     "uploaded_by",
     # Per-document chunking override (#198) — additive, optional, backward compatible.
     "chunking_strategy",
+    # Cross-service trace id (#411) — additive, optional, backward compatible.
+    "correlation_id",
 }
 
 
@@ -75,6 +77,7 @@ def _canonical_upload_event() -> dict:
         "source_url": "https://notion.so/workspace/doc-abc123",
         "uploaded_by": "507f1f77bcf86cd799439099",
         "chunking_strategy": "paragraphs",
+        "correlation_id": "req-7f3a",
     }
 
 

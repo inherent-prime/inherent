@@ -225,6 +225,17 @@ scorecard can report `eval_case_count: 0` next to a completed prior run
 after the purge; it is not a full reset of the workspace's evals data.
 Response: `{"deleted": <events>, "cases_deleted": <cases, 0 unless include_cases=true>}`.
 
+## Request tracing (#411)
+
+Send `X-Correlation-ID` (or only `X-Request-ID`) to choose the trace id; without
+either the API generates one and returns it as `X-Request-ID`. The id is
+sanitized (`A-Z a-z 0-9 . _ -`, max 128 chars) and appears as `correlation_id`
+in public-api logs. Uploads, refreshes, document deletes and conversation turns
+also carry it on their MQ event, so the ingestion service logs the same
+`correlation_id` while it handles the message and echoes it on
+`document.processed` / `document.failed`. Search a request across services by
+that one id.
+
 ## Rate limiting
 
 Per-key limits (default 100 requests / 60 s window; key-specific overrides

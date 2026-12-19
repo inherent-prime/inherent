@@ -11,7 +11,7 @@ field still validate (backward compat).
 
 from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 CONTRACT_VERSION = "1.0.0"
 
@@ -28,6 +28,41 @@ ChunkingStrategy = Literal["tokens", "sentences", "paragraphs"]
 
 # The same values as a runtime tuple, for validation and JSON-schema enums.
 CHUNKING_STRATEGIES: tuple[str, ...] = get_args(ChunkingStrategy)
+
+# Longest correlation id an event keeps (#411). Matches the cap the public
+# API already applies to a client-supplied X-Request-ID / X-Correlation-ID.
+CORRELATION_ID_MAX_LENGTH = 128
+
+
+def coerce_correlation_id(value: object) -> str | None:
+    """Keep a usable correlation id, degrade anything else to None (#411).
+
+    The id only exists to join log lines across services, so an odd value
+    (empty, oversized, not a string) must never turn an otherwise valid event
+    into a poison message. Accepts the Avro union shape ``{"string": "..."}``
+    like the other optional string fields. Public so a consumer can read the
+    id off a raw message that failed validation (e.g. to log a poison one).
+    """
+    if isinstance(value, dict):
+        value = value.get("string")
+    if not isinstance(value, str) or not value or len(value) > CORRELATION_ID_MAX_LENGTH:
+        return None
+    return value
+
+
+# Optional request/trace id carried across the MQ hop (#411). The producer
+# copies it from its request context; consumers bind it into their logs so one
+# id finds a request's log lines in every service. Defaults to None so events
+# produced before the field existed still validate. Plain `= None` defaults
+# at the use sites keep it optional for mypy without the pydantic plugin.
+CorrelationId = Annotated[
+    str | None,
+    BeforeValidator(coerce_correlation_id),
+    Field(
+        description="Request/trace id from the producing request (X-Correlation-ID, "
+        "else X-Request-ID). Absent on older messages; invalid values become null.",
+    ),
+]
 
 
 class DocumentUploadMessage(BaseModel):
@@ -133,6 +168,9 @@ class DocumentUploadMessage(BaseModel):
             "paragraphs. Absent or null keeps the format's default strategy.",
         ),
     ] = None
+
+    # Cross-service trace id (#411), see CorrelationId above.
+    correlation_id: CorrelationId = None
 
     @field_validator("source_url", mode="before")
     @classmethod
@@ -241,6 +279,8 @@ class ConversationTurnMessage(BaseModel):
         description="Semantic version of the conversation-turn contract. Defaults so "
         "older messages produced without it still validate.",
     )
+    # Cross-service trace id (#411), see CorrelationId above.
+    correlation_id: CorrelationId = None
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -290,6 +330,8 @@ class DocumentDeletedMessage(BaseModel):
         description="Semantic version of the deletion-event contract. Defaults so "
         "messages produced without it still validate.",
     )
+    # Trace id of the delete request (#411), see CorrelationId above.
+    correlation_id: CorrelationId = None
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -340,3 +382,6 @@ class DocumentCompletionMessage(BaseModel):
         description="Semantic version of the completion-event contract. Defaults "
         "so older messages produced without it still validate.",
     )
+    # Echoed from the document.uploaded event that started the ingestion
+    # (#411), so a consumer can tie the outcome back to the upload request.
+    correlation_id: CorrelationId = None

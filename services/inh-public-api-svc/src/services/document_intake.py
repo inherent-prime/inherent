@@ -27,6 +27,7 @@ from inh_contracts.file_types import (
 from src.config import settings
 from src.config.constants import ALLOWED_MIME_TYPES, MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
+from src.middleware.request_context import current_correlation_id
 from src.models.document import DocumentUploadResponse
 from src.services.compensation import mark_document_failed_with_retry
 from src.services.data_plane import data_plane_user_id
@@ -384,6 +385,9 @@ async def intake_document(
         # Per-document chunking override (#198). Always present (None when
         # the caller did not ask for one) so the event shape is stable.
         "chunking_strategy": chunking_strategy,
+        # The request's trace id (#411) so ingestion logs and the
+        # document.processed event can be joined to this request.
+        "correlation_id": current_correlation_id(),
     }
 
     try:

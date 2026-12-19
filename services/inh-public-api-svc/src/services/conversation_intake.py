@@ -25,6 +25,7 @@ from inh_contracts.events import CONTRACT_VERSION, ConversationTurnMessage
 
 from src.config import settings
 from src.core.exceptions import ServiceUnavailableError
+from src.middleware.request_context import current_correlation_id
 from src.models.conversation import ConversationTurnBatchResponse, ConversationTurnIn
 from src.services.data_plane import data_plane_user_id
 from src.services.database import get_database
@@ -83,6 +84,8 @@ async def intake_turns(
             # field optional (same pattern as inh-ingestion-svc's identical
             # DocumentUploadMessage construction sites).
             contract_version=CONTRACT_VERSION,
+            # The request's trace id (#411).
+            correlation_id=current_correlation_id(),
         )
         try:
             await mq.publish(settings.mq_topic_conversation_turn, message.model_dump())

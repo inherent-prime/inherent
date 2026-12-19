@@ -38,6 +38,8 @@ CANONICAL_UPLOAD_KEYS_V1 = {
     "uploaded_by",
     # Per-document chunking override (#198) — additive, optional, backward compatible.
     "chunking_strategy",
+    # Cross-service trace id (#411) — additive, optional, backward compatible.
+    "correlation_id",
 }
 
 
@@ -63,6 +65,7 @@ def _canonical_upload_event() -> dict:
         "source_url": "https://notion.so/workspace/doc-abc123",
         "uploaded_by": "507f1f77bcf86cd799439099",
         "chunking_strategy": "paragraphs",
+        "correlation_id": "req-7f3a",
     }
 
 
@@ -216,6 +219,8 @@ CANONICAL_CONVERSATION_TURN_KEYS_V1 = {
     "contract_version",
     # Uploader attribution (prime#331) — additive, optional.
     "uploaded_by",
+    # Cross-service trace id (#411) — additive, optional.
+    "correlation_id",
 }
 
 
@@ -233,6 +238,7 @@ def _canonical_conversation_turn_event() -> dict:
         "timestamp": "2026-08-31T10:30:05Z",
         "contract_version": CONTRACT_VERSION,
         "uploaded_by": "507f1f77bcf86cd799439099",
+        "correlation_id": "req-7f3a",
     }
 
 
@@ -364,6 +370,7 @@ CANONICAL_DELETED_KEYS_V1 = {
     "external_id",
     "deleted_at",
     "contract_version",
+    "correlation_id",
 }
 
 
@@ -375,6 +382,7 @@ def _canonical_deleted_event() -> dict:
         "external_id": "conv-abc123",
         "deleted_at": "2026-12-19T10:30:00Z",
         "contract_version": CONTRACT_VERSION,
+        "correlation_id": "req-7f3a",
     }
 
 
@@ -413,3 +421,63 @@ def test_deleted_event_rejects_other_event_types() -> None:
 
     with pytest.raises(ValidationError):
         DocumentDeletedMessage(**event)
+
+
+# ---------------------------------------------------------------------------
+# correlation_id on every event (#411)
+# ---------------------------------------------------------------------------
+
+
+def _completion_event() -> dict:
+    return {
+        "event_type": "document.processed",
+        "document_id": "d",
+        "workspace_id": "w",
+        "user_id": "u",
+        "original_filename": "f.pdf",
+        "success": True,
+        "status": "ready",
+        "timestamp": "2024-01-15T10:30:00Z",
+    }
+
+
+_EVENTS = [
+    (DocumentUploadMessage, _canonical_upload_event),
+    (ConversationTurnMessage, _canonical_conversation_turn_event),
+    (DocumentDeletedMessage, _canonical_deleted_event),
+    (DocumentCompletionMessage, _completion_event),
+]
+
+
+@pytest.mark.parametrize("model,make", _EVENTS)
+def test_event_without_correlation_id_still_parses(model, make) -> None:
+    """Messages produced before #411 have no correlation_id at all."""
+    event = make()
+    event.pop("correlation_id", None)
+
+    assert model(**event).correlation_id is None
+
+
+@pytest.mark.parametrize("model,make", _EVENTS)
+def test_event_keeps_a_correlation_id(model, make) -> None:
+    event = make()
+    event["correlation_id"] = "req-123_abc.9"
+
+    assert model(**event).correlation_id == "req-123_abc.9"
+
+
+@pytest.mark.parametrize("model,make", _EVENTS)
+@pytest.mark.parametrize("bad", ["x" * 129, "", 42, {"nested": "obj"}])
+def test_unusable_correlation_id_degrades_to_none(model, make, bad) -> None:
+    """A tracing field must never turn a valid event into a poison message."""
+    event = make()
+    event["correlation_id"] = bad
+
+    assert model(**event).correlation_id is None
+
+
+def test_upload_event_unwraps_avro_union_for_correlation_id() -> None:
+    event = _canonical_upload_event()
+    event["correlation_id"] = {"string": "req-avro"}
+
+    assert DocumentUploadMessage(**event).correlation_id == "req-avro"

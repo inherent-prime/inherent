@@ -19,6 +19,7 @@ from src.models.document import DocumentUploadMessage, ProcessingResult
 from src.services.tenant_owner import resolve_tenant_user_id
 from src.temporal.models import DocumentIngestionInput, WorkflowResult
 from src.temporal.workflows import DocumentIngestionWorkflow
+from src.utils.logger import logs_bound_to_message_correlation_id
 
 # Both start_workflow call sites below use a fixed, deterministic workflow id
 # (f"ingest-{document_id}") so status queries and dedup can address a run by
@@ -251,6 +252,9 @@ class TemporalWorkflowTrigger:
             # Per-document chunking override (#198): None (every message from
             # a producer older than #198) keeps the normal resolution order.
             chunking_strategy=upload_message.chunking_strategy,
+            # Producer's request trace id (#411), echoed on the completion
+            # event so a consumer can join the outcome to the upload request.
+            correlation_id=upload_message.correlation_id,
             # Vertical pack binding (inherent#390 follow-up): resolved HERE,
             # in plain application code, from the operator-configured
             # WORKSPACE_VERTICAL_PACKS mapping -- never inside the workflow
@@ -296,6 +300,7 @@ class TemporalWorkflowTrigger:
                 error=str(e),
             )
 
+    @logs_bound_to_message_correlation_id  # #411: trace id in every log line
     async def trigger_workflow(
         self, message: dict, *, supersede_running: bool = True
     ) -> ProcessingResult:
@@ -459,6 +464,7 @@ class TemporalWorkflowTrigger:
                 error=str(e),
             )
 
+    @logs_bound_to_message_correlation_id  # #411: trace id in every log line
     async def trigger_workflow_async(self, message: dict, *, supersede_running: bool = True) -> str:
         """Trigger a workflow without waiting for completion.
 

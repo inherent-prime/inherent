@@ -49,8 +49,11 @@ Redis/Valkey (or Pub/Sub):
   No consumer inside this repo; it lets external mirrors drop deleted
   documents. Workspace purge does not publish it.
 
-Both messages are versioned (`contract_version`, default `"1.0.0"`) so a
-schema change is visible, not silent. Because `inh-contracts` is imported by
+Every message is versioned (`contract_version`, default `"1.0.0"`) so a
+schema change is visible, not silent. Every message also carries an optional
+`correlation_id` (#411): public-api copies its request's id onto the event,
+ingestion binds it into its logs while handling the message and echoes it on
+the completion event. A missing or malformed id is `null`, never a rejection. Because `inh-contracts` is imported by
 both services (not copy-pasted), the schema, the Weaviate naming derivation,
 and the file-type registry cannot drift between the two processes — this is
 the direct fix for the exact failure mode [ADR 0002](../adr/0002-weaviate-multi-tenancy-scale.md)

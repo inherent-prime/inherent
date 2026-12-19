@@ -19,6 +19,7 @@ from inh_contracts.events import ChunkingStrategy
 from src.config import settings
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.mcp_server.quotas import check_quota, quota_denial_to_rate_limit_error
+from src.middleware.request_context import current_correlation_id
 from src.models.document import Document, DocumentListResponse, DocumentUploadResponse
 from src.services.auth import (
     Principal,
@@ -389,6 +390,8 @@ async def refresh_document(
         "storage_url": fields.get("storage_url"),
         "timestamp": now_iso,
         "contract_version": "1.0.0",
+        # Trace id of THIS refresh request (#411), not the original upload's.
+        "correlation_id": current_correlation_id(),
     }
 
     try:

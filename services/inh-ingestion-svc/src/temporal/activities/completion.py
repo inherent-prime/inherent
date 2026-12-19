@@ -81,6 +81,8 @@ async def publish_completion(input: PublishCompletionInput) -> bool:
         sync_id=None,
         source_url=None,
         uploaded_by=None,
+        # Echoed onto the completion event by build_completion_message (#411).
+        correlation_id=input.correlation_id,
     )
 
     message = build_completion_message(result, upload_message)
@@ -92,5 +94,6 @@ async def publish_completion(input: PublishCompletionInput) -> bool:
         event_type=message["event_type"],
         success=input.success,
         topic=topic,
+        correlation_id=input.correlation_id,
     )
     return True
