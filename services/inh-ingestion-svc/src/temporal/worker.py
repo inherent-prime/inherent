@@ -97,13 +97,17 @@ def _create_asr_worker(client: Client, settings: Settings) -> Worker | None:
     if _asr_worker_claimed:
         logger.info("ASR worker already running in this process; not starting a second")
         return None
-    _asr_worker_claimed = True
-    return Worker(
+    # Claim only after construction succeeds, so a failing Worker() cannot
+    # strand the claim. Whoever receives a Worker owns the claim and must call
+    # _release_asr_worker_claim() on every later failure/shutdown path.
+    worker = Worker(
         client,
         task_queue=asr_task_queue(settings.temporal_task_queue),
         activities=[extract_text],
         max_concurrent_activities=ASR_WORKER_MAX_CONCURRENT_ACTIVITIES,
     )
+    _asr_worker_claimed = True
+    return worker
 
 
 # All activities registered with the ingestion worker
@@ -367,6 +371,8 @@ async def run_worker(
             logger.debug("Error shutting down shared_services during cleanup", exc_info=True)
         # Drop references so the gRPC channels can be GC'd
         audit_client = None
+        if asr_worker is not None:
+            _release_asr_worker_claim()
         raise
 
     logger.info(
@@ -460,19 +466,26 @@ class TemporalWorkerManager:
 
         self._asr_worker = _create_asr_worker(self._client, self.settings)
 
-        self._audit_worker = Worker(
-            self._audit_client,
-            task_queue=self.settings.temporal_audit_task_queue,
-            workflows=_AUDIT_WORKFLOWS,
-            activities=_AUDIT_ACTIVITIES,
-        )
-
-        self._shutdown_event = asyncio.Event()
-        self._worker_task = asyncio.create_task(
-            self._run_with_shutdown(
-                self._worker, self._asr_worker, self._audit_worker, self._shutdown_event
+        try:
+            self._audit_worker = Worker(
+                self._audit_client,
+                task_queue=self.settings.temporal_audit_task_queue,
+                workflows=_AUDIT_WORKFLOWS,
+                activities=_AUDIT_ACTIVITIES,
             )
-        )
+
+            self._shutdown_event = asyncio.Event()
+            self._worker_task = asyncio.create_task(
+                self._run_with_shutdown(
+                    self._worker, self._asr_worker, self._audit_worker, self._shutdown_event
+                )
+            )
+        except BaseException:
+            # We own the ASR claim until _run_with_shutdown takes over.
+            if self._asr_worker is not None:
+                _release_asr_worker_claim()
+                self._asr_worker = None
+            raise
 
         logger.info(
             "Temporal workers started",
@@ -532,6 +545,8 @@ class TemporalWorkerManager:
 
         self._worker_task = None
         self._worker = None
+        if self._asr_worker is not None:
+            _release_asr_worker_claim()
         self._asr_worker = None
         self._audit_worker = None
         self._client = None

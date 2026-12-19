@@ -20,16 +20,17 @@ async def _run(inp: UpdateStatsInput):
     return tm, db
 
 
-async def test_ledger_key_used_for_ledger_run_id_for_lineage():
+async def test_workflow_run_id_is_ledger_key_lineage_run_id_for_events():
     inp = UpdateStatsInput(
-        "ws", 1, 2, 3, workflow_run_id="run", document_id="d", ledger_key="run:flush-2"
+        "ws", 1, 2, 3, workflow_run_id="run:flush-2", document_id="d", lineage_run_id="run"
     )
     tm, db = await _run(inp)
     assert tm.update_workspace_stats.call_args.kwargs["workflow_run_id"] == "run:flush-2"
     assert db.record_ingestion_event.call_args.kwargs["workflow_run_id"] == "run"
 
 
-async def test_ledger_key_defaults_to_workflow_run_id():
+async def test_lineage_run_id_defaults_to_workflow_run_id():
     inp = UpdateStatsInput("ws", 1, 2, 3, workflow_run_id="run", document_id="d")
     tm, db = await _run(inp)
     assert tm.update_workspace_stats.call_args.kwargs["workflow_run_id"] == "run"
+    assert db.record_ingestion_event.call_args.kwargs["workflow_run_id"] == "run"

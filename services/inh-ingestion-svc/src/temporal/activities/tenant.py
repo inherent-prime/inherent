@@ -119,6 +119,8 @@ async def update_workspace_stats(input: UpdateStatsInput) -> bool:
     from src.temporal.shared_services import get_db_service
 
     db_service = get_db_service()
+    # #381: lineage events use the real run id; workflow_run_id is the ledger key.
+    lineage_run_id = input.lineage_run_id or input.workflow_run_id
 
     try:
         from src.config.settings import get_settings
@@ -139,7 +141,7 @@ async def update_workspace_stats(input: UpdateStatsInput) -> bool:
             size_delta=input.size_delta,
             # Idempotency key (#7): dedup double-counting on Temporal retry /
             # dead-letter reprocess of the same run.
-            workflow_run_id=input.ledger_key or input.workflow_run_id,
+            workflow_run_id=input.workflow_run_id,
         )
 
         logger.info(
@@ -150,10 +152,10 @@ async def update_workspace_stats(input: UpdateStatsInput) -> bool:
         )
 
         # Record lineage event on success
-        if input.workflow_run_id and input.document_id:
+        if lineage_run_id and input.document_id:
             try:
                 await db_service.record_ingestion_event(
-                    workflow_run_id=input.workflow_run_id,
+                    workflow_run_id=lineage_run_id,
                     document_id=input.document_id,
                     workspace_id=input.workspace_id,
                     event_type="stats_updated",
@@ -176,10 +178,10 @@ async def update_workspace_stats(input: UpdateStatsInput) -> bool:
         )
 
         # Record lineage event on failure
-        if input.workflow_run_id and input.document_id:
+        if lineage_run_id and input.document_id:
             try:
                 await db_service.record_ingestion_event(
-                    workflow_run_id=input.workflow_run_id,
+                    workflow_run_id=lineage_run_id,
                     document_id=input.document_id,
                     workspace_id=input.workspace_id,
                     event_type="stats_updated",

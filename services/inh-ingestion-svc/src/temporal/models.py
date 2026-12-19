@@ -469,11 +469,12 @@ class UpdateStatsInput:
     size_delta: int
     workflow_run_id: str | None = None
     document_id: str | None = None
-    # Idempotency-ledger key (#381). None (old histories/callers) means "use
-    # workflow_run_id". ConversationMemoryWorkflow sets a per-flush key
-    # ``<run>:flush-<n>`` here while workflow_run_id stays the real run id, so
-    # lineage events join to the run.
-    ledger_key: str | None = None
+    # Run id for the stats_updated lineage event (#381). workflow_run_id stays
+    # the idempotency/ledger key (ConversationMemoryWorkflow sets the per-flush
+    # ``<run>:flush-<n>`` there) because an OLD activity worker during a rolling
+    # deploy drops unknown fields and dedups on workflow_run_id. None (old
+    # histories/callers) means "use workflow_run_id".
+    lineage_run_id: str | None = None
 
 
 @dataclass
