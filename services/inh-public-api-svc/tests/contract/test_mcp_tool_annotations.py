@@ -36,6 +36,7 @@ READ_ONLY = (True, None, None)
 WRITE_IDEMPOTENT = (False, False, True)  # additive; a retry changes nothing
 WRITE_ADDITIVE = (False, False, False)  # additive; a retry adds another row
 DESTRUCTIVE = (False, True, True)  # removes or overwrites data; a retry changes nothing
+DESTRUCTIVE_RETRY_REWRITES = (False, True, False)  # overwrites; each retry redoes it
 
 EXPECTED_ANNOTATIONS: dict[str, tuple[bool, bool | None, bool | None]] = {
     # read-only (issue #308's table, plus whoami and the stdio-only readers)
@@ -53,8 +54,10 @@ EXPECTED_ANNOTATIONS: dict[str, tuple[bool, bool | None, bool | None]] = {
     "list_workspaces": READ_ONLY,
     # write, idempotent, non-destructive (#308's table)
     "remember": WRITE_IDEMPOTENT,
-    "upload_document": WRITE_IDEMPOTENT,
-    "refresh_stale_source": WRITE_IDEMPOTENT,
+    # upload dedups by filename and replaces the existing document's content
+    "upload_document": DESTRUCTIVE,
+    # refresh replaces chunks, discarding manual edits
+    "refresh_stale_source": DESTRUCTIVE_RETRY_REWRITES,
     # report_feedback upserts the caller's verdict on one event (last write wins)
     "report_feedback": WRITE_IDEMPOTENT,
     # write, not idempotent: each call adds a new chunk / workspace
@@ -122,7 +125,13 @@ class TestAdvertisedAnnotations:
     async def test_only_deleting_or_overwriting_tools_are_destructive_on_http(self):
         tools = await _list_http_tools()
         destructive = {n for n, t in tools.items() if t.annotations.destructiveHint}
-        assert destructive == {"delete_document", "delete_chunk", "edit_chunk"}
+        assert destructive == {
+            "delete_document",
+            "delete_chunk",
+            "edit_chunk",
+            "upload_document",
+            "refresh_stale_source",
+        }
 
     async def test_remember_is_on_http_and_excluded_tools_stay_absent(self):
         tools = await _list_http_tools()

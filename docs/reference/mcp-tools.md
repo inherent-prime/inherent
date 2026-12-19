@@ -373,9 +373,10 @@ Clients use them to decide which calls need a confirmation. All tools set
 | Kind | Hints | Tools |
 | --- | --- | --- |
 | Read-only | `readOnlyHint: true` | `search_documents`, `search_memory`, `get_citations`, `list_documents`, `get_document`, `list_chunks`, `get_document_context`, `explain_lineage`, `verify_claim`, `get_retrieval_health`, `list_workspaces`, `whoami`, vertical-pack profile tools |
-| Write, idempotent | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` | `remember`, `upload_document`, `refresh_stale_source`, `report_feedback` |
+| Write, idempotent | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` | `remember`, `report_feedback` |
 | Write, additive | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false` | `create_chunk`, `create_workspace` |
-| Destructive | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` | `delete_document`, `delete_chunk`, `edit_chunk` |
+| Destructive | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` | `delete_document`, `delete_chunk`, `edit_chunk`, `upload_document` (filename dedup replaces content) |
+| Destructive, not idempotent | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` | `refresh_stale_source` (replaces chunks, discarding manual edits) |
 
 `ToolDef.annotations` has no default, and
 `tests/contract/test_mcp_tool_annotations.py` pins every tool's hints, so a

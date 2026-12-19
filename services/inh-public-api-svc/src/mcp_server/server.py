@@ -275,6 +275,11 @@ _WRITE_ADDITIVE = ToolAnnotations(
 _DESTRUCTIVE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
 )
+# Overwrites stored data and each call re-runs the work (refresh re-chunks the
+# document, discarding manual chunk edits), so a retry is not a no-op (#308).
+_DESTRUCTIVE_NON_IDEMPOTENT = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
+)
 
 
 # Schema shared by the two search-shaped tools so they stay identical (#14/#40).
@@ -2093,7 +2098,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_refresh_stale_source,
-        annotations=_WRITE_IDEMPOTENT,
+        annotations=_DESTRUCTIVE_NON_IDEMPOTENT,
     ),
     "report_feedback": ToolDef(
         description="ALWAYS call this after using search results: report whether the "
@@ -2332,7 +2337,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_upload_document,
-        annotations=_WRITE_IDEMPOTENT,
+        annotations=_DESTRUCTIVE,
     ),
     "list_workspaces": ToolDef(
         description="List the caller's authorized workspaces with their metadata "
