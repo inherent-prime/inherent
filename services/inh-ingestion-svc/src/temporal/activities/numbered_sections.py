@@ -229,7 +229,12 @@ def split_numbered_sections(
         body_text = "\n".join(section.body_lines).strip()
         body_offset = section.start + (len(section.heading) + 1 if section.heading else 0)
 
-        sub_budget = max(1, char_budget - len(full_prefix))
+        sub_budget = char_budget - len(full_prefix)
+        if sub_budget < max(1, char_budget // 8):
+            # Prefix leaves a sliver: re-injecting it would emit a chunk per few
+            # characters. Drop the prefix and use the whole budget (#227).
+            full_prefix = ""
+            sub_budget = max(1, char_budget)
         sub_chunks = _chunk_by_sentences(body_text, document_id, sub_budget, overlap)
         for sub in sub_chunks:
             chunks.append(

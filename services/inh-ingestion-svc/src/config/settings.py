@@ -97,7 +97,7 @@ class Settings(BaseSettings):
     # Processing Configuration
     # Same value set the per-document upload override accepts (#198).
     chunking_strategy: ChunkingStrategy = Field("sentences", alias="CHUNKING_STRATEGY")
-    max_chunk_size: int = Field(1000, alias="MAX_CHUNK_SIZE")
+    max_chunk_size: int = Field(1000, alias="MAX_CHUNK_SIZE", gt=0)
     chunk_overlap: int = Field(200, alias="CHUNK_OVERLAP")
 
     # Vertical packs (inherent#390): directory of mounted packs, one

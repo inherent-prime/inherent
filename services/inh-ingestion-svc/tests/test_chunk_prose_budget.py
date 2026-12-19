@@ -43,3 +43,39 @@ def test_whitespace_split_keeps_words_whole():
     chunks = _chunk_by_sentences("alpha beta gamma " * 30, "d", MAX, 0)
     for c in chunks:
         assert all(w in {"alpha", "beta", "gamma"} for w in c.content.split())
+
+
+# --- header-block prose path and guards (#227, #198) ---
+
+from src.temporal.activities.chunk import _chunk_by_size, _chunk_prose  # noqa: E402
+
+
+def test_header_near_budget_does_not_explode_into_tiny_chunks():
+    header = "\n".join(f"K{i}: " + "v" * 90 for i in range(8))  # ~750 chars
+    text = header + "\n\n" + "b" * 5000
+    chunks = _chunk_prose(text, "d", 800, 0)
+    assert len(chunks) < 50  # was ~5000
+    assert all(len(c.content) <= 800 for c in chunks)
+
+
+def test_header_only_document_yields_chunks():
+    chunks = _chunk_prose("host: example.org\nport: 443", "d", 1000, 0)
+    assert chunks and "example.org" in chunks[0].content
+
+
+def test_header_still_reinjected_in_every_chunk_when_it_fits():
+    text = "From: a@b.c\nSubject: hi\n\n" + "Sentence number one is here. " * 60
+    chunks = _chunk_prose(text, "d", 200, 0)
+    assert len(chunks) > 1
+    assert all(c.content.startswith("From: a@b.c") for c in chunks)
+
+
+@pytest.mark.parametrize("size", [0, -5])
+def test_non_positive_size_raises(size):
+    with pytest.raises(ValueError):
+        _chunk_by_sentences("abc def", "d", size, 0)
+
+
+def test_tokens_strategy_has_no_redundant_final_chunk():
+    chunks = _chunk_by_size("a" * 300, "d", 300, 200)
+    assert [(c.start_char, c.end_char) for c in chunks] == [(0, 300)]

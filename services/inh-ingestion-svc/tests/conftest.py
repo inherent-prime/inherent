@@ -179,8 +179,11 @@ def sample_chunks() -> list[DocumentChunk]:
     ]
 
 
-def _unprefixed_document_ids(db_service: DatabaseService) -> set[str]:
-    """Document ids the cleanup fixture would NOT scrub (no ``test_`` prefix)."""
+def _unprefixed_document_ids(db_service: DatabaseService) -> set[str] | None:
+    """Document ids the cleanup fixture would NOT scrub (no ``test_`` prefix).
+
+    ``None`` when the query fails (no Postgres): the guard then cannot judge.
+    """
     try:
         with db_service.get_session() as session:
             rows = session.execute(
@@ -190,7 +193,7 @@ def _unprefixed_document_ids(db_service: DatabaseService) -> set[str]:
             )
             return {r[0] for r in rows}
     except Exception:
-        return set()  # DB unavailable: unit tests without Postgres
+        return None  # DB unavailable: unit tests without Postgres
 
 
 @pytest.fixture(autouse=True)
@@ -199,19 +202,20 @@ async def cleanup_test_data(db_service: DatabaseService):
 
     Cleanup only scrubs ``test_%`` ids, so a test that inserts an un-prefixed
     document id would leak into later runs (#358). Snapshot the un-prefixed ids
-    first and fail the test if it adds new ones (they are removed either way).
+    first and fail the test if it adds new ones (never deleted: could be real data).
     """
     stray_before = _unprefixed_document_ids(db_service)
     yield
-    stray_new = _unprefixed_document_ids(db_service) - stray_before
-    if stray_new:
-        with db_service.get_session() as session:
-            session.execute(
-                db_service.processed_documents.delete().where(
-                    db_service.processed_documents.c.document_id.in_(stray_new)
-                )
+    if stray_before is not None:
+        stray_after = _unprefixed_document_ids(db_service)
+        if stray_after is None:
+            pytest.fail("cannot verify un-prefixed document ids after the test (query failed)")
+        # Never delete un-prefixed rows: on a shared DB they may be real data.
+        stray_new = stray_after - stray_before
+        if stray_new:
+            pytest.fail(
+                f"test inserted document ids without the 'test_' prefix: {sorted(stray_new)}"
             )
-        pytest.fail(f"test inserted document ids without the 'test_' prefix: {sorted(stray_new)}")
     # Clean up test documents created during tests
     try:
         with db_service.get_session() as session:
