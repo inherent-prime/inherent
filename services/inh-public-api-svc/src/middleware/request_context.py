@@ -150,7 +150,9 @@ def _get_client_ip(request: Request) -> str | None:
     peer = request.client.host if request.client else None
 
     if peer and _is_trusted_proxy(peer, settings.trusted_proxies):
-        forwarded_for = request.headers.get("X-Forwarded-For")
+        # A proxy may append its own X-Forwarded-For field instead of
+        # extending the existing one: join every field in wire order.
+        forwarded_for = ",".join(request.headers.getlist("X-Forwarded-For"))
         if forwarded_for:
             # Walk right-to-left: the leftmost entries are client-controlled,
             # so the real client is the first entry not added by a trusted
