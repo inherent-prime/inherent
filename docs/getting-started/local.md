@@ -312,8 +312,8 @@ why `docker-compose.asr.yml` exists, extraction behavior, and guardrails.
 
 ```bash
 inherent up --asr
-# or, with the release compose file directly (it requires the same secrets
-# `inherent up` generates, e.g. from your release env file):
+# or, with the release compose file directly (set INHERENT_API_KEY,
+# INGESTION_API_KEY, POSTGRES_PASSWORD and WEAVIATE_API_KEY in the env file):
 INHERENT_ASR=1 docker compose --env-file .env -f docker-compose.release.yml up -d
 ```
 
