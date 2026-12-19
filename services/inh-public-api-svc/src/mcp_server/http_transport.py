@@ -89,6 +89,7 @@ from src.mcp_server.server import (
     ToolDef,
     _resolve_single_workspace_for_upload,
     current_mcp_endpoint,
+    standalone_memory_conversation_id,
     structured_content_of,
 )
 from src.mcp_server.tool_profiles import resolve_profile_tools
@@ -307,7 +308,8 @@ async def _workspace_ids_for_quota(key_info: APIKeyInfo) -> list[str]:
 async def _creates_new_document(key_info: APIKeyInfo, arguments: dict) -> bool:
     """Whether a ``remember`` call would create a NEW conversation document (#308).
 
-    No ``conversation_id`` always does. With one, the conversation exists only
+    Without a ``conversation_id`` the standalone id derived from the text is
+    used. The conversation exists only
     once its first flush has written a row, so this looks it up in the target
     workspace (explicit ``workspace_id``, else the key's single workspace),
     authorized for writing first. A
@@ -316,7 +318,12 @@ async def _creates_new_document(key_info: APIKeyInfo, arguments: dict) -> bool:
     """
     conversation_id = (arguments or {}).get("conversation_id")
     if not conversation_id:
-        return True
+        # A standalone memory has a fixed id derived from its text, so a retry
+        # of the same text appends to the existing conversation (#308).
+        text = (arguments or {}).get("text") or ""
+        if not text.strip():
+            return True
+        conversation_id = standalone_memory_conversation_id(text)
     # Authorize the target workspace BEFORE looking the conversation up, with
     # the same resolution `remember` uses. An unauthorized or ambiguous
     # workspace counts as new without a query, so the answer cannot reveal

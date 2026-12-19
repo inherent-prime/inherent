@@ -1827,6 +1827,11 @@ def _sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def standalone_memory_conversation_id(text: str) -> str:
+    """Conversation id a standalone ``remember`` (no ``conversation_id``) uses."""
+    return f"{_STANDALONE_MEMORY_PREFIX}{_sha256_hex(text)[:32]}"
+
+
 async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
     """Handle remember: save a short memory into the caller's workspace (#308).
 
@@ -1863,9 +1868,7 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
         return [TextContent(type="text", text=error)]
     assert workspace_id is not None  # narrowed by the error check above
 
-    conversation_id = arguments.get("conversation_id") or (
-        f"{_STANDALONE_MEMORY_PREFIX}{_sha256_hex(text)[:32]}"
-    )
+    conversation_id = arguments.get("conversation_id") or standalone_memory_conversation_id(text)
     # Same (conversation, text) -> same turn_id -> a retry is a no-op downstream.
     turn_key = f"{conversation_id}\n{text}"
     turn = ConversationTurnIn(

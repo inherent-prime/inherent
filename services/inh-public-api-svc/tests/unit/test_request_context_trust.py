@@ -139,3 +139,25 @@ def test_multiple_xff_fields_are_joined_in_wire_order():
     with patch("src.middleware.request_context.settings") as s:
         s.trusted_proxies = ["10.0.0.0/8"]
         assert _get_client_ip(req) == "203.0.113.9"
+
+
+def test_xff_entry_with_ipv4_port_is_normalized():
+    # Azure App Gateway appends "IP:port".
+    assert _xff("10.0.0.1", "192.0.2.5, 203.0.113.9:52311", ["10.0.0.0/8"]) == "203.0.113.9"
+
+
+def test_xff_bracketed_ipv6_with_and_without_port():
+    assert _xff("10.0.0.1", "[2001:db8::1]:443", ["10.0.0.0/8"]) == "2001:db8::1"
+    assert _xff("10.0.0.1", "[2001:db8::1]", ["10.0.0.0/8"]) == "2001:db8::1"
+
+
+def test_xff_bare_ipv6_is_left_intact():
+    assert _xff("10.0.0.1", "2001:db8::1", ["10.0.0.0/8"]) == "2001:db8::1"
+
+
+def test_xff_all_trusted_chain_returns_leftmost():
+    assert _xff("10.0.0.1", "10.0.0.5:99, 10.0.0.7", ["10.0.0.0/8"]) == "10.0.0.5"
+
+
+def test_xff_unknown_entry_falls_back_to_peer():
+    assert _xff("10.0.0.1", "203.0.113.9, unknown", ["10.0.0.0/8"]) == "10.0.0.1"
