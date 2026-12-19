@@ -215,7 +215,7 @@ class DocumentUploadMessage(BaseModel):
         """Unwrap an Avro ``{"string": v}`` union, accept None, and pass any
         other value through so malformed input fails validation (poison
         message) instead of silently becoming None (#198)."""
-        if isinstance(v, dict) and set(v) == {"string"}:
+        if isinstance(v, dict) and set(v) == {"string"} and isinstance(v["string"], str):
             return v["string"]
         return v
 

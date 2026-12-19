@@ -51,6 +51,7 @@ which pins that every key here is wired).
 from __future__ import annotations
 
 import codecs
+import json
 from dataclasses import dataclass
 from typing import Literal
 
@@ -1364,7 +1365,7 @@ def _wide_text_codec(head: bytes) -> str | None:
     return None
 
 
-def _looks_like_text(content: bytes) -> bool:
+def _looks_like_text(content: bytes, *, is_json: bool = False) -> bool:
     """Heuristic: is the bounded prefix plausibly text? (#194)
 
     Rejects NUL bytes and a high share of control bytes -- what unregistered
@@ -1378,10 +1379,17 @@ def _looks_like_text(content: bytes) -> bool:
     if not head:
         return True
     codec = _wide_text_codec(head)
+    if is_json:
+        # RFC 4627 s.3: JSON encoding is fixed by the NUL pattern of the first
+        # four bytes, which also covers short or non-ASCII BOM-less UTF-16/32.
+        detected = json.detect_encoding(head[:4])
+        codec = detected if detected.startswith(("utf-16", "utf-32")) else None
     if codec is not None:
         try:
-            # final=False tolerates a code unit cut by the 8 KiB boundary.
-            text = codecs.getincrementaldecoder(codec)("strict").decode(head, final=False)
+            # Tolerate a code unit cut by the 8 KiB boundary only when the
+            # prefix truncates the input; whole content must decode fully.
+            truncated = len(content) > _TEXT_SNIFF_PREFIX
+            text = codecs.getincrementaldecoder(codec)("strict").decode(head, final=not truncated)
         except UnicodeDecodeError:
             return False
         if not text:
@@ -1483,7 +1491,11 @@ def sniff_content_type(
     # still look like text -- otherwise unregistered binary passes via the
     # extension fallback.
     # EML is a MIME container: binary-CTE attachments may carry NULs.
-    if _is_text_family(spec) and spec.key != "eml" and not _looks_like_text(content):
+    if (
+        _is_text_family(spec)
+        and spec.key != "eml"
+        and not _looks_like_text(content, is_json=spec.key == "json")
+    ):
         raise ContentTypeMismatchError(
             declared_mime,
             "the bytes contain binary data (NUL or control characters) but a text format was declared",
