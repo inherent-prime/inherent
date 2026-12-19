@@ -188,7 +188,6 @@ class DocumentUploadMessage(BaseModel):
         "connection_id",
         "sync_id",
         "uploaded_by",
-        "chunking_strategy",
         mode="before",
     )
     @classmethod
@@ -209,6 +208,16 @@ class DocumentUploadMessage(BaseModel):
             value = v["string"]
             return str(value) if isinstance(value, str) else None
         return None
+
+    @field_validator("chunking_strategy", mode="before")
+    @classmethod
+    def _unwrap_chunking_strategy(cls, v: object) -> object:
+        """Unwrap an Avro ``{"string": v}`` union, accept None, and pass any
+        other value through so malformed input fails validation (poison
+        message) instead of silently becoming None (#198)."""
+        if isinstance(v, dict) and set(v) == {"string"}:
+            return v["string"]
+        return v
 
     model_config = ConfigDict(
         json_schema_extra={

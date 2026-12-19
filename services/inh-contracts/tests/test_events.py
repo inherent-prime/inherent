@@ -481,3 +481,17 @@ def test_upload_event_unwraps_avro_union_for_correlation_id() -> None:
     event["correlation_id"] = {"string": "req-avro"}
 
     assert DocumentUploadMessage(**event).correlation_id == "req-avro"
+
+
+def test_upload_event_unwraps_avro_chunking_strategy() -> None:
+    event = _canonical_upload_event()
+    event["chunking_strategy"] = {"string": "tokens"}
+    assert DocumentUploadMessage(**event).chunking_strategy == "tokens"
+
+
+@pytest.mark.parametrize("bad", [["tokens"], {"string": 42}, {"other": "tokens"}, 5])
+def test_upload_event_rejects_malformed_chunking_strategy(bad: object) -> None:
+    event = _canonical_upload_event()
+    event["chunking_strategy"] = bad
+    with pytest.raises(ValidationError):
+        DocumentUploadMessage(**event)
