@@ -254,3 +254,52 @@ async def test_worker_manager_starts_asr_worker():
     assert asr_calls[0].kwargs["max_concurrent_activities"] == 1
     # All three workers (ingestion, ASR, audit) are entered and drained.
     assert instance.__aenter__.await_count == 3
+
+
+async def test_audio_storage_read_heartbeats_and_does_not_block_loop(
+    monkeypatch, stub_services, heartbeats
+):
+    """A slow storage download heartbeats before ASR starts, off the event loop (#429)."""
+    import time as _time
+
+    from src.temporal import shared_services
+
+    storage = shared_services.get_storage_service()
+    asr_started = threading.Event()
+
+    def slow_read(**_kwargs):
+        _time.sleep(0.15)
+        assert not asr_started.is_set()
+        return b"audio-bytes"
+
+    storage.read_file.side_effect = slow_read
+
+    def fake_asr(_content, _filename):
+        asr_started.set()
+        return "transcript"
+
+    monkeypatch.setitem(extract_module.EXTRACTORS, "audio_asr", fake_asr)
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    t = asyncio.create_task(ticker())
+    try:
+        result = await extract_module._extract_text_inner(_input("a.mp3", "audio/mpeg"))
+    finally:
+        t.cancel()
+    assert result.text_length == len("transcript")
+    assert ticks >= 5  # loop stayed responsive during the blocking read
+    # Several heartbeats went out during the read, before the ASR thread started.
+    assert heartbeats[0]["phase"] == "queued"
+    assert len(heartbeats) >= 4
+
+
+async def test_non_audio_storage_read_sends_no_heartbeat(monkeypatch, stub_services, heartbeats):
+    result = await extract_module._extract_text_inner(_input("a.txt", "text/plain"))
+    assert result.text_length == len("audio-bytes")
+    assert heartbeats == []

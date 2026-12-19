@@ -85,27 +85,22 @@ async def extract_text(input: ExtractTextInput) -> ExtractTextOutput:
         return await _extract_text_inner(input)
 
 
-async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
-    """Inner implementation for text extraction (wrapped by lineage tracking)."""
-    from src.temporal.shared_services import get_staging_service, get_storage_service
-
-    # Fetch file content from storage
-    storage_service = get_storage_service()
-
+def _read_content_from_storage(storage_service: Any, input: ExtractTextInput) -> Any:
+    """Blocking storage read for ``extract_text``; run it off the event loop (#429)."""
     if input.storage_backend == "local":
-        content = storage_service.read_file(
+        return storage_service.read_file(
             path=input.storage_path,
             backend="local",
             bucket=input.storage_bucket,
         )
     elif input.storage_backend == "gcs":
-        content = storage_service.read_file(
+        return storage_service.read_file(
             path=input.storage_path,
             backend="gcs",
             bucket=input.storage_bucket,
         )
     elif input.storage_backend == "s3":
-        content = storage_service.read_file(
+        return storage_service.read_file(
             path=input.storage_path,
             backend="s3",
             bucket=input.storage_bucket,
@@ -125,11 +120,27 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
                 "(ALLOW_URL_BASED_INGESTION is not set) -- see #214"
             )
         if input.storage_url:
-            content = storage_service.read_file_from_url(input.storage_url)
+            return storage_service.read_file_from_url(input.storage_url)
         else:
             raise RuntimeError(f"Storage backend '{input.storage_backend}' requires storage_url")
     else:
         raise RuntimeError(f"Unknown storage backend: {input.storage_backend}")
+
+
+async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
+    """Inner implementation for text extraction (wrapped by lineage tracking)."""
+    from src.temporal.shared_services import get_staging_service, get_storage_service
+
+    # Fetch file content from storage. The read is blocking, so it runs off the
+    # event loop; for audio (2-minute heartbeat_timeout) the activity also
+    # heartbeats while a slow download runs (#429).
+    storage_service = get_storage_service()
+    if _is_audio_asr(input):
+        content = await _run_blocking_with_heartbeat(
+            _read_content_from_storage, storage_service, input
+        )
+    else:
+        content = await asyncio.to_thread(_read_content_from_storage, storage_service, input)
 
     if content is None:
         raise RuntimeError("Failed to fetch document content from storage")
@@ -2514,6 +2525,26 @@ def _heartbeat(details: dict[str, Any]) -> None:
     """Send a Temporal heartbeat; a no-op outside an activity (tests, scripts)."""
     if activity.in_activity():
         activity.heartbeat(details)
+
+
+def _is_audio_asr(input: ExtractTextInput) -> bool:
+    """True when this file takes the ASR path (same resolution as the workflow)."""
+    try:
+        extractor = _resolve_extractor(input.content_type.lower(), input.original_filename)
+    except Exception:  # noqa: BLE001 - unsupported types fail later with the real error
+        return False
+    return extractor is EXTRACTORS["audio_asr"]
+
+
+async def _run_blocking_with_heartbeat(func: Callable[..., Any], *args: Any) -> Any:
+    """Run a blocking call on a thread, heartbeating until it finishes (#429)."""
+    _heartbeat(_AsrProgress().snapshot())
+    task = asyncio.ensure_future(asyncio.to_thread(func, *args))
+    while True:
+        done, _pending = await asyncio.wait({task}, timeout=_ASR_HEARTBEAT_INTERVAL_SECONDS)
+        if done:
+            return await task
+        _heartbeat(_AsrProgress().snapshot())
 
 
 async def _run_asr_with_heartbeat(
