@@ -13,10 +13,24 @@ from unittest.mock import patch
 from src.middleware.request_context import _get_client_ip, _sanitize_request_id
 
 
+class _Headers:
+    """Minimal Starlette-Headers stand-in: values may be a list (repeated fields)."""
+
+    def __init__(self, raw: dict):
+        self._raw = {k: v if isinstance(v, list) else [v] for k, v in raw.items()}
+
+    def get(self, key, default=None):
+        values = self._raw.get(key)
+        return values[0] if values else default
+
+    def getlist(self, key):
+        return list(self._raw.get(key, []))
+
+
 def _req(peer: str | None, headers: dict):
     return SimpleNamespace(
         client=SimpleNamespace(host=peer) if peer else None,
-        headers=headers,
+        headers=_Headers(headers),
     )
 
 
@@ -117,3 +131,11 @@ def test_trusted_hops_in_chain_are_skipped():
 
 def test_malformed_entry_falls_back_to_peer():
     assert _xff("10.0.0.1", "1.2.3.4, garbage", ["10.0.0.0/8"]) == "10.0.0.1"
+
+
+def test_multiple_xff_fields_are_joined_in_wire_order():
+    # Client forged field 1; the ingress appended its own field 2.
+    req = _req("10.0.0.1", {"X-Forwarded-For": ["192.0.2.5", "203.0.113.9"]})
+    with patch("src.middleware.request_context.settings") as s:
+        s.trusted_proxies = ["10.0.0.0/8"]
+        assert _get_client_ip(req) == "203.0.113.9"
