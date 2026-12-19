@@ -133,6 +133,7 @@ from src.mcp_server.audit import (
     record_returned_chunk_ids,
     record_workspace_ids,
 )
+from src.middleware.request_context import current_correlation_id
 from src.models.api_key import APIKeyInfo
 from src.models.conversation import ConversationTurnIn
 from src.models.document import (
@@ -1119,6 +1120,8 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         "storage_url": fields.get("storage_url"),
         "timestamp": now_iso,
         "contract_version": "1.0.0",
+        # Trace id of THIS refresh request, as on REST refresh (#411).
+        "correlation_id": current_correlation_id(),
     }
 
     mq = await get_mq_service()

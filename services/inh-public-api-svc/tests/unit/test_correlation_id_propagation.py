@@ -161,3 +161,45 @@ def test_current_correlation_id_reads_the_request_context(context):
     """Outside a request (worker, script) there is no id; inside, it is the context's."""
     set_request_context(context)  # type: ignore[arg-type]  # None = no request
     assert current_correlation_id() == (context.correlation_id if context else None)
+
+
+async def test_mcp_refresh_event_carries_the_correlation_id():
+    from src.mcp_server import server as mcp_server
+
+    set_request_context(RequestContext(request_id="req-1", correlation_id="mcp-refresh-1"))
+    fields = {
+        "document_id": "doc-1",
+        "workspace_id": WS,
+        "user_id": "u",
+        "filename": "a.txt",
+        "original_filename": "a.txt",
+        "content_type": "text/plain",
+        "size_bytes": 1,
+        "storage_backend": "local",
+        "storage_path": "p",
+    }
+    db = AsyncMock()
+    db.get_document_upload_fields = AsyncMock(return_value=fields)
+    mq = _mq()
+    key = APIKeyInfo(
+        key_id="k",
+        user_id="u",
+        workspace_id=WS,
+        permissions=["read", "write"],  # type: ignore[list-item]
+        rate_limit=100,
+        expires_at=None,
+        status="active",
+    )
+    document = MagicMock(workspace_id=WS)
+    with (
+        patch.object(
+            mcp_server,
+            "_resolve_document_for_user",
+            AsyncMock(return_value=(document, None, None)),
+        ),
+        patch.object(mcp_server, "get_database", AsyncMock(return_value=db)),
+        patch("src.services.mq.get_mq_service", AsyncMock(return_value=mq)),
+    ):
+        await mcp_server._handle_refresh_stale_source(key, {"document_id": "doc-1"})
+
+    assert mq.publish.call_args[0][1]["correlation_id"] == "mcp-refresh-1"
