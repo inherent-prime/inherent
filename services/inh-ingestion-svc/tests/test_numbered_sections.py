@@ -120,3 +120,14 @@ def test_chunking_strategy_field_not_set_by_splitter_itself(profile):
     # strategy) -- the splitter itself leaves it at the ChunkData default.
     chunks = split_numbered_sections(SAMPLE, "doc-1", profile, overlap=0)
     assert all(c.chunking_strategy == "" for c in chunks)
+
+
+def test_prefix_near_budget_does_not_explode_chunk_count(profile):
+    # Budget 200 chars; a ~190-char heading would leave ~10 chars per chunk (#227).
+    small = profile.model_copy(update={"max_tokens": 50})
+    budget = 50 * 4
+    text = "1. TOP\n1.1 " + "H" * 180 + "\n" + "body words here. " * 100
+    chunks = split_numbered_sections(text, "doc-1", small, overlap=0)
+    assert chunks
+    assert len(chunks) <= len(text) // (budget // 8) + 2
+    assert all(len(c.content) <= budget for c in chunks)
