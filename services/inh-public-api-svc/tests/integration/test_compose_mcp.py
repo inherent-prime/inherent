@@ -130,6 +130,7 @@ EXPECTED_HTTP_TOOLS = sorted(
         "list_documents",
         "list_workspaces",
         "refresh_stale_source",
+        "remember",
         "search_documents",
         "upload_document",
         "whoami",
