@@ -203,3 +203,22 @@ async def test_mq_failure_is_a_retryable_tool_error():
     assert result.isError is True
     assert result.structuredContent["error_class"] != "internal_error"
     assert "retry" in result.content[0].text.lower()
+
+
+async def test_overlong_conversation_id_is_rejected_before_publish():
+    """`conv-<ws>-<id>` must fit processed_documents.document_id VARCHAR(100) (#308)."""
+    with _patches() as mq:
+        result = await _remember({"text": "x", "conversation_id": "c" * 120})
+
+    assert result.isError is True
+    assert "too long" in result.content[0].text
+    mq.publish.assert_not_called()
+
+
+async def test_conversation_id_at_the_limit_is_accepted():
+    ext = "c" * (100 - len("conv-ws-1-"))
+    with _patches() as mq:
+        result = await _remember({"text": "x", "conversation_id": ext})
+
+    assert result.isError is False
+    mq.publish.assert_awaited_once()

@@ -126,7 +126,7 @@ from sqlalchemy import text
 from src.api.v1.whoami import build_whoami
 from src.config.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from src.config.settings import settings
-from src.core.exceptions import ServiceUnavailableError
+from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.mcp_server.audit import (
     audit_denied,
     dispatch_and_audit,
@@ -1879,6 +1879,8 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
             external_id=conversation_id,
             turns=[turn],
         )
+    except BadRequestError as exc:
+        return [TextContent(type="text", text=f"Error: memory not saved: {exc.detail}")]
     except ServiceUnavailableError as exc:
         # intake_turns' own message already says a retry is safe.
         return [TextContent(type="text", text=f"Error: memory not saved: {exc.detail}")]
