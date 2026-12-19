@@ -140,6 +140,20 @@ def _is_trusted_proxy(peer: str, entries: list[str]) -> bool:
     return any(addr.version == net.version and addr in net for net in networks)
 
 
+def _normalize_forwarded_entry(entry: str) -> str:
+    """Strip whitespace, ``[...]`` brackets and a port from one X-Forwarded-For entry.
+
+    Handles ``1.2.3.4:port`` (Azure App Gateway), ``[v6]`` and ``[v6]:port``;
+    a bare IPv6 address is left untouched. Validity is checked by the caller.
+    """
+    value = entry.strip()
+    if value.startswith("["):
+        return value[1:].split("]", 1)[0]
+    if value.count(":") == 1:
+        return value.split(":", 1)[0]
+    return value
+
+
 def _get_client_ip(request: Request) -> str | None:
     """Extract the client IP, trusting forwarded headers only from a proxy.
 
@@ -157,15 +171,16 @@ def _get_client_ip(request: Request) -> str | None:
             # Walk right-to-left: the leftmost entries are client-controlled,
             # so the real client is the first entry not added by a trusted
             # proxy (#336). A malformed entry means the chain is unreliable.
-            for entry in reversed(forwarded_for.split(",")):
-                candidate = entry.strip()
+            candidates = [_normalize_forwarded_entry(e) for e in forwarded_for.split(",")]
+            for candidate in reversed(candidates):
                 try:
                     ipaddress.ip_address(candidate)
                 except ValueError:
                     return peer
                 if not _is_trusted_proxy(candidate, settings.trusted_proxies):
                     return candidate
-            return peer
+            # Every hop is a trusted proxy: the leftmost is the origin.
+            return candidates[0]
         real_ip = request.headers.get("X-Real-IP")
         if real_ip:
             return real_ip
