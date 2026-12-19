@@ -92,3 +92,10 @@ def test_publish_builds_and_pushes_an_asr_ingestion_variant() -> None:
     # sha-<sha>-asr), and :latest-asr moves only on final releases.
     assert "suffix=${{ matrix.suffix }}" in publish
     assert ":latest${{ matrix.suffix }}" in publish
+
+
+def test_latest_promotion_requires_tag_ref_and_strict_semver() -> None:
+    # #430: a branch such as `vnext` (manual dispatch) must never move :latest.
+    publish = (Path(__file__).resolve().parents[1] / ".github/workflows/publish.yml").read_text()
+    assert '"${GITHUB_REF_TYPE}" == "tag"' in publish
+    assert r"=~ ^v[0-9]+\.[0-9]+\.[0-9]+$" in publish
