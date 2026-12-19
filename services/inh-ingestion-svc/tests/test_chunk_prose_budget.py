@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.temporal.activities.chunk import _chunk_by_paragraphs, _chunk_by_sentences
+from src.temporal.activities.chunk import _chunk_by_paragraphs, _chunk_by_sentences, _chunk_by_size
 
 MAX = 100
 
@@ -47,7 +47,7 @@ def test_whitespace_split_keeps_words_whole():
 
 # --- header-block prose path and guards (#227, #198) ---
 
-from src.temporal.activities.chunk import _chunk_by_size, _chunk_prose  # noqa: E402
+from src.temporal.activities.chunk import _chunk_prose  # noqa: E402
 
 
 def test_header_near_budget_does_not_explode_into_tiny_chunks():
@@ -79,3 +79,8 @@ def test_non_positive_size_raises(size):
 def test_tokens_strategy_has_no_redundant_final_chunk():
     chunks = _chunk_by_size("a" * 300, "d", 300, 200)
     assert [(c.start_char, c.end_char) for c in chunks] == [(0, 300)]
+
+
+def test_size_strategy_rejects_non_positive_size():
+    with pytest.raises(ValueError):
+        _chunk_by_size("abc", "d", 0, 0)

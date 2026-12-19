@@ -197,6 +197,10 @@ async def _chunk_text_inner(input: ChunkTextInput) -> ChunkTextOutput:
     # TEI's silent server-side truncation.
     char_cap = _token_budget_char_cap(settings.embedding_max_tokens)
     max_size = min(requested_max, char_cap)
+    if max_size <= 0 or overlap < 0:
+        raise ValueError(
+            f"invalid chunking config: max_chunk_size={max_size}, chunk_overlap={overlap}"
+        )
 
     # Strategy resolution precedence (#129): per-document override > registry
     # chunking_hint > global config. `input.strategy` is the pre-#129 explicit
@@ -382,6 +386,8 @@ async def _chunk_text_inner(input: ChunkTextInput) -> ChunkTextOutput:
 
 def _chunk_by_size(text: str, document_id: str, max_size: int, overlap: int) -> list[ChunkData]:
     """Split text into fixed-size chunks with overlap."""
+    if max_size <= 0:
+        raise ValueError(f"max_size must be positive, got {max_size}")
     chunks = []
     start = 0
     chunk_index = 0

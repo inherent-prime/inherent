@@ -131,3 +131,21 @@ def test_prefix_near_budget_does_not_explode_chunk_count(profile):
     assert chunks
     assert len(chunks) <= len(text) // (budget // 8) + 2
     assert all(len(c.content) <= budget for c in chunks)
+
+
+def test_prefix_near_budget_with_large_overlap_is_bounded(profile):
+    small = profile.model_copy(update={"max_tokens": 100})  # budget 400
+    text = "1. TOP\n1.1 " + "H" * 190 + "\n" + "a. " * 1667
+    chunks = split_numbered_sections(text, "doc-1", small, overlap=200)
+    assert len(chunks) <= len(text) // (400 // 8) * 2 + 2
+    assert all(len(c.content) <= 400 for c in chunks)
+
+
+def test_dropped_prefix_keeps_own_heading(profile):
+    small = profile.model_copy(update={"max_tokens": 50})
+    heading = "1.1 " + "H" * 180
+    text = "1. TOP\n" + heading + "\n" + "body words here. " * 100
+    chunks = split_numbered_sections(text, "doc-1", small, overlap=0)
+    sub = [c for c in chunks if c.section_heading == heading]
+    assert sub[0].content.startswith(heading[:40])
+    assert sub[0].start_char == text.index(heading)
