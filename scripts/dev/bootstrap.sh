@@ -67,7 +67,9 @@ WORKSPACE_NAME_B="${WORKSPACE_NAME_B:-Local Dev Workspace B}"
 
 # Principal C -- a USER-scoped key (api_keys.workspace_id NULL) for a user who
 # owns TWO workspaces, so the live E2E can exercise get_authorized_workspace_ids'
-# user-scoped fan-out (#261). Seeded together with B (same gate); separate user
+# user-scoped fan-out (#261). Seeded ONLY when API_KEY is the local dev default
+# (stricter than B: C is user-scoped with write perms, so a published key on a
+# real deployment would reach every workspace that user owns). Separate user
 # and workspaces, so it cannot affect A's or B's tests.
 API_KEY_C="${API_KEY_C:-ink_dev_local_key_003}"
 USER_ID_C="${USER_ID_C:-user_local_003}"
@@ -112,9 +114,17 @@ else
   seed_b_reason="API_KEY is not the local dev default and SEED_PRINCIPAL_B is unset"
 fi
 
+seed_c=false
+if [[ "$seed_b" == true && "$API_KEY" == "$LOCAL_DEV_API_KEY" ]]; then
+  seed_c=true
+fi
+
 keys_to_check=("$API_KEY")
 if [[ "$seed_b" == true ]]; then
-  keys_to_check+=("$API_KEY_B" "$API_KEY_C")
+  keys_to_check+=("$API_KEY_B")
+fi
+if [[ "$seed_c" == true ]]; then
+  keys_to_check+=("$API_KEY_C")
 fi
 for key in "${keys_to_check[@]}"; do
   if [[ "$key" != ink_* ]]; then
@@ -123,9 +133,21 @@ for key in "${keys_to_check[@]}"; do
   fi
 done
 
+# Collision checks run before any write: an upsert on a shared workspace id
+# would silently reassign that workspace's owner.
 if [[ "$seed_b" == true ]]; then
   if [[ "$API_KEY" == "$API_KEY_B" || "$WORKSPACE_ID" == "$WORKSPACE_ID_B" || "$USER_ID" == "$USER_ID_B" ]]; then
     echo "Error: principals A and B must differ in key, workspace and user." >&2
+    exit 1
+  fi
+fi
+if [[ "$seed_c" == true ]]; then
+  if [[ "$API_KEY_C" == "$API_KEY" || "$API_KEY_C" == "$API_KEY_B" \
+    || "$USER_ID_C" == "$USER_ID" || "$USER_ID_C" == "$USER_ID_B" \
+    || "$WORKSPACE_ID_C1" == "$WORKSPACE_ID_C2" \
+    || "$WORKSPACE_ID_C1" == "$WORKSPACE_ID" || "$WORKSPACE_ID_C1" == "$WORKSPACE_ID_B" \
+    || "$WORKSPACE_ID_C2" == "$WORKSPACE_ID" || "$WORKSPACE_ID_C2" == "$WORKSPACE_ID_B" ]]; then
+    echo "Error: principal C must differ from A and B in key, user and workspaces." >&2
     exit 1
   fi
 fi
@@ -219,11 +241,14 @@ seed_principal "$API_KEY" "$KEY_ID" "$USER_ID" "$WORKSPACE_ID" "$KEY_NAME" "$WOR
 if [[ "$seed_b" == true ]]; then
   echo "Seeding second principal for tenancy tests (${seed_b_reason})..."
   seed_principal "$API_KEY_B" "$KEY_ID_B" "$USER_ID_B" "$WORKSPACE_ID_B" "$KEY_NAME_B" "$WORKSPACE_NAME_B"
+fi
+if [[ "$seed_c" == true ]]; then
   echo "Seeding user-scoped principal C (workspace fan-out test)..."
   seed_workspace "$USER_ID_C" "$WORKSPACE_ID_C1" "Local Dev Workspace C1"
   seed_workspace "$USER_ID_C" "$WORKSPACE_ID_C2" "Local Dev Workspace C2"
   seed_principal "$API_KEY_C" "" "$USER_ID_C" "" "Local Dev Key C (user-scoped)" ""
-else
+fi
+if [[ "$seed_b" != true ]]; then
   echo "Skipping the second (tenancy-test) principal: ${seed_b_reason}."
   echo "  No '${API_KEY_B:0:12}...' key was created. Set SEED_PRINCIPAL_B=1 (and"
   echo "  override API_KEY_B / WORKSPACE_ID_B / USER_ID_B) if you really want one."
@@ -248,6 +273,10 @@ Second principal (tenancy isolation tests; separate user AND workspace):
   API key       : ${API_KEY_B}
   Workspace ID  : ${WORKSPACE_ID_B}
   User ID       : ${USER_ID_B}
+EOF
+fi
+if [[ "$seed_c" == true ]]; then
+  cat <<EOF
 
 User-scoped key (workspace_id NULL; owns ${WORKSPACE_ID_C1} and ${WORKSPACE_ID_C2}):
 
