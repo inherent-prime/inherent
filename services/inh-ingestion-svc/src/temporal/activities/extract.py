@@ -2538,11 +2538,18 @@ async def _run_asr_with_heartbeat(
     future = asyncio.get_running_loop().run_in_executor(
         _asr_executor, ctx.run, extractor, content, filename
     )
-    while True:
-        done, _pending = await asyncio.wait({future}, timeout=_ASR_HEARTBEAT_INTERVAL_SECONDS)
-        if done:
-            return await future
-        _heartbeat(progress.snapshot())
+    try:
+        while True:
+            done, _pending = await asyncio.wait({future}, timeout=_ASR_HEARTBEAT_INTERVAL_SECONDS)
+            if done:
+                return await future
+            _heartbeat(progress.snapshot())
+    except asyncio.CancelledError:
+        # Cancelling this coroutine alone leaves the queued executor job alive,
+        # so cancelled audio would be transcribed later. Cancel removes it if
+        # it has not started; a running Whisper call cannot be interrupted.
+        future.cancel()
+        raise
 
 
 # Coarse citation markers every N seconds of audio (time-based, not every
