@@ -80,10 +80,10 @@ Both accept `page` (default 1) and `page_size` (default 20, capped at 100).
 
 | Method | Path | Permission | Purpose |
 | --- | --- | --- | --- |
-| POST | `/v1/documents` | `write` | Upload (multipart `file`) for async ingestion. `201` with `document_id`, `status: "pending"`. Workspace required. Identical content dedupes to the existing document |
+| POST | `/v1/documents` | `write` | Upload (multipart `file`) for async ingestion. `201` with `document_id`, `status: "pending"`. Workspace required. Identical content dedupes to the existing document. Optional form field `chunking_strategy` (`tokens` / `sentences` / `paragraphs`) forces one strategy for this document instead of the format's default (stored, so refresh keeps it; re-uploading identical content with a different value reindexes); any other value is `422` |
 | GET | `/v1/documents` | `read` | List documents. Query: `page`, `page_size` (1–100, default 20) |
 | GET | `/v1/documents/{id}` | `read` | Document metadata (`status`, `chunk_count`, `mime_type`, timestamps). `404` if not found |
-| DELETE | `/v1/documents/{id}` | `write` | Delete document + vectors + chunks + stored bytes. `204`; `404` if already gone; `503` if vector cleanup fails or stalls (metadata retained, retry safe even after partial cleanup) |
+| DELETE | `/v1/documents/{id}` | `write` | Delete document + vectors + chunks + stored bytes. `204`; `404` if already gone; `503` if vector cleanup fails or stalls (metadata retained, retry safe even after partial cleanup). On success publishes `document.deleted` to `MQ_DELETE_TOPIC` (best-effort, never fails the delete) |
 | GET | `/v1/documents/{id}/lineage` | `read` | Provenance + freshness: `source_uri` (this engine's stored copy), `source_url` (the original file's link in its source system, `null` when none), `content_hash`, `ingested_at`, `is_stale`. Optional `chunk_id` query param |
 | POST | `/v1/documents/{id}/refresh` | `write` + `read` | Re-ingest an uploaded document to clear staleness. `404` if missing; `503` on DB/MQ failure. On MQ failure a retried compensation marks the document `failed`; if retries exhaust it can remain `pending` (CRITICAL log + `document_compensation_exhausted_total` metric) — check document status before retrying |
 
@@ -224,6 +224,17 @@ This purges captured events and labeled cases only -- `eval_feedback`,
 scorecard can report `eval_case_count: 0` next to a completed prior run
 after the purge; it is not a full reset of the workspace's evals data.
 Response: `{"deleted": <events>, "cases_deleted": <cases, 0 unless include_cases=true>}`.
+
+## Request tracing (#411)
+
+Send `X-Correlation-ID` (or only `X-Request-ID`) to choose the trace id; without
+either the API generates one and returns it as `X-Request-ID`. The id is
+sanitized (`A-Z a-z 0-9 . _ -`, max 128 chars) and appears as `correlation_id`
+in public-api logs. Uploads, refreshes, document deletes and conversation turns
+also carry it on their MQ event, so the ingestion service logs the same
+`correlation_id` while it handles the message and echoes it on
+`document.processed` / `document.failed`. Search a request across services by
+that one id.
 
 ## Rate limiting
 

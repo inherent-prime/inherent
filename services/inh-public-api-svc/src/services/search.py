@@ -1241,6 +1241,7 @@ class SearchService:
                     content_risk_reasons
                     tags
                     section_heading
+                    chunking_strategy
                     reuse_count
                     _additional {{ id score certainty distance }}
                 }}

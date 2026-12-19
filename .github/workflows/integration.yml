@@ -1,7 +1,7 @@
 name: Integration & Eval-Gate Ratchet
 
-# This workflow runs three jobs, and only the first is a "test" in the usual
-# sense -- the other two mutate repo state as a side effect (#156):
+# This workflow runs four jobs. Jobs 1 and 4 are tests in the usual sense;
+# the other two mutate repo state as a side effect (#156):
 #   1. compose-integration   - Compose-backed ingestion-to-search integration
 #                               test (#15): boots the full local stack incl.
 #                               the embedding service, runs the retrieval-eval
@@ -13,6 +13,8 @@ name: Integration & Eval-Gate Ratchet
 #   3. eval-regression-alert - MUTATES THE ISSUE TRACKER: files or updates a
 #                               GitHub issue when the retrieval-eval gate
 #                               regresses.
+#   4. asr-integration       - Real faster-whisper transcription plus the
+#                               Compose audio E2E on the ASR overlay (#433).
 # Job 1 is slow (it builds and boots the full local stack), so this workflow
 # does NOT run on every PR and does NOT gate merge. It runs on pushes to
 # main, nightly, and on demand.
@@ -281,6 +283,105 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v
+
+  # Real speech-to-text (#433). Every other lane runs without the `asr` extra,
+  # so the ASR unit tests use a fake faster-whisper and the Compose audio E2E
+  # skips on the placeholder transcript -- a broken decode or model path
+  # would stay green. This job installs the extra, runs real Whisper, and
+  # boots the stack with docker-compose.asr.yml. Both test steps fail on any
+  # skip. A separate job (not more steps in compose-integration) so the eval
+  # gate's stack is unchanged and an ASR failure is attributed to ASR.
+  #
+  # Cost: one more stack build + boot (~10-15 min runner time) per run of
+  # this workflow, which is off the PR path (main pushes, nightly, dispatch).
+  # The `tiny` model (~75 MB) keeps downloads small; the host cache is
+  # restored by actions/cache, the stack's `asr_hf_cache` volume downloads
+  # it fresh each run.
+  asr-integration:
+    name: Real ASR (faster-whisper) + Compose audio E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # Read by the unit test and, through docker-compose.asr.yml's
+      # ${ASR_MODEL_SIZE:-base}, by the ingestion container.
+      ASR_MODEL_SIZE: "tiny"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Cache Whisper model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-${{ env.ASR_MODEL_SIZE }}-v1
+
+      - name: Install ingestion deps with the asr extra
+        working-directory: services/inh-ingestion-svc
+        run: uv sync --frozen --extra dev --extra asr --group dev
+
+      # No Postgres needed: test_audio_asr.py overrides the DB fixture.
+      - name: Real Whisper transcription (skips forbidden)
+        working-directory: services/inh-ingestion-svc
+        run: |
+          set -o pipefail
+          uv run pytest tests/test_audio_asr.py -k TestRealWhisperTranscription --no-cov -rs | tee pytest.log
+          if grep -q '^SKIPPED' pytest.log; then
+            echo "::error::Real Whisper test skipped. The asr extra must be installed (#433)."
+            exit 1
+          fi
+
+      - name: Create .env
+        run: cp .env.example .env
+
+      - name: Start the Compose stack with the ASR overlay
+        run: docker compose -f docker-compose.yml -f docker-compose.asr.yml up -d --build --wait
+
+      - name: Wait for the public API to be healthy
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:18000/health >/dev/null 2>&1; then
+              echo "public API healthy"; exit 0
+            fi
+            echo "waiting for public API ($i)..."; sleep 5
+          done
+          echo "::error::public API did not become healthy in time"; exit 1
+
+      - name: Bootstrap dev workspace and API key
+        run: make bootstrap
+
+      - name: Install public-api deps
+        working-directory: services/inh-public-api-svc
+        run: uv sync --frozen --extra dev --group dev
+
+      # INTEGRATION_EXPECT_ASR turns the placeholder-transcript skip into a
+      # failure; the SKIPPED grep also catches the "stack unreachable" skip.
+      - name: Compose audio E2E (skips forbidden)
+        working-directory: services/inh-public-api-svc
+        env:
+          INTEGRATION_EXPECT_ASR: "1"
+          INTEGRATION_TIMEOUT: "600"
+        run: |
+          set -o pipefail
+          uv run pytest tests/integration/test_compose_audio.py -m compose --no-cov -rs | tee pytest.log
+          if grep -q '^SKIPPED' pytest.log; then
+            echo "::error::Compose audio E2E skipped. The ASR stack must transcribe (#433)."
+            exit 1
+          fi
+
+      - name: Dump Compose logs on failure
+        if: failure()
+        run: |
+          echo "### ingestion (full)"; docker compose -f docker-compose.yml -f docker-compose.asr.yml logs --no-color inh-ingestion-svc || true
+          echo "### other services (tail)"; docker compose -f docker-compose.yml -f docker-compose.asr.yml logs --no-color --tail=200 || true
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.asr.yml down -v
 
   # Retrieval-eval hard gate lives inside the pytest assertion itself
   # (tests/evals/test_compose_retrieval_regression.py), so a regression already

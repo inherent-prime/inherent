@@ -308,7 +308,19 @@ Default Compose leaves audio extraction as a **placeholder**
 See **[Optional audio ASR](../reference/audio-asr.md)** for the full flow,
 why `docker-compose.asr.yml` exists, extraction behavior, and guardrails.
 
-### Enable with Compose overlay
+### Enable with published images (no checkout)
+
+```bash
+inherent up --asr
+# or, with the release compose file directly (set INHERENT_API_KEY,
+# INGESTION_API_KEY, POSTGRES_PASSWORD and WEAVIATE_API_KEY in the env file):
+INHERENT_ASR=1 docker compose --env-file .env -f docker-compose.release.yml up -d
+```
+
+Both pull `ingestion-svc:<version>-asr`, the release image built with
+`WITH_ASR=1` (#430). Releases before #430 do not publish it.
+
+### Enable with Compose overlay (source build)
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.asr.yml up --build -d
@@ -338,9 +350,10 @@ into the Compose volume or `HF_HOME`:
 - Typical cache root: `~/.cache/huggingface` on the host, or the
   `asr_hf_cache` Docker volume
 
-Without network and without a seeded cache, model load fails and extraction
-falls back to the placeholder (or fails loudly if you treat load errors as
-hard — today load failures return the placeholder).
+Without network and without a seeded cache, model load fails: the extract step
+retries, then the document is marked `failed` with an `ASR model could not be
+loaded` error (#428). The placeholder is used only when the `asr` extra is not
+installed.
 
 Env knobs: see [Configuration — Optional ASR](../reference/configuration.md).
 Architecture and overlay rationale: [Optional audio ASR](../reference/audio-asr.md).

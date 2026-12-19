@@ -560,6 +560,7 @@ class DatabaseService:
         content_hash: str | None = None,
         metadata: dict | None = None,
         uploaded_by: str | None = None,
+        chunking_strategy: str | None = None,
     ) -> None:
         """Persist (or reset) a 'pending' row in processed_documents.
 
@@ -580,6 +581,10 @@ class DatabaseService:
         ``content_hash`` is the document-level dedup key (#75). When None (e.g. a
         refresh that re-publishes a stored row without re-reading bytes) the
         existing stored hash is preserved via COALESCE rather than being wiped.
+
+        ``chunking_strategy`` is the per-document override (#198), stored so
+        refresh can replay it. It is overwritten (not COALESCEd): callers pass
+        the stored value on refresh and the new request's value on re-upload.
         """
         import json
 
@@ -591,12 +596,14 @@ class DatabaseService:
                         document_id, workspace_id, user_id, uploaded_by,
                         filename, original_filename, content_type, size_bytes,
                         storage_backend, storage_path, storage_bucket, storage_url,
-                        content_hash, status, error_message, chunk_count, metadata
+                        content_hash, status, error_message, chunk_count, metadata,
+                        chunking_strategy
                     ) VALUES (
                         :document_id, :workspace_id, :user_id, :uploaded_by,
                         :filename, :original_filename, :content_type, :size_bytes,
                         :storage_backend, :storage_path, :storage_bucket, :storage_url,
-                        :content_hash, 'pending', NULL, 0, CAST(:metadata AS JSONB)
+                        :content_hash, 'pending', NULL, 0, CAST(:metadata AS JSONB),
+                        :chunking_strategy
                     )
                     ON CONFLICT (document_id) DO UPDATE SET
                         workspace_id = EXCLUDED.workspace_id,
@@ -619,6 +626,7 @@ class DatabaseService:
                         error_message = NULL,
                         chunk_count = 0,
                         metadata = EXCLUDED.metadata,
+                        chunking_strategy = EXCLUDED.chunking_strategy,
                         updated_at = NOW()
                     """
                 ),
@@ -627,6 +635,7 @@ class DatabaseService:
                     "workspace_id": workspace_id,
                     "user_id": user_id,
                     "uploaded_by": uploaded_by,
+                    "chunking_strategy": chunking_strategy,
                     "filename": filename,
                     "original_filename": original_filename,
                     "content_type": content_type,
@@ -775,6 +784,9 @@ class DatabaseService:
         original ``document.uploaded`` MQ message carried. Returns ``None`` when
         the row does not exist (or is not in this workspace), so the caller can
         404 without leaking cross-workspace existence.
+
+        ``external_id`` (conversation documents, #306) is included so the
+        delete path can put it on the ``document.deleted`` event (#406).
         """
         async with self.session() as session:
             result = await session.execute(
@@ -782,7 +794,8 @@ class DatabaseService:
                     """
                     SELECT document_id, workspace_id, user_id, uploaded_by,
                            filename, original_filename, content_type, size_bytes,
-                           storage_backend, storage_path, storage_bucket, storage_url
+                           storage_backend, storage_path, storage_bucket, storage_url,
+                           external_id, chunking_strategy
                     FROM processed_documents
                     WHERE document_id = :document_id AND workspace_id = :workspace_id
                 """
@@ -814,10 +827,13 @@ class DatabaseService:
                     SELECT document_id, chunk_count, size_bytes
                     FROM processed_documents
                     WHERE document_id = :document_id AND workspace_id = :workspace_id
+                    FOR UPDATE
                 """
                 ),
                 {"document_id": document_id, "workspace_id": workspace_id},
             )
+            # FOR UPDATE makes a concurrent delete wait here, then re-read an
+            # absent row: exactly one transaction wins (#406).
             row = result.fetchone()
             if not row:
                 return None
@@ -829,7 +845,7 @@ class DatabaseService:
                 text("DELETE FROM document_chunks WHERE document_id = :document_id"),
                 {"document_id": document_id},
             )
-            await session.execute(
+            removed = await session.execute(
                 text(
                     """
                     DELETE FROM processed_documents
@@ -838,6 +854,11 @@ class DatabaseService:
                 ),
                 {"document_id": document_id, "workspace_id": workspace_id},
             )
+            if removed.rowcount != 1:
+                # Defence in depth: never decrement counters for a row this
+                # transaction did not remove.
+                await session.rollback()
+                return None
             # Keep the workspace counters truthful (ingestion incremented them);
             # clamp at zero so a drifted counter can't go negative.
             await session.execute(

@@ -17,7 +17,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from inh_contracts.file_types import AUDIO_MAX_SIZE_BYTES
 
+from src.config.constants import MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.services import document_intake
 
@@ -197,11 +199,10 @@ class TestIntakeDocumentValidation:
                 content_type="text/plain",
             )
 
-    async def test_oversized_audio_inherits_global_50mb_cap(self, mock_db, mock_storage, mock_mq):
-        """#128: audio specs leave max_size_bytes=None so they inherit the
-        global 50 MiB cap — must not silently raise the upload limit.
-        Size is checked before magic sniff, so any payload over the cap is
-        enough to pin the gate."""
+    async def test_oversized_audio_rejected_at_50mb_cap(self, mock_db, mock_storage, mock_mq):
+        """#128/#431: audio is capped at 50 MiB (its own per-format cap,
+        equal to today's global cap). Size is checked before magic sniff, so
+        any payload over the cap is enough to pin the gate."""
         big_content = b"x" * (50 * 1024 * 1024 + 1)
         p1, p2 = _patches(mock_storage, mock_mq)
         with p1, p2, pytest.raises(BadRequestError) as exc_info:
@@ -216,6 +217,38 @@ class TestIntakeDocumentValidation:
         assert "50 MB" in exc_info.value.detail
         mock_storage.upload_file.assert_not_awaited()
         mock_db.create_or_reset_pending_document.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "filename,content_type",
+        [("long.mp3", "audio/mpeg"), ("long.wav", "audio/wav"), ("long.m4a", "audio/mp4")],
+    )
+    async def test_audio_cap_holds_when_global_cap_is_raised(
+        self, mock_db, mock_storage, mock_mq, filename, content_type
+    ):
+        """#431: the audio cap comes from the spec's `max_size_bytes`, not the
+        global default -- raising MAX_UPLOAD_SIZE_BYTES for documents must not
+        admit longer recordings."""
+        big_content = b"x" * (AUDIO_MAX_SIZE_BYTES + 1)
+        p1, p2 = _patches(mock_storage, mock_mq)
+        raised_global = patch.object(
+            document_intake, "MAX_UPLOAD_SIZE_BYTES", AUDIO_MAX_SIZE_BYTES * 4
+        )
+        with p1, p2, raised_global, pytest.raises(BadRequestError) as exc_info:
+            await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=big_content,
+                filename=filename,
+                content_type=content_type,
+            )
+        assert "50 MB" in exc_info.value.detail
+        mock_storage.upload_file.assert_not_awaited()
+
+    def test_audio_cap_never_exceeds_global_cap(self):
+        """#431: the upload body is buffered in memory; a per-format audio cap
+        above the global cap would widen the memory ceiling."""
+        assert AUDIO_MAX_SIZE_BYTES <= MAX_UPLOAD_SIZE_BYTES
 
 
 class TestIntakeDocumentExplicitlyRejectedLegacyFormats:
@@ -338,6 +371,23 @@ class TestIntakeDocumentExtensionFallback:
                 user_id="test-user-id",
                 content_bytes=b"\x89PNG\r\n\x1a\n fake png bytes",
                 filename="malicious.py",
+                content_type="application/octet-stream",
+            )
+
+    async def test_octet_stream_unregistered_binary_with_code_extension_rejected(
+        self, mock_db, mock_storage, mock_mq
+    ):
+        """#194: binary that matches NO registered signature (here an ELF-like
+        blob with NULs) must not pass just because the extension resolves a
+        signature-less text type."""
+        p1, p2 = _patches(mock_storage, mock_mq)
+        with p1, p2, pytest.raises(BadRequestError):
+            await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64,
+                filename="payload.py",
                 content_type="application/octet-stream",
             )
 
@@ -635,6 +685,52 @@ class TestIntakeDocumentDedup:
         mock_db.create_or_reset_pending_document.assert_not_awaited()
         mock_mq.publish.assert_not_awaited()
         mock_storage.upload_file.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "stored,requested,reindexes",
+        [
+            (None, "tokens", True),  # override added to a default-chunked doc
+            ("sentences", "tokens", True),  # override changed
+            ("tokens", "tokens", False),  # same override: still dedups
+            ("tokens", None, False),  # no override: still dedups
+            (None, None, False),  # legacy NULL row: unchanged behavior
+        ],
+    )
+    async def test_content_hash_match_chunking_override(
+        self, mock_db, mock_storage, mock_mq, stored, requested, reindexes
+    ):
+        """#198: a changed override must reindex the same document, not be dropped."""
+        existing_id = "already-ingested-id"
+        mock_db.get_document_id_by_content_hash = AsyncMock(return_value=existing_id)
+        mock_db.get_document = AsyncMock(
+            return_value=SimpleNamespace(
+                status="processed", name="a.txt", mime_type="text/plain", size_bytes=8
+            )
+        )
+        mock_db.get_document_upload_fields = AsyncMock(
+            return_value={"storage_url": "s3://b/a.txt", "chunking_strategy": stored}
+        )
+
+        p1, p2 = _patches(mock_storage, mock_mq)
+        with p1, p2:
+            result = await document_intake.intake_document(
+                database=mock_db,
+                workspace_id="test-workspace-id",
+                user_id="test-user-id",
+                content_bytes=b"verbatim",
+                filename="a.txt",
+                content_type="text/plain",
+                chunking_strategy=requested,
+            )
+
+        assert result.document_id == existing_id
+        if reindexes:
+            kwargs = mock_db.create_or_reset_pending_document.await_args.kwargs
+            assert kwargs["chunking_strategy"] == requested
+            assert mock_mq.publish.await_args.args[1]["chunking_strategy"] == requested
+        else:
+            mock_db.create_or_reset_pending_document.assert_not_awaited()
+            mock_mq.publish.assert_not_awaited()
 
     async def test_content_hash_match_failed_doc_reindexes(self, mock_db, mock_storage, mock_mq):
         """A content match on a 'failed' document must still re-index to recover."""

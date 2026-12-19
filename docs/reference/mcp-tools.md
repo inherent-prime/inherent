@@ -29,7 +29,7 @@ claude mcp add --transport http inherent https://api.inherent.sh/mcp \
   a tool argument removes that surface entirely. Missing/invalid/expired
   keys get the same 401 REST returns, before any JSON-RPC request is even
   parsed.
-- **Tool surface: 16 of 20.** `verify_claim`, `search_memory`,
+- **Tool surface: 17 of 21.** `verify_claim`, `search_memory`,
   `get_citations`, and `report_feedback` are not advertised and cannot be
   called by name over HTTP
   (see [Surface difference](#surface-difference-http-vs-stdio) below) —
@@ -46,6 +46,10 @@ claude mcp add --transport http inherent https://api.inherent.sh/mcp \
   `structuredContent` (e.g. `authorization_failed`, `not_found`,
   `validation_error`, `unknown_tool`, `internal_error`, `quota_exceeded`)
   instead of the plain prose stdio still returns.
+- A successful call whose text embeds a fenced ```json `structured` block
+  also returns that same object as `structuredContent`, on both transports
+  (#409). The text content is unchanged. `get_document`, `upload_document`,
+  `report_feedback` and `get_retrieval_health` return JSON text only.
 
 ### Per-identity entitlements and quotas (#309)
 
@@ -72,10 +76,12 @@ Four limits, all optional (absent = unlimited):
 | `calls_per_minute` | Burst ceiling | every tool call |
 | `calls_per_month` | Total tool calls | every tool call |
 | `writes_per_day` | Calls to `permission: "write"` tools | write tools only |
-| `max_documents` | Existing-document cap | `upload_document` only |
+| `max_documents` | Existing-document cap | `upload_document`, and `remember` when it starts a new conversation |
 
-`max_documents` is deliberately checked only against `upload_document` —
-the one tool that can increase a workspace's document count — never
+`max_documents` is deliberately checked only against the tools that can
+increase a workspace's document count — `upload_document`, and `remember`
+when it creates a new conversation (no `conversation_id`, or one with no
+stored conversation yet; appending to an existing one is not counted) — never
 against `delete_document` or `refresh_stale_source`. Both of those also
 carry `permission: "write"` (so `writes_per_day` still counts them), but
 blocking `delete_document` at the cap would trap a caller with no way back
@@ -353,12 +359,30 @@ name list maintained separately):
 
 ## Tools
 
-The full, stdio-side catalogue (all 20 tools). The **HTTP** column marks
+The full, stdio-side catalogue (all 21 tools). The **HTTP** column marks
 whether a tool is also on the Streamable HTTP surface (see
 [Surface difference](#surface-difference-http-vs-stdio) above). On
 stdio every tool requires `api_key` (string) as a schema argument; on HTTP
 the key is a header and `api_key` never appears in the schema. Additional
 parameters below.
+
+### Behaviour annotations (#308)
+
+Every tool advertises MCP `annotations` on `tools/list` (both transports).
+Clients use them to decide which calls need a confirmation. All tools set
+`openWorldHint: false`: they act only on this deployment's knowledge base.
+
+| Kind | Hints | Tools |
+| --- | --- | --- |
+| Read-only | `readOnlyHint: true` | `search_documents`, `search_memory`, `get_citations`, `list_documents`, `get_document`, `list_chunks`, `get_document_context`, `explain_lineage`, `verify_claim`, `get_retrieval_health`, `list_workspaces`, `whoami`, vertical-pack profile tools |
+| Write, idempotent | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` | `remember`, `report_feedback` |
+| Write, additive | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false` | `create_chunk`, `create_workspace` |
+| Destructive | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` | `delete_document`, `delete_chunk`, `edit_chunk`, `upload_document` (filename dedup replaces content) |
+| Destructive, not idempotent | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` | `refresh_stale_source` (replaces chunks, discarding manual edits) |
+
+`ToolDef.annotations` has no default, and
+`tests/contract/test_mcp_tool_annotations.py` pins every tool's hints, so a
+new tool cannot ship without them.
 
 ### Search (`search` permission)
 
@@ -387,12 +411,13 @@ parameters below.
 
 | Tool | HTTP | Parameters | Purpose | REST twin |
 | --- | --- | --- | --- | --- |
-| `upload_document` | ✅ | `filename`, `content` (required); `content_type` (optional — omit it: derived from `filename`'s extension, see below), `workspace_id` | **Text-only** ingestion sharing REST's validate/dedup/store/enqueue pipeline. Binary formats (PDF/DOCX/PNG) and JSON are REST-only — use `POST /v1/documents`. If the key owns several workspaces, `workspace_id` is required | `POST /v1/documents` |
+| `upload_document` | ✅ | `filename`, `content` (required); `content_type` (optional — omit it: derived from `filename`'s extension, see below), `workspace_id`, `chunking_strategy` (optional: `tokens` / `sentences` / `paragraphs`, same as REST) | **Text-only** ingestion sharing REST's validate/dedup/store/enqueue pipeline. Binary formats (PDF/DOCX/PNG) and JSON are REST-only — use `POST /v1/documents`. If the key owns several workspaces, `workspace_id` is required | `POST /v1/documents` |
+| `remember` | ✅ | `text` (required); `conversation_id`, `workspace_id` | Save a short memory (fact, decision, note). Publishes it as one turn through the conversation ingestion path (same service as REST), so it is redacted, chunked and stored like any conversation and is searchable after the workflow's idle flush. `conversation_id` appends to that conversation; omitted, the memory gets its own conversation `memory-<sha256(text)[:32]>`. Idempotent: `turn_id` hashes (conversation, text), so a retry is dropped as a duplicate. Workspace and role rules match `upload_document` (a viewer is refused; with several writable workspaces, `workspace_id` is required). Returns `workspace_id`, `conversation_id`, `turn_id`, `accepted`. No `tags` yet | `POST /v1/conversations/{id}/turns` |
 | `create_workspace` | ✅ | `name` (required); `description` | Create a workspace owned by the signed-in user. **OAuth only** (needs the user's Clerk id, the token `sub`) and `kb:write`; workspace-scoped keys and plain API keys are refused. Delegates to the host app (`POST $INTG_SVC_URL/internal/workspaces`, `X-Service-Secret`) because ownership and plan limits live there. Returns `workspace_id`, `name`, `description`, `role: "owner"`. Host plan-limit/entitlement messages pass through; an unknown user, invalid input, or host outage return a plain error (outage: "try again later"). Unset `INTG_SVC_URL`/`ENGINE_SERVICE_SECRET` = "not available on this deployment" | None (host-app feature) |
 | `create_chunk` | ✅ | `document_id`, `content` (required) | Append a chunk at `max(chunk_index)+1`; PG then Weaviate (compensated on vector failure) | `POST /v1/chunks/{document_id}` |
 | `edit_chunk` | ✅ | `document_id`, `chunk_index`, `content` (required) | Edit by stable `chunk_index`; re-embeds. Vector failure restores prior PG content | `PATCH /v1/chunks/{document_id}/index/{chunk_index}` |
 | `delete_chunk` | ✅ | `document_id`, `chunk_index` (required) | Hard-delete one chunk (vector first); leaves gaps | `DELETE /v1/chunks/{document_id}/index/{chunk_index}` |
-| `delete_document` | ✅ | `document_id` (required) | Permanently delete document + vectors + chunks + stored bytes | `DELETE /v1/documents/{id}` |
+| `delete_document` | ✅ | `document_id` (required) | Permanently delete document + vectors + chunks + stored bytes; publishes `document.deleted` like REST | `DELETE /v1/documents/{id}` |
 | `refresh_stale_source` | ✅ | `document_id` (required) | Re-enqueue an uploaded document to clear staleness; on MQ failure a retried best-effort compensation marks it `failed`, matching REST (see the REST reference for exhaustion behavior) | `POST /v1/documents/{id}/refresh` |
 
 **`content_type`: omit it.** The `upload_document` accepted `content_type`
@@ -454,7 +479,7 @@ reintroduced through the schema). Omit the field; do not pass
   every workspace you own was searched, which is only true for a user-scoped
   key with no narrower request.
 - `search_documents` / `search_memory`'s structured payload also carries
-  `event_id` (#241) — the same handle `POST /v1/search`'s `SearchResponse`
+  `event_id` (#241); read it from `structuredContent.event_id` (#409) — the same handle `POST /v1/search`'s `SearchResponse`
   returns, minted and recorded through the same shared capture path as REST.
   It is `null` for a multi-workspace search (no single response to attribute
   one event to, matching REST's own single-workspace-only capture scope) and

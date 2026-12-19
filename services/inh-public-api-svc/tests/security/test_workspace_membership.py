@@ -407,6 +407,7 @@ WRITE_TOOL_ARGS: dict[str, dict[str, Any]] = {
     "edit_chunk": {"document_id": "doc-1", "chunk_index": 0, "content": "x"},
     "delete_chunk": {"document_id": "doc-1", "chunk_index": 0},
     "upload_document": {"filename": "a.txt", "content": "hello", "workspace_id": "ws-1"},
+    "remember": {"text": "hello", "workspace_id": "ws-1"},
 }
 
 
@@ -431,11 +432,25 @@ async def test_mcp_viewer_write_tools_are_denied_before_any_side_effect(tool_nam
         patch("src.mcp_server.server.intake_document", side_effects),
         patch("src.services.deletion.delete_document_everywhere", side_effects),
         patch("src.services.chunk_writes.create_chunk_everywhere", side_effects),
+        patch("src.mcp_server.server.intake_turns", side_effects),
     ):
         result = await tool.handler(_key(VIEWER), dict(WRITE_TOOL_ARGS[tool_name]))
     text = result[0].text
     assert "viewer" in text and text.startswith("Error:")
     side_effects.assert_not_called()
+
+
+async def test_mcp_member_remember_is_allowed():
+    world = _team_world()
+    intake = AsyncMock(
+        return_value=MagicMock(workspace_id="ws-1", external_id="memory-x", accepted=1)
+    )
+    with world.active(), patch("src.mcp_server.server.intake_turns", intake):
+        result = await mcp_server._handle_remember(
+            _key(MEMBER), {"text": "hi", "workspace_id": "ws-1"}
+        )
+    intake.assert_awaited_once()
+    assert not result[0].text.startswith("Error:")
 
 
 async def test_mcp_member_upload_is_allowed():

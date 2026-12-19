@@ -229,16 +229,37 @@ def split_numbered_sections(
         body_text = "\n".join(section.body_lines).strip()
         body_offset = section.start + (len(section.heading) + 1 if section.heading else 0)
 
-        sub_budget = max(1, char_budget - len(full_prefix))
-        sub_chunks = _chunk_by_sentences(body_text, document_id, sub_budget, overlap)
+        sub_budget = char_budget - len(full_prefix)
+        if sub_budget < max(1, char_budget // 8):
+            # Prefix leaves a sliver: re-injecting it would emit a chunk per few
+            # characters (#227). Drop only the ancestor context and split the
+            # section's own text (heading + body) with the whole budget.
+            split_text, split_offset, split_prefix, split_budget = (
+                own_text,
+                section.start,
+                "",
+                max(1, char_budget),
+            )
+        else:
+            split_text, split_offset, split_prefix, split_budget = (
+                body_text,
+                body_offset,
+                full_prefix,
+                sub_budget,
+            )
+        # Clamp overlap like the prose path: an overlap near the reduced budget
+        # collapses the stride and explodes the chunk count.
+        sub_chunks = _chunk_by_sentences(
+            split_text, document_id, split_budget, max(0, min(overlap, split_budget // 2))
+        )
         for sub in sub_chunks:
             chunks.append(
                 ChunkData(
                     document_id=document_id,
-                    content=(full_prefix + sub.content).strip(),
+                    content=(split_prefix + sub.content).strip(),
                     chunk_index=chunk_index,
-                    start_char=body_offset + sub.start_char,
-                    end_char=body_offset + sub.end_char,
+                    start_char=split_offset + sub.start_char,
+                    end_char=split_offset + sub.end_char,
                     section_heading=heading_line,
                 )
             )

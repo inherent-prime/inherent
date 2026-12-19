@@ -4,8 +4,10 @@ Mirrors ``test_image_ocr.py``: ASR is mocked so these run WITHOUT the
 optional ``asr`` extra (``faster-whisper``) installed.
 
 - ASR available  -> mocked segments become prose + ``[t=MM:SS]`` markers
-- ASR unavailable -> ``ImportError``, model-load failure, empty output, or
-  unexpected errors all fall back to the placeholder string instead of raising
+- ASR not installed (``ImportError``) or empty output -> placeholder string
+- ASR installed but failing (#428) -> model-load failure raises a retryable
+  ``ApplicationError``; a transcription/decode error raises a non-retryable
+  one, so the document is marked ``failed`` instead of ``processed``
 - Duration over ``ASR_MAX_DURATION_SECONDS`` -> non-retryable ApplicationError
 - ``MemoryError`` propagates (not reclassified as a soft placeholder)
 """
@@ -13,8 +15,10 @@ optional ``asr`` extra (``faster-whisper``) installed.
 from __future__ import annotations
 
 import builtins
+import os
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -156,24 +160,34 @@ class TestExtractAudioText:
         text = _extract_audio_text(AUDIO_BYTES, FILENAME)
         assert text == PLACEHOLDER
 
-    def test_model_load_failure_returns_placeholder(self, monkeypatch):
+    def test_model_load_failure_fails_retryably(self, monkeypatch):
+        """#428: a model that cannot load (e.g. weights download failed) fails
+        the attempt; retryable because the next attempt may succeed."""
         _install_fake_faster_whisper(
             monkeypatch, load_exc=RuntimeError("simulated model download failure")
         )
-        text = _extract_audio_text(AUDIO_BYTES, FILENAME)
-        assert text == PLACEHOLDER
+        with pytest.raises(ApplicationError, match="model download failure") as exc_info:
+            _extract_audio_text(AUDIO_BYTES, FILENAME)
+        assert exc_info.value.type == "AsrModelLoadFailed"
+        assert exc_info.value.non_retryable is False
 
     def test_empty_transcript_returns_placeholder(self, monkeypatch):
         _install_fake_faster_whisper(monkeypatch, segment_texts=["  ", ""])
         text = _extract_audio_text(AUDIO_BYTES, FILENAME)
         assert text == PLACEHOLDER
 
-    def test_transcribe_error_returns_placeholder(self, monkeypatch):
+    def test_transcribe_error_fails_document(self, monkeypatch):
+        """#428: a corrupt/undecodable file fails the document (non-retryable:
+        the same bytes fail the same way on every attempt)."""
         _install_fake_faster_whisper(
             monkeypatch, transcribe_exc=ValueError("simulated decode failure")
         )
-        text = _extract_audio_text(AUDIO_BYTES, FILENAME)
-        assert text == PLACEHOLDER
+        with pytest.raises(ApplicationError, match="extraction failed") as exc_info:
+            _extract_audio_text(AUDIO_BYTES, FILENAME)
+        assert exc_info.value.type == "AudioTranscriptionFailed"
+        assert exc_info.value.non_retryable is True
+        assert "simulated decode failure" in str(exc_info.value)
+        assert PLACEHOLDER not in str(exc_info.value)
 
     def test_memory_error_propagates(self, monkeypatch):
         """OOM must not be softened into a successful placeholder (#206)."""
@@ -254,3 +268,73 @@ class TestExtractTimeoutHelper:
 
         assert _extract_timeout_for_content_type("application/pdf") == timedelta(minutes=5)
         assert _extract_timeout_for_content_type("text/plain") == timedelta(minutes=5)
+
+
+# The 11 s public-domain speech excerpt the Compose audio E2E also uploads.
+SPEECH_FIXTURE = (
+    Path(__file__).resolve().parents[3]
+    / "docs"
+    / "examples"
+    / "sample-documents"
+    / "e2e-speech.mp3"
+)
+
+
+@pytest.mark.slow
+class TestRealWhisperTranscription:
+    """Real faster-whisper on a real MP3 (#433).
+
+    Every other test here fakes ``faster_whisper``, so a broken decode path
+    (PyAV), model load or segment format would pass them all. This one runs
+    the real library and skips without the ``asr`` extra. CI's ASR lane
+    (.github/workflows/integration.yml) installs the extra and fails on any
+    skip. The model defaults to ``tiny`` (~75 MB) to keep downloads small;
+    override with ``ASR_MODEL_SIZE``.
+    """
+
+    def test_speech_fixture_is_transcribed(self, monkeypatch):
+        pytest.importorskip("faster_whisper")
+        from src.config import settings as settings_module
+
+        # get_settings() returns the autouse fixture's fake (base/cpu/int8);
+        # only the model size changes here.
+        settings_module.get_settings().asr_model_size = os.environ.get("ASR_MODEL_SIZE", "tiny")
+        # The autouse fixture stubs the duration probe; use the real one.
+        monkeypatch.setattr(extract_module, "_probe_audio_duration_seconds", _REAL_PROBE)
+
+        text = _extract_audio_text(SPEECH_FIXTURE.read_bytes(), "e2e-speech.mp3")
+
+        assert "transcription unavailable" not in text
+        assert text.startswith("[t=00:00]")
+        assert "country" in text.lower(), text
+
+
+class TestGenericMimeAudioClassification:
+    """application/octet-stream + audio extension routes like audio (#429)."""
+
+    def test_generic_mime_with_audio_filename_is_audio(self):
+        from datetime import timedelta
+
+        from src.temporal.workflows.document_ingestion import (
+            _extract_timeout_for_content_type,
+            _is_audio_content_type,
+        )
+
+        assert _is_audio_content_type("application/octet-stream", "meeting.mp3")
+        assert _extract_timeout_for_content_type(
+            "application/octet-stream", "meeting.mp3"
+        ) == timedelta(minutes=60)
+
+    def test_generic_mime_with_non_audio_filename_is_not_audio(self):
+        from datetime import timedelta
+
+        from src.temporal.workflows.document_ingestion import (
+            _extract_timeout_for_content_type,
+            _is_audio_content_type,
+        )
+
+        assert not _is_audio_content_type("application/octet-stream", "report.pdf")
+        assert not _is_audio_content_type("application/octet-stream", "")
+        assert _extract_timeout_for_content_type(
+            "application/octet-stream", "report.pdf"
+        ) == timedelta(minutes=5)
