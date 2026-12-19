@@ -2482,6 +2482,9 @@ class _AsrProgress:
         self.phase = "queued"
         self.segments = 0
         self.audio_seconds = 0.0
+        # Set from the event loop on cancellation; polled by the ASR thread
+        # between Whisper segments so a RUNNING transcription stops early.
+        self.cancel_event = threading.Event()
 
     def start_transcribing(self) -> None:
         self.phase = "transcribing"
@@ -2548,6 +2551,7 @@ async def _run_asr_with_heartbeat(
         # Cancelling this coroutine alone leaves the queued executor job alive,
         # so cancelled audio would be transcribed later. Cancel removes it if
         # it has not started; a running Whisper call cannot be interrupted.
+        progress.cancel_event.set()
         future.cancel()
         raise
 
@@ -2569,7 +2573,11 @@ def _seconds_to_asr_marker(seconds: float) -> str:
     return f"[t={minutes:02d}:{secs:02d}]"
 
 
-def _format_asr_transcript(segments, on_segment: Callable[[float], None] | None = None) -> str:
+def _format_asr_transcript(
+    segments,
+    on_segment: Callable[[float], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> str:
     """Join segment texts with a ``[t=MM:SS]`` marker every ~30s of audio.
 
     ``segments`` is faster-whisper's lazy generator: each item is decoded as
@@ -2579,6 +2587,9 @@ def _format_asr_transcript(segments, on_segment: Callable[[float], None] | None 
     parts: list[str] = []
     last_bucket = -1
     for seg in segments:
+        if should_stop is not None and should_stop():
+            # Cancelled (#429): the caller discards this partial result.
+            break
         if on_segment is not None:
             on_segment(float(getattr(seg, "end", 0.0) or 0.0))
         text = (getattr(seg, "text", None) or "").strip()
@@ -2747,7 +2758,9 @@ def _extract_audio_text(content: bytes, filename: str) -> str:
                     non_retryable=True,
                 )
             transcript = _format_asr_transcript(
-                segments, on_segment=progress.record_segment if progress is not None else None
+                segments,
+                on_segment=progress.record_segment if progress is not None else None,
+                should_stop=progress.cancel_event.is_set if progress is not None else None,
             )
             if transcript:
                 parts = [transcript]
