@@ -158,7 +158,15 @@ jobs:
         working-directory: services/inh-ingestion-svc
         run: |
           uv sync --frozen --extra dev --group dev
-          uv run pytest -m "smoke and compose" -v --no-cov
+          # The only smoke test skips on datastore connection errors, which
+          # would leave a green check with nothing behind it: forbid skips.
+          # pipefail keeps pytest's own exit code (incl. 5) failing the step.
+          set -o pipefail
+          uv run pytest -m "smoke and compose" -v --no-cov -rs | tee pytest.log
+          if grep -q '^SKIPPED' pytest.log; then
+            echo "::error::Ingestion smoke test skipped; it must run against the compose stack (#258)."
+            exit 1
+          fi
 
       # Jobs cannot share a Docker daemon, so run the wheel path in this job
       # after the service smoke selection. Stop that source-compose stack first

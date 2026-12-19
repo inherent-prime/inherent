@@ -244,3 +244,13 @@ def test_service_declares_the_smoke_marker(pyproject: Path) -> None:
         f"{pyproject} must declare a `smoke: ...` marker in its pytest "
         "`markers = [...]` list"
     )
+
+
+def test_ingestion_smoke_step_forbids_skips() -> None:
+    # #258: the lone smoke test skips on datastore connection errors.
+    text = _text()
+    step = text[text.index("- name: Ingestion smoke tests") :]
+    step = step[: step.index("# Jobs cannot share")]
+    assert "set -o pipefail" in step
+    assert "-rs" in step
+    assert "grep -q '^SKIPPED' pytest.log" in step

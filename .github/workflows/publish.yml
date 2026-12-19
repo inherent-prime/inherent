@@ -309,7 +309,7 @@ jobs:
         id: latest
         run: |
           ref="${GITHUB_REF_NAME}"
-          if [[ "$ref" == v* && "$ref" != *-* ]]; then
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "tags=ghcr.io/${{ steps.ns.outputs.owner }}/${{ matrix.image }}:latest${{ matrix.suffix }}" >> "$GITHUB_OUTPUT"
           else
             echo "tags=" >> "$GITHUB_OUTPUT"

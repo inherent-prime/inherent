@@ -312,8 +312,9 @@ why `docker-compose.asr.yml` exists, extraction behavior, and guardrails.
 
 ```bash
 inherent up --asr
-# or, with the release compose file directly:
-INHERENT_ASR=1 docker compose -f docker-compose.release.yml up -d
+# or, with the release compose file directly (it requires the same secrets
+# `inherent up` generates, e.g. from your release env file):
+INHERENT_ASR=1 docker compose --env-file .env -f docker-compose.release.yml up -d
 ```
 
 Both pull `ingestion-svc:<version>-asr`, the release image built with
