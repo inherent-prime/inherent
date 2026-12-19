@@ -654,7 +654,8 @@ class ConversationMemoryWorkflow:
                         chunk_output.chunk_count if (pg_result.success or wv_result.success) else 0
                     ),
                     size_delta=flush_size_bytes if pg_result.success else 0,
-                    workflow_run_id=stats_key,
+                    workflow_run_id=run_id,
+                    ledger_key=stats_key,
                     document_id=self._document_id,
                 ),
                 start_to_close_timeout=timedelta(seconds=15),

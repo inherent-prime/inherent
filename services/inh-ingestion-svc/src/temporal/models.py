@@ -469,6 +469,11 @@ class UpdateStatsInput:
     size_delta: int
     workflow_run_id: str | None = None
     document_id: str | None = None
+    # Idempotency-ledger key (#381). None (old histories/callers) means "use
+    # workflow_run_id". ConversationMemoryWorkflow sets a per-flush key
+    # ``<run>:flush-<n>`` here while workflow_run_id stays the real run id, so
+    # lineage events join to the run.
+    ledger_key: str | None = None
 
 
 @dataclass
