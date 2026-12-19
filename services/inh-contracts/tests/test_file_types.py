@@ -1685,3 +1685,37 @@ class TestTextContentCheck:
     )
     def test_legitimate_text_accepted(self, data):
         assert sniff_content_type(data, "text/plain").key == "txt"
+
+
+class TestTextContentCheckWide:
+    """#194 follow-ups: decode-based UTF-16/32 check and EML containers."""
+
+    @pytest.mark.parametrize("enc", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    def test_bomless_wide_json_accepted(self, enc):
+        assert sniff_content_type('{"id":12}'.encode(enc) * 3, "application/json")
+
+    def test_wide_text_cut_at_prefix_boundary_accepted(self):
+        data = ("hello world " * 2000).encode("utf-16")
+        assert sniff_content_type(data, "text/plain").key == "txt"
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            b"\xff\xfe\x00\x00" + b"\xff" * 24,
+            b"\xff\xfe" + b"\x01\x00" * 40,
+            b"\xfe\xff" + b"\x00\x01" * 40,
+        ],
+    )
+    def test_wide_bom_does_not_exempt_binary(self, data):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(data, "text/plain")
+
+    def test_eml_with_binary_attachment_accepted(self):
+        eml = (
+            b"From: a@example.org\r\nTo: b@example.org\r\nSubject: hi\r\n"
+            b"Content-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\n"
+            b"Content-Type: text/plain\r\n\r\nbody\r\n--XX\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            b"Content-Transfer-Encoding: binary\r\n\r\n" + b"\x00\x01\x02" * 200 + b"\r\n--XX--\r\n"
+        )
+        assert sniff_content_type(eml, "message/rfc822").key == "eml"

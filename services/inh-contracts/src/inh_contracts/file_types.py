@@ -50,6 +50,7 @@ which pins that every key here is wired).
 
 from __future__ import annotations
 
+import codecs
 from dataclasses import dataclass
 from typing import Literal
 
@@ -1335,9 +1336,6 @@ _TEXT_SNIFF_PREFIX = 8192
 _TEXT_MAX_CONTROL_RATIO = 0.10
 # Control bytes that legitimately occur in text: BS, TAB, LF, FF, CR, ESC.
 _TEXT_OK_CONTROLS = frozenset(b"\b\t\n\f\r\x1b")
-# UTF-32 LE BOM starts with the UTF-16 LE BOM, so list it first. UTF-8 BOM
-# needs no entry: UTF-8 text has no NULs and is judged by the ratio alone.
-_WIDE_TEXT_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")
 
 
 def _is_text_family(spec: FileTypeSpec) -> bool:
@@ -1345,17 +1343,51 @@ def _is_text_family(spec: FileTypeSpec) -> bool:
     return spec.magic is None and spec.chunking_hint != "media" and spec.extractor != "audio_asr"
 
 
+def _wide_text_codec(head: bytes) -> str | None:
+    """Name the UTF-16/32 codec `head` looks like (BOM or alternating NULs)."""
+    # UTF-32 LE BOM starts with the UTF-16 LE BOM, so test it first.
+    if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if b"\x00" not in head:
+        return None
+    # BOM-less: ASCII-range text has NULs in a fixed share of byte positions.
+    for width, codec_le, codec_be in ((4, "utf-32-le", "utf-32-be"), (2, "utf-16-le", "utf-16-be")):
+        usable = len(head) - len(head) % width
+        if usable < width * 2:
+            continue
+        ratios = [head[i:usable:width].count(0) / (usable // width) for i in range(width)]
+        low = [i for i, r in enumerate(ratios) if r < 0.1]
+        if len(low) == 1 and all(r > 0.5 for i, r in enumerate(ratios) if i != low[0]):
+            return codec_le if low[0] == 0 else codec_be
+    return None
+
+
 def _looks_like_text(content: bytes) -> bool:
     """Heuristic: is the bounded prefix plausibly text? (#194)
 
     Rejects NUL bytes and a high share of control bytes -- what unregistered
-    binary (executables, archives, databases) looks like. BOM-marked UTF-16/32
-    is exempt because it legitimately contains NULs. Legacy 8-bit encodings
-    pass: bytes >= 0x80 are not counted.
+    binary (executables, archives, databases) looks like. UTF-16/32 (BOM or
+    BOM-less) legitimately contains NULs, so it is strictly decoded first and
+    the control ratio is applied to the decoded text; a wide BOM alone does
+    not exempt arbitrary bytes. Legacy 8-bit encodings pass: bytes >= 0x80
+    are not counted.
     """
     head = content[:_TEXT_SNIFF_PREFIX]
-    if not head or head.startswith(_WIDE_TEXT_BOMS):
+    if not head:
         return True
+    codec = _wide_text_codec(head)
+    if codec is not None:
+        try:
+            # final=False tolerates a code unit cut by the 8 KiB boundary.
+            text = codecs.getincrementaldecoder(codec)("strict").decode(head, final=False)
+        except UnicodeDecodeError:
+            return False
+        if not text:
+            return True
+        bad = sum(1 for c in text if (c < " " and c not in "\b\t\n\f\r\x1b") or c == "\x7f")
+        return bad / len(text) <= _TEXT_MAX_CONTROL_RATIO
     if b"\x00" in head:
         return False
     bad = sum(1 for b in head if (b < 0x20 and b not in _TEXT_OK_CONTROLS) or b == 0x7F)
@@ -1450,7 +1482,8 @@ def sniff_content_type(
     # Check 3 (#194): no registered signature matched, but a text format must
     # still look like text -- otherwise unregistered binary passes via the
     # extension fallback.
-    if _is_text_family(spec) and not _looks_like_text(content):
+    # EML is a MIME container: binary-CTE attachments may carry NULs.
+    if _is_text_family(spec) and spec.key != "eml" and not _looks_like_text(content):
         raise ContentTypeMismatchError(
             declared_mime,
             "the bytes contain binary data (NUL or control characters) but a text format was declared",
