@@ -179,6 +179,10 @@ def sample_chunks() -> list[DocumentChunk]:
     ]
 
 
+# "_" is a LIKE wildcard: escape it so only the literal "test_" prefix matches.
+_TEST_LIKE = "test\\_%"
+
+
 def _unprefixed_document_ids(db_service: DatabaseService) -> set[str] | None:
     """Document ids the cleanup fixture would NOT scrub (no ``test_`` prefix).
 
@@ -188,7 +192,7 @@ def _unprefixed_document_ids(db_service: DatabaseService) -> set[str] | None:
         with db_service.get_session() as session:
             rows = session.execute(
                 select(db_service.processed_documents.c.document_id).where(
-                    ~db_service.processed_documents.c.document_id.like("test_%")
+                    ~db_service.processed_documents.c.document_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             return {r[0] for r in rows}
@@ -205,35 +209,38 @@ async def cleanup_test_data(db_service: DatabaseService):
     first and fail the test if it adds new ones (never deleted: could be real data).
     """
     stray_before = _unprefixed_document_ids(db_service)
+    # db_service skips when Postgres is unreachable, so a failed snapshot here
+    # means a connected DB we cannot inspect: fail closed.
+    if stray_before is None:
+        pytest.fail("cannot snapshot un-prefixed document ids before the test (query failed)")
     yield
-    if stray_before is not None:
-        stray_after = _unprefixed_document_ids(db_service)
-        if stray_after is None:
-            pytest.fail("cannot verify un-prefixed document ids after the test (query failed)")
-        # Never delete un-prefixed rows: on a shared DB they may be real data.
-        stray_new = stray_after - stray_before
-        if stray_new:
-            pytest.fail(
-                f"test inserted document ids without the 'test_' prefix: {sorted(stray_new)}"
-            )
+    stray_after = _unprefixed_document_ids(db_service)
+    if stray_after is None:
+        pytest.fail("cannot verify un-prefixed document ids after the test (query failed)")
+    # Never delete un-prefixed rows: on a shared DB they may be real data.
+    stray_new = stray_after - stray_before
+    if stray_new:
+        pytest.fail(f"test inserted document ids without the 'test_' prefix: {sorted(stray_new)}")
     # Clean up test documents created during tests
     try:
         with db_service.get_session() as session:
             # Clean up documents
             session.execute(
                 db_service.processed_documents.delete().where(
-                    db_service.processed_documents.c.document_id.like("test_%")
+                    db_service.processed_documents.c.document_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             # Clean up workspace metadata
             session.execute(
                 db_service.workspace_metadata.delete().where(
-                    db_service.workspace_metadata.c.workspace_id.like("test_%")
+                    db_service.workspace_metadata.c.workspace_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             # Clean up tenants
             session.execute(
-                db_service.tenants.delete().where(db_service.tenants.c.user_id.like("test_%"))
+                db_service.tenants.delete().where(
+                    db_service.tenants.c.user_id.like(_TEST_LIKE, escape="\\")
+                )
             )
             # Clean up idle_user from test_get_idle_tenants
             session.execute(
@@ -242,39 +249,39 @@ async def cleanup_test_data(db_service: DatabaseService):
             # Clean up ingestion events
             session.execute(
                 db_service.ingestion_events.delete().where(
-                    db_service.ingestion_events.c.document_id.like("test_%")
+                    db_service.ingestion_events.c.document_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             # Workspace purge state/receipts + the other per-workspace
             # tables the purge workflow touches (inherent#395).
             session.execute(
                 db_service.workspace_purge_state.delete().where(
-                    db_service.workspace_purge_state.c.workspace_id.like("test_%")
+                    db_service.workspace_purge_state.c.workspace_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             session.execute(
                 db_service.workspace_purge_receipts.delete().where(
-                    db_service.workspace_purge_receipts.c.workspace_id.like("test_%")
+                    db_service.workspace_purge_receipts.c.workspace_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             session.execute(
                 db_service.dead_letter_jobs.delete().where(
-                    db_service.dead_letter_jobs.c.workspace_id.like("test_%")
+                    db_service.dead_letter_jobs.c.workspace_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             session.execute(
                 db_service.redaction_audit.delete().where(
-                    db_service.redaction_audit.c.workspace_id.like("test_%")
+                    db_service.redaction_audit.c.workspace_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             session.execute(
                 db_service.workspace_stats_ledger.delete().where(
-                    db_service.workspace_stats_ledger.c.workspace_id.like("test_%")
+                    db_service.workspace_stats_ledger.c.workspace_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             session.execute(
                 db_service.api_keys.delete().where(
-                    db_service.api_keys.c.workspace_id.like("test_%")
+                    db_service.api_keys.c.workspace_id.like(_TEST_LIKE, escape="\\")
                 )
             )
             for eval_table in DatabaseService._EVAL_TABLES:
