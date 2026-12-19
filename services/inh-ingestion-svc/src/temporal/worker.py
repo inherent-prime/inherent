@@ -66,7 +66,22 @@ from src.temporal.workflows.audit_log import WriteAuditLogWorkflow
 logger = structlog.get_logger(__name__)
 
 
-def _create_asr_worker(client: Client, settings: Settings) -> Worker:
+# Process-level claim: the ASR activity runs on a single-thread executor, so a
+# second ASR poller in the same process would make its transcription wait
+# inside its own StartToClose timeout (#429). Worker mode with
+# INGESTION_API_KEY starts both run_temporal_worker and the API lifespan's
+# TemporalWorkerManager; only the first caller gets an ASR worker.
+# (The duplicated *ingestion* worker in that mode is pre-existing and out of
+# scope here.)
+_asr_worker_claimed = False
+
+
+def _release_asr_worker_claim() -> None:
+    global _asr_worker_claimed
+    _asr_worker_claimed = False
+
+
+def _create_asr_worker(client: Client, settings: Settings) -> Worker | None:
     """Worker for the dedicated audio-transcription task queue (#429).
 
     Polls ``<TEMPORAL_TASK_QUEUE>-asr`` for ``extract_text`` only, one
@@ -75,7 +90,14 @@ def _create_asr_worker(client: Client, settings: Settings) -> Worker:
     instead of inside its own StartToClose timeout. Runs in the same process
     as the ingestion worker -- no extra container -- and scaling worker
     replicas scales ASR with it. See src/temporal/task_queues.py.
+
+    Returns None when this process already owns an ASR worker.
     """
+    global _asr_worker_claimed
+    if _asr_worker_claimed:
+        logger.info("ASR worker already running in this process; not starting a second")
+        return None
+    _asr_worker_claimed = True
     return Worker(
         client,
         task_queue=asr_task_queue(settings.temporal_task_queue),
@@ -356,17 +378,20 @@ async def run_worker(
 
     try:
         if shutdown_event:
-            async with ingestion_worker, asr_worker, audit_worker:
+            async with contextlib.AsyncExitStack() as stack:
+                for w in (ingestion_worker, asr_worker, audit_worker):
+                    if w is not None:
+                        await stack.enter_async_context(w)
                 await shutdown_event.wait()
                 logger.info("Shutdown signal received, stopping workers...")
         else:
             # Run all workers concurrently
             await asyncio.gather(
-                ingestion_worker.run(),
-                asr_worker.run(),
-                audit_worker.run(),
+                *(w.run() for w in (ingestion_worker, asr_worker, audit_worker) if w is not None)
             )
     finally:
+        if asr_worker is not None:
+            _release_asr_worker_claim()
         staging_sweep_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await staging_sweep_task
@@ -459,7 +484,7 @@ class TemporalWorkerManager:
     async def _run_with_shutdown(
         self,
         worker: Worker,
-        asr_worker: Worker,
+        asr_worker: Worker | None,
         audit_worker: Worker,
         shutdown_event: asyncio.Event,
     ) -> None:
@@ -468,9 +493,16 @@ class TemporalWorkerManager:
         Uses ``async with`` so the Temporal SDK properly drains
         in-flight activities before exiting.
         """
-        async with worker, asr_worker, audit_worker:
-            await shutdown_event.wait()
-            logger.info("Shutdown signal received, draining workers...")
+        try:
+            async with contextlib.AsyncExitStack() as stack:
+                for w in (worker, asr_worker, audit_worker):
+                    if w is not None:
+                        await stack.enter_async_context(w)
+                await shutdown_event.wait()
+                logger.info("Shutdown signal received, draining workers...")
+        finally:
+            if asr_worker is not None:
+                _release_asr_worker_claim()
 
     async def stop(self) -> None:
         """Stop the Temporal worker gracefully.
