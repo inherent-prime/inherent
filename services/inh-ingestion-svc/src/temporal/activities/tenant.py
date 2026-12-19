@@ -141,7 +141,7 @@ async def update_workspace_stats(input: UpdateStatsInput) -> bool:
             size_delta=input.size_delta,
             # Idempotency key (#7): dedup double-counting on Temporal retry /
             # dead-letter reprocess of the same run.
-            workflow_run_id=input.ledger_key or input.workflow_run_id,
+            workflow_run_id=input.workflow_run_id,
         )
 
         logger.info(
