@@ -99,3 +99,10 @@ def test_latest_promotion_requires_tag_ref_and_strict_semver() -> None:
     publish = (Path(__file__).resolve().parents[1] / ".github/workflows/publish.yml").read_text()
     assert '"${GITHUB_REF_TYPE}" == "tag"' in publish
     assert r"=~ ^v[0-9]+\.[0-9]+\.[0-9]+$" in publish
+
+
+def test_branch_derived_tags_cannot_equal_latest() -> None:
+    # A branch named `latest` must not publish :latest / :latest-asr.
+    publish = (Path(__file__).resolve().parents[1] / ".github/workflows/publish.yml").read_text()
+    assert "type=ref,event=branch,prefix=branch-" in publish
+    assert "type=ref,event=branch\n" not in publish

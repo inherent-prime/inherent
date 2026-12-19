@@ -174,7 +174,7 @@ docker compose -f docker-compose.yml -f docker-compose.asr.yml up --build -d
 **Enable (release images, #430):** `inherent up --asr` (recommended; it
 supplies the required secrets), or
 `INHERENT_ASR=1 docker compose --env-file .env -f docker-compose.release.yml up -d`
-with `INHERENT_API_KEY`, `POSTGRES_PASSWORD` and `WEAVIATE_API_KEY` set in
+with `INHERENT_API_KEY`, `INGESTION_API_KEY`, `POSTGRES_PASSWORD` and `WEAVIATE_API_KEY` set in
 that env file. Both run
 the published `ingestion-svc:<version>-asr` image (built with `WITH_ASR=1`);
 the release compose file already passes the variables below and mounts
