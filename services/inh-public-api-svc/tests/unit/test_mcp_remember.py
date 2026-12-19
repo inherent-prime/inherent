@@ -231,7 +231,7 @@ async def test_remember_counts_toward_max_documents_only_for_new_conversations()
     db.get_user_workspace_ids = AsyncMock(return_value=["ws-1"])
     db.get_read_only_workspace_ids_in_mongo = AsyncMock(return_value=[])
     db.get_workspace_owners_in_mongo = AsyncMock(return_value={})
-    db.get_conversation = AsyncMock(side_effect=[{"turn_count": 2}, None])
+    db.get_conversation = AsyncMock(side_effect=[None, {"turn_count": 2}, None])
     with (
         patch("src.mcp_server.http_transport.get_database", AsyncMock(return_value=db)),
         patch("src.mcp_server.server.get_database", AsyncMock(return_value=db)),
@@ -263,3 +263,23 @@ async def test_unauthorized_workspace_never_probes_conversation_existence():
             )
         db.get_conversation.assert_not_called()
     assert results == [True, True]
+
+
+async def test_standalone_remember_retry_of_existing_memory_is_not_new():
+    """Same text -> same `memory-<hash>` id; once it exists a retry creates nothing (#308)."""
+    from src.mcp_server.http_transport import _creates_new_document
+    from src.mcp_server.server import standalone_memory_conversation_id
+
+    db = AsyncMock()
+    db.get_user_workspace_ids = AsyncMock(return_value=["ws-1"])
+    db.get_read_only_workspace_ids_in_mongo = AsyncMock(return_value=[])
+    db.get_workspace_owners_in_mongo = AsyncMock(return_value={})
+    db.get_conversation = AsyncMock(side_effect=[None, {"turn_count": 1}])
+    with (
+        patch("src.mcp_server.http_transport.get_database", AsyncMock(return_value=db)),
+        patch("src.mcp_server.server.get_database", AsyncMock(return_value=db)),
+    ):
+        assert await _creates_new_document(_key(), {"text": "fresh"}) is True
+        assert await _creates_new_document(_key(), {"text": "fresh"}) is False
+    expected = standalone_memory_conversation_id("fresh")
+    assert db.get_conversation.await_args.args == ("ws-1", expected)
