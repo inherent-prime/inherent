@@ -81,7 +81,7 @@ Hosted endpoint, claude.ai connector and other options: [MCP tools](docs/referen
 ## Learn more
 
 - [Documentation](https://docs.inherent.sh/) · [REST API](docs/reference/rest-api.md) · [MCP tools](docs/reference/mcp-tools.md) · [CLI](docs/reference/cli.md)
-- Going live: [Production hardening](docs/deploy/production.md) · [Deploy to Azure](docs/deploy/azure.md)
+- Going live: [Production hardening](docs/deploy/production.md)
 - Help: [Support](SUPPORT.md) · [GitHub Issues](https://github.com/inherent-prime/inherent/issues)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
 - Security reports (private): [SECURITY.md](SECURITY.md)

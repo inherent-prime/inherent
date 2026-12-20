@@ -63,6 +63,10 @@ All notable changes to Inherent are documented here. The format follows
 - `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is now `0.8.0`, in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 
+### Removed
+
+- **Cloud deploy recipes.** `infra/azure`, `infra/hetzner`, the Helm charts (`charts/`), `scripts/deploy-azure.sh`, the k6 load test, the Azure and Hetzner deploy guides, and their CI workflows are no longer part of this repo. It now ships the engine, the Compose stacks, the CLI, and the generic production checklist (`docs/deploy/production.md`). **Upgrade:** if you deployed from these recipes, pin a copy from tag `v0.9.0`.
+
 ## [0.9.0] — 2026-11-01
 
 ### Added

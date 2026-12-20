@@ -102,10 +102,9 @@ credentials defaulting to `S3RVER`. Replace it with real S3-compatible storage.
 The application implements only `s3`-compatible and `local` storage backends.
 `services/inh-ingestion-svc/src/temporal/models.py` also defines `gcs` and
 `azure` as enum values, but neither has a client implementation — setting
-`STORAGE_BACKEND=gcs` or `azure` fails at runtime. Native Azure Blob support is
-tracked in [#329](https://github.com/inherent-prime/inherent/issues/329); until
-then, Azure deployments run MinIO (S3-compatible) on-cluster — see
-[Deploy to Azure](azure.md). To switch to real S3-compatible storage:
+`STORAGE_BACKEND=gcs` or `azure` fails at runtime. On a cloud without native
+S3, run an S3-compatible store such as MinIO. To switch to real S3-compatible
+storage:
 
 1. Remove the `s3rver` service and the `depends_on: s3rver` entries from your
    compose file.
