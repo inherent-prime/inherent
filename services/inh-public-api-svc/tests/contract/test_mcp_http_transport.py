@@ -88,6 +88,8 @@ HTTP_EXPOSED_TOOLS = {
     "create_chunk",
     "edit_chunk",
     "delete_chunk",
+    # remember (#308): agent-shaped write through conversation ingestion.
+    "remember",
 }
 
 # Excluded from HTTP: the issue's explicit 3, plus report_feedback (see the

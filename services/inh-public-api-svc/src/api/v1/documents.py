@@ -3,11 +3,23 @@
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
+from inh_contracts.events import ChunkingStrategy
 
 from src.config import settings
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.mcp_server.quotas import check_quota, quota_denial_to_rate_limit_error
+from src.middleware.request_context import current_correlation_id
 from src.models.document import Document, DocumentListResponse, DocumentUploadResponse
 from src.services.auth import (
     Principal,
@@ -34,6 +46,16 @@ async def upload_document(
     file: UploadFile = File(...),
     auth: Annotated[ResolvedAuth, Depends(resolve_workspace_write)] = ...,  # type: ignore[assignment]
     database: Annotated[DatabaseService, Depends(get_database)] = ...,  # type: ignore[assignment]
+    # Optional per-document chunking override (#198). FastAPI validates the
+    # value against the shared contract Literal, so an unknown strategy is a
+    # 422 before anything is stored or published.
+    chunking_strategy: Annotated[
+        ChunkingStrategy | None,
+        Form(
+            description="Optional: force one chunking strategy for this document "
+            "(tokens, sentences or paragraphs) instead of the format's default.",
+        ),
+    ] = None,
 ) -> DocumentUploadResponse:
     """
     Upload a document for ingestion.
@@ -108,6 +130,7 @@ async def upload_document(
         content_bytes=file_content,
         filename=filename,
         content_type=content_type,
+        chunking_strategy=chunking_strategy,
     )
 
 
@@ -338,6 +361,7 @@ async def refresh_document(
             storage_path=fields["storage_path"],
             storage_bucket=fields.get("storage_bucket"),
             storage_url=fields.get("storage_url"),
+            chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
         )
     except Exception as exc:
         logger.error(
@@ -365,8 +389,11 @@ async def refresh_document(
         "storage_path": fields["storage_path"],
         "storage_bucket": fields.get("storage_bucket"),
         "storage_url": fields.get("storage_url"),
+        "chunking_strategy": fields.get("chunking_strategy"),
         "timestamp": now_iso,
         "contract_version": "1.0.0",
+        # Trace id of THIS refresh request (#411), not the original upload's.
+        "correlation_id": current_correlation_id(),
     }
 
     try:

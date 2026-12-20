@@ -12,6 +12,7 @@ import hashlib
 import uuid
 from datetime import datetime, timezone
 
+from inh_contracts.events import ChunkingStrategy
 from inh_contracts.file_types import (
     ContentTypeMismatchError,
     ExtensionMismatchError,
@@ -26,6 +27,7 @@ from inh_contracts.file_types import (
 from src.config import settings
 from src.config.constants import ALLOWED_MIME_TYPES, MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
+from src.middleware.request_context import current_correlation_id
 from src.models.document import DocumentUploadResponse
 from src.services.compensation import mark_document_failed_with_retry
 from src.services.data_plane import data_plane_user_id
@@ -45,8 +47,15 @@ async def intake_document(
     content_bytes: bytes,
     filename: str,
     content_type: str,
+    chunking_strategy: ChunkingStrategy | None = None,
 ) -> DocumentUploadResponse:
     """Validate, dedup, store and enqueue a document for ingestion.
+
+    ``chunking_strategy`` (#198) is the caller's optional per-document
+    override. Both surfaces validate it against the shared
+    ``inh_contracts.events.ChunkingStrategy`` before calling here; it rides
+    on the ``document.uploaded`` event and ingestion applies it instead of
+    the format's default strategy. ``None`` keeps the default.
 
     ``user_id`` is the CALLER. The document is stored in the workspace
     OWNER's tenant (``data_plane_user_id``, prime#331) so every member sees
@@ -268,10 +277,22 @@ async def intake_document(
         # 'failed'), return it as-is without re-uploading, resetting the row, or
         # re-enqueuing. Filename dedup and edited-content re-uploads (#60) have a
         # DIFFERENT content_hash, so they still fall through and re-index.
+        #
+        # Exception (#198): a chunking_strategy override that differs from the
+        # stored one must NOT be swallowed ("success" while chunks stay as
+        # before). We fall through and reindex the same document_id so the
+        # override applies; an identical override, or none, keeps the shortcut.
         if dedup_reason == "content_hash":
             existing = await database.get_document(document_id, workspace_id)
-            if existing is not None and existing.status != "failed":
-                upload_fields = await database.get_document_upload_fields(document_id, workspace_id)
+            upload_fields = (
+                await database.get_document_upload_fields(document_id, workspace_id)
+                if existing is not None
+                else None
+            )
+            override_changed = chunking_strategy is not None and chunking_strategy != (
+                (upload_fields or {}).get("chunking_strategy")
+            )
+            if existing is not None and existing.status != "failed" and not override_changed:
                 logger.info(
                     "Identical content already ingested; skipping redundant re-index",
                     document_id=document_id,
@@ -333,6 +354,7 @@ async def intake_document(
             storage_bucket=storage._bucket,
             storage_url=storage_url,
             content_hash=content_hash,
+            chunking_strategy=chunking_strategy,
         )
     except Exception as exc:
         logger.error(
@@ -373,6 +395,12 @@ async def intake_document(
         # every upload this service makes, which reads to an operator as
         # "producer running stale code" rather than "not yet labeled".
         "source": "public-api",
+        # Per-document chunking override (#198). Always present (None when
+        # the caller did not ask for one) so the event shape is stable.
+        "chunking_strategy": chunking_strategy,
+        # The request's trace id (#411) so ingestion logs and the
+        # document.processed event can be joined to this request.
+        "correlation_id": current_correlation_id(),
     }
 
     try:

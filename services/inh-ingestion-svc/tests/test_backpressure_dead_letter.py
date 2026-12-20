@@ -184,3 +184,34 @@ def test_concurrency_limit_falls_back_to_max_workers():
     settings.max_workers = 7
     service = RedisMQService(settings)
     assert service._concurrency_limit == 7
+
+
+def test_reconstruct_original_message_round_trips_through_trigger_mapping():
+    """A dead-letter retry must keep chunking_strategy and correlation_id (#198, #411)."""
+    from src.models.document import DocumentUploadMessage
+    from src.temporal.trigger import TemporalWorkflowTrigger
+
+    upload = DocumentUploadMessage(
+        event_type="document.uploaded",
+        document_id="doc-1",
+        workspace_id="ws-1",
+        user_id="user-1",
+        filename="s.csv",
+        original_filename="r.csv",
+        content_type="text/csv",
+        size_bytes=10,
+        storage_backend="local",
+        storage_path="ws-1/doc-1/r.csv",
+        storage_bucket=None,
+        storage_url=None,
+        timestamp="2026-06-21T00:00:00+00:00",
+        chunking_strategy="tokens",
+        correlation_id="req-1",
+    )
+    trigger = TemporalWorkflowTrigger.__new__(TemporalWorkflowTrigger)
+    trigger.settings = MagicMock(workspace_vertical_packs={})
+    inp = trigger._build_workflow_input(upload, "user-1")
+    msg = DocumentIngestionWorkflow._reconstruct_original_message(inp)
+    replay = DocumentUploadMessage(**msg)
+    assert replay.chunking_strategy == "tokens"
+    assert replay.correlation_id == "req-1"

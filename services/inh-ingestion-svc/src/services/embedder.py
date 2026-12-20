@@ -102,7 +102,7 @@ def _embedding_dim() -> int:
 
 
 def _service_url() -> str:
-    return os.environ.get("EMBEDDING_SERVICE_URL", _DEFAULT_URL).rstrip("/")
+    return str(os.environ.get("EMBEDDING_SERVICE_URL", _DEFAULT_URL)).rstrip("/")
 
 
 def _model_id() -> str:

@@ -44,3 +44,28 @@ async def test_activity_resolves_config_defaults_when_none():
 
     assert out.chunk_count >= 1
     staging.write_chunks.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "overlap"), [(0, 10), (-1, 10), (100, -5)])
+async def test_invalid_override_is_rejected_before_dispatch(size, overlap):
+    staging = MagicMock()
+    staging.read_text.return_value = "Some text. More text."
+    settings = MagicMock()
+    settings.max_chunk_size = 100
+    settings.chunk_overlap = 10
+    settings.embedding_max_tokens = 256
+    with (
+        patch("src.temporal.shared_services.get_staging_service", return_value=staging),
+        patch("src.config.settings.get_settings", return_value=settings),
+        pytest.raises(ValueError),
+    ):
+        await _chunk_text_inner(
+            ChunkTextInput(
+                workflow_run_id="wf",
+                document_id="d",
+                strategy="tokens",
+                max_chunk_size=size,
+                chunk_overlap=overlap,
+            )
+        )

@@ -20,6 +20,26 @@ from src.temporal.models import PublishCompletionInput
 logger = structlog.get_logger(__name__)
 
 
+def _record_metrics(input: PublishCompletionInput) -> None:
+    """Increment ingestion business metrics once per finished workflow (#411).
+
+    This activity runs exactly once at the end of every workflow (success or
+    failure) in the worker process, which is the right non-deterministic place
+    for metrics. Never raises: metrics must not fail the completion event.
+    """
+    from src.services.metrics import record_ingestion_outcome
+
+    try:
+        record_ingestion_outcome(
+            content_type=input.content_type,
+            success=input.success,
+            chunks_created=input.chunks_created,
+            processing_time_ms=input.processing_time_ms,
+        )
+    except Exception:
+        logger.warning("Failed to record ingestion metrics", document_id=input.document_id)
+
+
 @activity.defn
 async def publish_completion(input: PublishCompletionInput) -> bool:
     """Publish exactly one DocumentCompletionMessage for a finished workflow.
@@ -49,6 +69,7 @@ async def publish_completion(input: PublishCompletionInput) -> bool:
             "MQ completion topic not configured, skipping completion event",
             document_id=input.document_id,
         )
+        _record_metrics(input)
         return False
 
     result = ProcessingResult(
@@ -81,10 +102,15 @@ async def publish_completion(input: PublishCompletionInput) -> bool:
         sync_id=None,
         source_url=None,
         uploaded_by=None,
+        # Echoed onto the completion event by build_completion_message (#411).
+        correlation_id=input.correlation_id,
     )
 
     message = build_completion_message(result, upload_message)
     await mq_service.publish(topic, message)
+    # Count only after a successful publish so Temporal retries of this
+    # activity cannot double-count the run (#411).
+    _record_metrics(input)
 
     logger.info(
         "Published completion event",
@@ -92,5 +118,6 @@ async def publish_completion(input: PublishCompletionInput) -> bool:
         event_type=message["event_type"],
         success=input.success,
         topic=topic,
+        correlation_id=input.correlation_id,
     )
     return True

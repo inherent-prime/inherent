@@ -112,6 +112,24 @@ class TestRefreshEndpoint:
         assert message["storage_path"] == stored_fields["storage_path"]
         assert message["user_id"] == "user-1"
 
+    async def test_refresh_keeps_chunking_override(self, client, mock_db, mock_mq, stored_fields):
+        """#198: the stored override is replayed on refresh, not dropped."""
+        mock_db.get_document_upload_fields.return_value = {
+            **stored_fields,
+            "chunking_strategy": "paragraphs",
+        }
+        resp = await client.post("/v1/documents/doc-1/refresh", headers={"X-API-Key": "k"})
+        assert resp.status_code == 200
+        assert mock_mq.publish.await_args.args[1]["chunking_strategy"] == "paragraphs"
+        kwargs = mock_db.create_or_reset_pending_document.await_args.kwargs
+        assert kwargs["chunking_strategy"] == "paragraphs"
+
+    async def test_refresh_legacy_row_has_no_override(self, client, mock_db, mock_mq):
+        """A pre-migration row (no/NULL column) refreshes with the format default."""
+        resp = await client.post("/v1/documents/doc-1/refresh", headers={"X-API-Key": "k"})
+        assert resp.status_code == 200
+        assert mock_mq.publish.await_args.args[1]["chunking_strategy"] is None
+
     async def test_refresh_404_when_document_missing(self, client, mock_db, mock_mq):
         mock_db.get_document_upload_fields = AsyncMock(return_value=None)
         resp = await client.post("/v1/documents/missing/refresh", headers={"X-API-Key": "k"})

@@ -52,6 +52,9 @@ def build_completion_message(
         "storage_path": upload_message.storage_path or upload_message.filename,
         "storage_bucket": upload_message.storage_bucket,
         "storage_url": upload_message.storage_url,
+        # The upload request's trace id (#411); None when the upload event
+        # had none.
+        "correlation_id": upload_message.correlation_id,
     }
 
 

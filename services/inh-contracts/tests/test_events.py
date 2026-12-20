@@ -4,9 +4,11 @@ import pytest
 from pydantic import ValidationError
 
 from inh_contracts.events import (
+    CHUNKING_STRATEGIES,
     CONTRACT_VERSION,
     ConversationTurnMessage,
     DocumentCompletionMessage,
+    DocumentDeletedMessage,
     DocumentUploadMessage,
 )
 
@@ -34,6 +36,10 @@ CANONICAL_UPLOAD_KEYS_V1 = {
     "source_url",
     # Uploader attribution (prime#331) — additive, optional, backward compatible.
     "uploaded_by",
+    # Per-document chunking override (#198) — additive, optional, backward compatible.
+    "chunking_strategy",
+    # Cross-service trace id (#411) — additive, optional, backward compatible.
+    "correlation_id",
 }
 
 
@@ -58,6 +64,8 @@ def _canonical_upload_event() -> dict:
         "sync_id": "sync_456",
         "source_url": "https://notion.so/workspace/doc-abc123",
         "uploaded_by": "507f1f77bcf86cd799439099",
+        "chunking_strategy": "paragraphs",
+        "correlation_id": "req-7f3a",
     }
 
 
@@ -211,6 +219,8 @@ CANONICAL_CONVERSATION_TURN_KEYS_V1 = {
     "contract_version",
     # Uploader attribution (prime#331) — additive, optional.
     "uploaded_by",
+    # Cross-service trace id (#411) — additive, optional.
+    "correlation_id",
 }
 
 
@@ -228,6 +238,7 @@ def _canonical_conversation_turn_event() -> dict:
         "timestamp": "2026-08-31T10:30:05Z",
         "contract_version": CONTRACT_VERSION,
         "uploaded_by": "507f1f77bcf86cd799439099",
+        "correlation_id": "req-7f3a",
     }
 
 
@@ -310,3 +321,179 @@ def test_upload_event_unwraps_avro_union_for_uploaded_by() -> None:
     event["uploaded_by"] = {"string": "user_member"}
 
     assert DocumentUploadMessage(**event).uploaded_by == "user_member"
+
+
+# ---------------------------------------------------------------------------
+# Per-document chunking_strategy override (#198)
+# ---------------------------------------------------------------------------
+
+
+def test_chunking_strategies_lists_every_allowed_value() -> None:
+    """The tuple both upload surfaces validate against mirrors the Literal."""
+    assert CHUNKING_STRATEGIES == ("tokens", "sentences", "paragraphs")
+
+
+def test_upload_event_without_chunking_strategy_defaults_to_none() -> None:
+    """Messages produced before #198 carry no override and must still parse."""
+    event = _canonical_upload_event()
+    del event["chunking_strategy"]
+
+    msg = DocumentUploadMessage(**event)
+    assert msg.chunking_strategy is None
+
+
+@pytest.mark.parametrize("strategy", ["tokens", "sentences", "paragraphs"])
+def test_upload_event_accepts_each_chunking_strategy(strategy: str) -> None:
+    event = _canonical_upload_event()
+    event["chunking_strategy"] = strategy
+
+    assert DocumentUploadMessage(**event).chunking_strategy == strategy
+
+
+def test_upload_event_rejects_unknown_chunking_strategy() -> None:
+    """An unknown strategy is a poison message, not a silent fallback."""
+    event = _canonical_upload_event()
+    event["chunking_strategy"] = "numbered_sections"
+
+    with pytest.raises(ValidationError):
+        DocumentUploadMessage(**event)
+
+
+# ---------------------------------------------------------------------------
+# DocumentDeletedMessage (#406)
+# ---------------------------------------------------------------------------
+
+CANONICAL_DELETED_KEYS_V1 = {
+    "event_type",
+    "document_id",
+    "workspace_id",
+    "external_id",
+    "deleted_at",
+    "contract_version",
+    "correlation_id",
+}
+
+
+def _canonical_deleted_event() -> dict:
+    return {
+        "event_type": "document.deleted",
+        "document_id": "507f1f77bcf86cd799439011",
+        "workspace_id": "507f1f77bcf86cd799439012",
+        "external_id": "conv-abc123",
+        "deleted_at": "2026-12-19T10:30:00Z",
+        "contract_version": CONTRACT_VERSION,
+        "correlation_id": "req-7f3a",
+    }
+
+
+def test_deleted_event_canonical_key_set_matches_model_fields() -> None:
+    assert set(DocumentDeletedMessage.model_fields.keys()) == CANONICAL_DELETED_KEYS_V1
+
+
+def test_deleted_event_round_trip_lossless() -> None:
+    event = _canonical_deleted_event()
+    assert DocumentDeletedMessage(**event).model_dump() == event
+
+
+def test_deleted_event_minimal_payload_defaults() -> None:
+    """external_id is optional (file uploads have none); version defaults."""
+    event = _canonical_deleted_event()
+    del event["external_id"]
+    del event["contract_version"]
+
+    msg = DocumentDeletedMessage(**event)
+    assert msg.external_id is None
+    assert msg.contract_version == CONTRACT_VERSION
+
+
+@pytest.mark.parametrize("field", ["document_id", "workspace_id", "deleted_at"])
+def test_deleted_event_requires_identity_fields(field: str) -> None:
+    event = _canonical_deleted_event()
+    del event[field]
+
+    with pytest.raises(ValidationError):
+        DocumentDeletedMessage(**event)
+
+
+def test_deleted_event_rejects_other_event_types() -> None:
+    event = _canonical_deleted_event()
+    event["event_type"] = "document.uploaded"
+
+    with pytest.raises(ValidationError):
+        DocumentDeletedMessage(**event)
+
+
+# ---------------------------------------------------------------------------
+# correlation_id on every event (#411)
+# ---------------------------------------------------------------------------
+
+
+def _completion_event() -> dict:
+    return {
+        "event_type": "document.processed",
+        "document_id": "d",
+        "workspace_id": "w",
+        "user_id": "u",
+        "original_filename": "f.pdf",
+        "success": True,
+        "status": "ready",
+        "timestamp": "2024-01-15T10:30:00Z",
+    }
+
+
+_EVENTS = [
+    (DocumentUploadMessage, _canonical_upload_event),
+    (ConversationTurnMessage, _canonical_conversation_turn_event),
+    (DocumentDeletedMessage, _canonical_deleted_event),
+    (DocumentCompletionMessage, _completion_event),
+]
+
+
+@pytest.mark.parametrize("model,make", _EVENTS)
+def test_event_without_correlation_id_still_parses(model, make) -> None:
+    """Messages produced before #411 have no correlation_id at all."""
+    event = make()
+    event.pop("correlation_id", None)
+
+    assert model(**event).correlation_id is None
+
+
+@pytest.mark.parametrize("model,make", _EVENTS)
+def test_event_keeps_a_correlation_id(model, make) -> None:
+    event = make()
+    event["correlation_id"] = "req-123_abc.9"
+
+    assert model(**event).correlation_id == "req-123_abc.9"
+
+
+@pytest.mark.parametrize("model,make", _EVENTS)
+@pytest.mark.parametrize("bad", ["x" * 129, "", 42, {"nested": "obj"}])
+def test_unusable_correlation_id_degrades_to_none(model, make, bad) -> None:
+    """A tracing field must never turn a valid event into a poison message."""
+    event = make()
+    event["correlation_id"] = bad
+
+    assert model(**event).correlation_id is None
+
+
+def test_upload_event_unwraps_avro_union_for_correlation_id() -> None:
+    event = _canonical_upload_event()
+    event["correlation_id"] = {"string": "req-avro"}
+
+    assert DocumentUploadMessage(**event).correlation_id == "req-avro"
+
+
+def test_upload_event_unwraps_avro_chunking_strategy() -> None:
+    event = _canonical_upload_event()
+    event["chunking_strategy"] = {"string": "tokens"}
+    assert DocumentUploadMessage(**event).chunking_strategy == "tokens"
+
+
+@pytest.mark.parametrize(
+    "bad", [["tokens"], {"string": None}, {"string": 42}, {"other": "tokens"}, 5]
+)
+def test_upload_event_rejects_malformed_chunking_strategy(bad: object) -> None:
+    event = _canonical_upload_event()
+    event["chunking_strategy"] = bad
+    with pytest.raises(ValidationError):
+        DocumentUploadMessage(**event)

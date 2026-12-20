@@ -5,7 +5,7 @@ import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from sqlalchemy import (
@@ -213,6 +213,9 @@ class DatabaseService:
                 DateTime(timezone=True),
                 nullable=False,
                 default=lambda: datetime.now(UTC),
+                # Match migration 011 so raw-SQL ledger inserts (which skip the
+                # Python-side default) also work on metadata-created tables.
+                server_default=text("NOW()"),
             ),
         )
 
@@ -227,6 +230,8 @@ class DatabaseService:
             # Who actually uploaded (prime#331, migration 025); user_id is the
             # workspace owner's tenant. Nullable: older rows have none.
             Column("uploaded_by", String(100), nullable=True),
+            # Per-document chunking override (#198, migration 026); NULL = default.
+            Column("chunking_strategy", String(20), nullable=True),
             Column("tenant_id", BigInteger, nullable=True),  # New: tenant reference
             Column("filename", String(500), nullable=False),
             Column("original_filename", String(500), nullable=False),
@@ -2633,7 +2638,7 @@ class DatabaseService:
                 document_id=document_id,
                 error_type=error_type,
             )
-            return job_id
+            return cast(int, job_id)
 
     async def get_dead_letter_jobs(
         self,

@@ -65,7 +65,7 @@ class TestStoreProcessedDocumentFencing:
         in flight when run B (a fresh re-index) claims the document and
         commits its own, newer content. When A's late write finally arrives,
         it must be rejected -- B's content must survive untouched."""
-        document_id = "doc_fencing_race_1"
+        document_id = "test_doc_fencing_race_1"
         t_a = datetime(2026, 1, 1, tzinfo=UTC)
         t_b = t_a + timedelta(milliseconds=50)  # B genuinely started after A
 
@@ -141,7 +141,7 @@ class TestStoreProcessedDocumentFencing:
         """A document with no prior claim (active_run_id IS NULL -- predates
         migration 016, or the claim step never ran) must not be permanently
         unwritable; the fencing check treats NULL as unclaimed/permitted."""
-        document_id = "doc_fencing_unclaimed"
+        document_id = "test_doc_fencing_unclaimed"
 
         doc_pk = await db_service.store_processed_document(
             message=_message(document_id),
@@ -156,7 +156,7 @@ class TestStoreProcessedDocumentFencing:
     async def test_same_run_can_write_more_than_once(self, db_service: DatabaseService):
         """A retry of the SAME run's store activity (Temporal RetryPolicy)
         must not be fenced out by its own earlier claim/write."""
-        document_id = "doc_fencing_retry"
+        document_id = "test_doc_fencing_retry"
 
         await db_service.create_pending_document(
             document_id=document_id,
@@ -200,7 +200,7 @@ class TestIsActiveRun:
 
     @pytest.mark.asyncio
     async def test_true_when_claimed_by_same_run(self, db_service: DatabaseService):
-        document_id = "doc_active_run_self"
+        document_id = "test_doc_active_run_self"
         await db_service.create_pending_document(
             document_id=document_id,
             workspace_id="ws_fencing",
@@ -218,7 +218,7 @@ class TestIsActiveRun:
 
     @pytest.mark.asyncio
     async def test_false_when_claimed_by_a_different_run(self, db_service: DatabaseService):
-        document_id = "doc_active_run_other"
+        document_id = "test_doc_active_run_other"
         await db_service.create_pending_document(
             document_id=document_id,
             workspace_id="ws_fencing",
@@ -249,7 +249,7 @@ class TestUpdateDocumentStatusFencing:
     ):
         from src.services.database import DocumentStatus
 
-        document_id = "doc_status_fencing_1"
+        document_id = "test_doc_status_fencing_1"
 
         await db_service.create_pending_document(
             document_id=document_id,
@@ -307,7 +307,7 @@ class TestUpdateDocumentStatusFencing:
         today) gets the pre-#110 unconditional write."""
         from src.services.database import DocumentStatus
 
-        document_id = "doc_status_unfenced"
+        document_id = "test_doc_status_unfenced"
         await db_service.create_pending_document(
             document_id=document_id,
             workspace_id="ws_fencing",

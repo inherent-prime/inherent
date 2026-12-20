@@ -12,6 +12,19 @@ __all__ = ["pytest_collection_modifyitems", "pytest_configure"]
 
 
 @pytest.fixture(autouse=True)
+def _no_real_mq_from_the_delete_path(monkeypatch):
+    """Every delete now publishes ``document.deleted`` (#406). Tests that
+    delete without caring about the event must not reach a real Redis, so
+    the deletion module gets an in-memory MQ by default. Tests that assert on
+    the event patch ``get_mq_service`` themselves, which wins over this."""
+    from unittest.mock import AsyncMock
+
+    mq = AsyncMock()
+    mq.publish = AsyncMock(return_value="0-0")
+    monkeypatch.setattr("src.services.deletion.get_mq_service", AsyncMock(return_value=mq))
+
+
+@pytest.fixture(autouse=True)
 def _reset_rate_limiter_singleton():
     """Isolate the global rate limiter between tests.
 

@@ -24,7 +24,8 @@ from datetime import datetime, timezone
 from inh_contracts.events import CONTRACT_VERSION, ConversationTurnMessage
 
 from src.config import settings
-from src.core.exceptions import ServiceUnavailableError
+from src.core.exceptions import BadRequestError, ServiceUnavailableError
+from src.middleware.request_context import current_correlation_id
 from src.models.conversation import ConversationTurnBatchResponse, ConversationTurnIn
 from src.services.data_plane import data_plane_user_id
 from src.services.database import get_database
@@ -32,6 +33,26 @@ from src.services.mq import get_mq_service
 from src.utils import get_logger
 
 logger = get_logger(__name__)
+
+# ``processed_documents.document_id`` is VARCHAR(100) and a conversation's id
+# is derived as ``conv-<workspace_id>-<external_id>`` (inh-ingestion-svc's
+# ``conversation_document_id``). Anything longer is accepted here but fails at
+# storage time, long after the caller was told it succeeded (#308).
+DOCUMENT_ID_MAX_LENGTH = 100
+
+
+def validate_conversation_id_length(workspace_id: str, external_id: str) -> None:
+    """Reject a conversation id whose derived document id would not fit the column."""
+    derived = f"conv-{workspace_id}-{external_id}"
+    if len(derived) > DOCUMENT_ID_MAX_LENGTH:
+        max_external = DOCUMENT_ID_MAX_LENGTH - len(f"conv-{workspace_id}-")
+        raise BadRequestError(
+            detail=(
+                f"conversation id is too long: at most {max(max_external, 0)} characters "
+                f"are allowed in this workspace (derived document id limit is "
+                f"{DOCUMENT_ID_MAX_LENGTH})"
+            )
+        )
 
 
 async def intake_turns(
@@ -52,9 +73,12 @@ async def intake_turns(
     side rather than a duplicate.
 
     Raises:
+        BadRequestError: the derived conversation document id exceeds the
+            ``processed_documents.document_id`` column (#308).
         ServiceUnavailableError: the MQ publish failed for some turn in the
             batch (transient -- safe to retry the whole request).
     """
+    validate_conversation_id_length(workspace_id, external_id)
     now_iso = datetime.now(timezone.utc).isoformat()
     # `user_id` is the CALLER; the conversation lives in the workspace OWNER's
     # tenant so every member sees it (prime#331), and the caller is carried as
@@ -83,6 +107,8 @@ async def intake_turns(
             # field optional (same pattern as inh-ingestion-svc's identical
             # DocumentUploadMessage construction sites).
             contract_version=CONTRACT_VERSION,
+            # The request's trace id (#411).
+            correlation_id=current_correlation_id(),
         )
         try:
             await mq.publish(settings.mq_topic_conversation_turn, message.model_dump())

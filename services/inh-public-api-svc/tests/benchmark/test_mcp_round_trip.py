@@ -143,6 +143,7 @@ async def _profile_tool_name(session: ClientSession) -> str | None:
         "upload_document",
         "delete_document",
         "refresh_stale_source",
+        "remember",
         "get_retrieval_health",
         "list_workspaces",
         "create_workspace",

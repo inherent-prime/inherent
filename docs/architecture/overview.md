@@ -28,7 +28,7 @@ that guarantee is only clean to make because ingestion is a separate service tha
 public-api never has to special-case around.
 
 **The MQ event contract is the seam.** The two services never call each other
-directly — they communicate only through two Pydantic-defined messages in
+directly — they communicate only through Pydantic-defined messages in
 `services/inh-contracts/src/inh_contracts/events.py`, published/consumed over
 Redis/Valkey (or Pub/Sub):
 
@@ -41,9 +41,19 @@ Redis/Valkey (or Pub/Sub):
   failure. No consumer for it exists inside this repo today (see
   [ADR 0005 §4](../adr/0005-zip-archive-fanout.md#4-archive-bookkeeping-a-many-to-many-join-and-a-derived-status-envelope));
   it is produced for an external system (`intg-svc`) to update its own Mongo.
+- `DocumentDeletedMessage` (#406) — public-api publishes this to
+  `core.document.deleted.v1` (`MQ_DELETE_TOPIC`) after a document delete
+  (REST, MCP or conversation delete) removed the vectors and the database
+  row: `document_id`, `workspace_id`, optional `external_id`, `deleted_at`.
+  Best-effort (a failed publish is logged and counted, the delete stands).
+  No consumer inside this repo; it lets external mirrors drop deleted
+  documents. Workspace purge does not publish it.
 
-Both messages are versioned (`contract_version`, default `"1.0.0"`) so a
-schema change is visible, not silent. Because `inh-contracts` is imported by
+Every message is versioned (`contract_version`, default `"1.0.0"`) so a
+schema change is visible, not silent. Every message also carries an optional
+`correlation_id` (#411): public-api copies its request's id onto the event,
+ingestion binds it into its logs while handling the message and echoes it on
+the completion event. A missing or malformed id is `null`, never a rejection. Because `inh-contracts` is imported by
 both services (not copy-pasted), the schema, the Weaviate naming derivation,
 and the file-type registry cannot drift between the two processes — this is
 the direct fix for the exact failure mode [ADR 0002](../adr/0002-weaviate-multi-tenancy-scale.md)
@@ -199,7 +209,7 @@ activity with its own timeout and retry policy:
 | Claim + minimal row | `create_pending_document` | 15s | 2 (1–5s backoff) | Best-effort — swallowed and logged; see §3.2's residual-risk note |
 | Status → `processing` | `set_document_status` | 10s | 2 (1–3s) | Best-effort — status is observability, not truth |
 | Tenant ready | `ensure_tenant_ready` | 30s | 3 (1–10s) | Propagates — fails the run |
-| Fetch from storage | `fetch_document` | 2 min | 3 (2–30s) | Propagates |
+| Fetch from storage | `fetch_document` | 2 min | 6 (2–30s) | Propagates |
 | Extract text | `extract_text` | 5 min | 3 (2–30s), **unless non-retryable** | Propagates (or fails on attempt 1 for deterministic errors, §7) |
 | Chunk text | `chunk_text` | 2 min | 2 (1–10s) | Propagates |
 | Store PostgreSQL | `store_in_postgresql` | 60s | 5 (2–30s) | Propagates → workflow marks the document `failed` + dead-letters, then raises so Temporal close status is Failed (#230) |

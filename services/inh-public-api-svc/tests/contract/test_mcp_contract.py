@@ -55,6 +55,7 @@ TOOL_SPEC: dict[str, dict] = {
     "upload_document": {"required": ["api_key", "filename", "content"]},
     "list_workspaces": {"required": ["api_key"]},
     "create_workspace": {"required": ["api_key", "name"]},
+    "remember": {"required": ["api_key", "text"]},
 }
 
 # Permission each tool requires (mirrors src/mcp_server/server._TOOL_PERMISSIONS).
@@ -79,6 +80,7 @@ _PERMISSION: dict[str, str] = {
     "upload_document": "write",
     "list_workspaces": "read",
     "create_workspace": "write",
+    "remember": "write",
 }
 
 # A key that LACKS the tool's required permission (so the denied path triggers).
@@ -111,6 +113,7 @@ _TOOL_ARGS: dict[str, dict] = {
     "upload_document": {"filename": "notes.md", "content": "# hello world"},
     "list_workspaces": {},
     "create_workspace": {"name": "Research"},
+    "remember": {"text": "The Q3 pricing decision was deferred."},
 }
 
 ALL_TOOLS = list(_PERMISSION)
@@ -358,6 +361,16 @@ class TestToolOutputType:
             patch(
                 "src.services.document_intake.get_mq_service",
                 new=AsyncMock(return_value=mq),
+            ),
+            # remember (#308) publishes through the shared conversation
+            # intake service (same one POST /v1/conversations uses).
+            patch(
+                "src.services.conversation_intake.get_mq_service",
+                new=AsyncMock(return_value=mq),
+            ),
+            patch(
+                "src.services.conversation_intake.get_database",
+                new=AsyncMock(return_value=db),
             ),
         ):
             content = await _call_tool(name, args)
