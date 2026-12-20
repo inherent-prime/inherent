@@ -50,6 +50,8 @@ which pins that every key here is wired).
 
 from __future__ import annotations
 
+import codecs
+import json
 from dataclasses import dataclass
 from typing import Literal
 
@@ -272,6 +274,28 @@ class FileTypeSpec:
 #   3. `uv run python scripts/generate_supported_formats.py` to refresh docs.
 # REST validation, MCP exposure (if `surfaces` includes "mcp"), extraction
 # dispatch, and the docs table all pick it up with no other edits.
+# Per-format upload cap for audio (mp3/wav/m4a), in bytes (#431).
+#
+# Before #431 audio left `max_size_bytes=None` and inherited the public API's
+# global MAX_UPLOAD_SIZE_BYTES. That coupled two unrelated decisions: raising
+# the global cap for large PDFs would silently admit longer recordings, whose
+# cost (CPU minutes of Whisper) scales with duration, not bytes. Pinning audio
+# to its own value decouples them.
+#
+# 50 MiB equals today's global cap on purpose -- the upload body is buffered in
+# memory, so audio must never exceed it. What 50 MiB holds depends on encoding:
+#   wav 16-bit 44.1 kHz stereo (CD)   ~5 min
+#   wav 16-bit 16 kHz mono (speech)   ~27 min
+#   mp3/m4a 128 kbps                  ~55 min
+#   mp3/m4a 64 kbps                   ~1 h 49 min
+#   mp3/m4a 32 kbps                   ~3 h 38 min
+# Recordings over ASR_MAX_DURATION_SECONDS (default 2 h) still pass this byte
+# check and fail later in ingestion's duration guard; bytes cannot bound
+# duration for compressed formats without rejecting ordinary files.
+# Documented in docs/reference/file-types.md ("Size limits").
+AUDIO_MAX_SIZE_BYTES = 50 * 1024 * 1024
+
+
 FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
     FileTypeSpec(
         key="txt",
@@ -727,8 +751,9 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
     # -- #128: audio (speech-to-text behind optional `asr` extra) ----------
     # Mirror PNG OCR: REST-only binary, optional_extra + placeholder
     # degradation. Shared extractor key `audio_asr` (Sprint 1 stub returns
-    # the placeholder; Sprint 2/3 wire faster-whisper). Size inherits the
-    # global 50 MiB upload cap (`max_size_bytes=None`) -- do NOT raise it.
+    # the placeholder; Sprint 2/3 wire faster-whisper). Size is capped by
+    # AUDIO_MAX_SIZE_BYTES (#431; see its comment) -- do NOT raise it above
+    # the public API's global upload cap.
     # Magic choices (Sprint 0): wav=`RIFF` (always at byte 0); m4a=`ftyp`
     # (ISO BMFF, typically at offset 4); mp3=`None` because ID3 is optional
     # and MPEG frame-sync bytes false-positive too easily in a wide window.
@@ -745,6 +770,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         chunking_hint="prose",
         optional_extra="asr",
         degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
     ),
     FileTypeSpec(
         key="wav",
@@ -762,6 +788,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         chunking_hint="prose",
         optional_extra="asr",
         degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
     ),
     FileTypeSpec(
         key="m4a",
@@ -777,6 +804,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         chunking_hint="prose",
         optional_extra="asr",
         degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
     ),
 )
 
@@ -1303,6 +1331,77 @@ def _specs_share_magic_family(a: FileTypeSpec, b: FileTypeSpec) -> bool:
     return False
 
 
+# Bounded prefix inspected by the text-content check (#194), and the share of
+# control bytes in it above which a "text" upload is treated as binary.
+_TEXT_SNIFF_PREFIX = 8192
+_TEXT_MAX_CONTROL_RATIO = 0.10
+# Control bytes that legitimately occur in text: BS, TAB, LF, FF, CR, ESC.
+_TEXT_OK_CONTROLS = frozenset(b"\b\t\n\f\r\x1b")
+
+
+def _is_text_family(spec: FileTypeSpec) -> bool:
+    """Signature-less formats whose bytes must be text (everything but audio)."""
+    return spec.magic is None and spec.chunking_hint != "media" and spec.extractor != "audio_asr"
+
+
+def _wide_text_codec(head: bytes) -> str | None:
+    """Name the UTF-16/32 codec `head` looks like (BOM or alternating NULs)."""
+    # UTF-32 LE BOM starts with the UTF-16 LE BOM, so test it first.
+    if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if b"\x00" not in head:
+        return None
+    # BOM-less: ASCII-range text has NULs in a fixed share of byte positions.
+    for width, codec_le, codec_be in ((4, "utf-32-le", "utf-32-be"), (2, "utf-16-le", "utf-16-be")):
+        usable = len(head) - len(head) % width
+        if usable < width * 2:
+            continue
+        ratios = [head[i:usable:width].count(0) / (usable // width) for i in range(width)]
+        low = [i for i, r in enumerate(ratios) if r < 0.1]
+        if len(low) == 1 and all(r > 0.5 for i, r in enumerate(ratios) if i != low[0]):
+            return codec_le if low[0] == 0 else codec_be
+    return None
+
+
+def _looks_like_text(content: bytes, *, is_json: bool = False) -> bool:
+    """Heuristic: is the bounded prefix plausibly text? (#194)
+
+    Rejects NUL bytes and a high share of control bytes -- what unregistered
+    binary (executables, archives, databases) looks like. UTF-16/32 (BOM or
+    BOM-less) legitimately contains NULs, so it is strictly decoded first and
+    the control ratio is applied to the decoded text; a wide BOM alone does
+    not exempt arbitrary bytes. Legacy 8-bit encodings pass: bytes >= 0x80
+    are not counted.
+    """
+    head = content[:_TEXT_SNIFF_PREFIX]
+    if not head:
+        return True
+    codec = _wide_text_codec(head)
+    if is_json:
+        # RFC 4627 s.3: JSON encoding is fixed by the NUL pattern of the first
+        # four bytes, which also covers short or non-ASCII BOM-less UTF-16/32.
+        detected = json.detect_encoding(head[:4])
+        codec = detected if detected.startswith(("utf-16", "utf-32")) else None
+    if codec is not None:
+        try:
+            # Tolerate a code unit cut by the 8 KiB boundary only when the
+            # prefix truncates the input; whole content must decode fully.
+            truncated = len(content) > _TEXT_SNIFF_PREFIX
+            text = codecs.getincrementaldecoder(codec)("strict").decode(head, final=not truncated)
+        except UnicodeDecodeError:
+            return False
+        if not text:
+            return True
+        bad = sum(1 for c in text if (c < " " and c not in "\b\t\n\f\r\x1b") or c == "\x7f")
+        return bad / len(text) <= _TEXT_MAX_CONTROL_RATIO
+    if b"\x00" in head:
+        return False
+    bad = sum(1 for b in head if (b < 0x20 and b not in _TEXT_OK_CONTROLS) or b == 0x7F)
+    return bad / len(head) <= _TEXT_MAX_CONTROL_RATIO
+
+
 def sniff_content_type(
     content: bytes, declared_mime: str, *, resolved_spec: FileTypeSpec | None = None
 ) -> FileTypeSpec:
@@ -1327,7 +1426,10 @@ def sniff_content_type(
 
     Formats with no magic signature (every current text/* format) skip
     check 1 -- there is nothing to compare against -- but remain subject to
-    check 2, so a binary file mislabeled as text is still caught.
+    check 2, so a binary file mislabeled as text is still caught. Text-family
+    formats additionally get check 3 (#194): the first 8 KiB must not contain
+    NUL bytes or a high share of control bytes (BOM-marked UTF-16/32 exempt),
+    which catches unregistered binary that matches no signature.
 
     For ``audio/mpeg`` (mp3), check 2 scans only the post-ID3v2 payload when
     the file begins with an ``ID3`` tag -- see ``_id3v2_payload_offset``.
@@ -1384,6 +1486,20 @@ def sniff_content_type(
                 declared_mime,
                 f"the bytes match the '{other.key}' file signature instead",
             )
+
+    # Check 3 (#194): no registered signature matched, but a text format must
+    # still look like text -- otherwise unregistered binary passes via the
+    # extension fallback.
+    # EML is a MIME container: binary-CTE attachments may carry NULs.
+    if (
+        _is_text_family(spec)
+        and spec.key != "eml"
+        and not _looks_like_text(content, is_json=spec.key == "json")
+    ):
+        raise ContentTypeMismatchError(
+            declared_mime,
+            "the bytes contain binary data (NUL or control characters) but a text format was declared",
+        )
 
     return spec
 

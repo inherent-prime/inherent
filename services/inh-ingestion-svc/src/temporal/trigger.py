@@ -19,6 +19,7 @@ from src.models.document import DocumentUploadMessage, ProcessingResult
 from src.services.tenant_owner import resolve_tenant_user_id
 from src.temporal.models import DocumentIngestionInput, WorkflowResult
 from src.temporal.workflows import DocumentIngestionWorkflow
+from src.utils.logger import logs_bound_to_message_correlation_id
 
 # Both start_workflow call sites below use a fixed, deterministic workflow id
 # (f"ingest-{document_id}") so status queries and dedup can address a run by
@@ -215,6 +216,52 @@ class TemporalWorkflowTrigger:
             sync_id=upload_message.sync_id,
         )
 
+    def _build_workflow_input(
+        self, upload_message: DocumentUploadMessage, tenant_user_id: str
+    ) -> DocumentIngestionInput:
+        """Map a validated upload event onto the workflow input.
+
+        Shared by ``trigger_workflow`` and ``trigger_workflow_async`` so the
+        two MQ start paths cannot drift: before this helper each had its own
+        copy of the field list, and every new event field had to be threaded
+        twice.
+
+        Args:
+            upload_message: The validated ``document.uploaded`` event.
+            tenant_user_id: The data-plane tenant (workspace owner), already
+                resolved by the caller (prime#331).
+        """
+        return DocumentIngestionInput(
+            document_id=upload_message.document_id,
+            workspace_id=upload_message.workspace_id,
+            user_id=tenant_user_id,
+            # Tenant = the workspace owner; the event's actor is the uploader.
+            uploaded_by=upload_message.uploaded_by or upload_message.user_id,
+            filename=upload_message.filename,
+            original_filename=upload_message.original_filename,
+            content_type=upload_message.content_type,
+            size_bytes=upload_message.size_bytes,
+            storage_backend=upload_message.storage_backend,
+            storage_path=upload_message.storage_path,
+            storage_bucket=upload_message.storage_bucket,
+            storage_url=upload_message.storage_url,
+            # Source link (inherent#391): already sanitized by
+            # DocumentUploadMessage's own validator.
+            source_url=upload_message.source_url,
+            timestamp=upload_message.timestamp,
+            # Per-document chunking override (#198): None (every message from
+            # a producer older than #198) keeps the normal resolution order.
+            chunking_strategy=upload_message.chunking_strategy,
+            # Producer's request trace id (#411), echoed on the completion
+            # event so a consumer can join the outcome to the upload request.
+            correlation_id=upload_message.correlation_id,
+            # Vertical pack binding (inherent#390 follow-up): resolved HERE,
+            # in plain application code, from the operator-configured
+            # WORKSPACE_VERTICAL_PACKS mapping -- never inside the workflow
+            # (Temporal determinism, #38).
+            vertical_pack=self.settings.workspace_vertical_packs.get(upload_message.workspace_id),
+        )
+
     async def _record_dead_letter(
         self,
         document_id: str,
@@ -253,6 +300,7 @@ class TemporalWorkflowTrigger:
                 error=str(e),
             )
 
+    @logs_bound_to_message_correlation_id  # #411: trace id in every log line
     async def trigger_workflow(
         self, message: dict, *, supersede_running: bool = True
     ) -> ProcessingResult:
@@ -318,32 +366,7 @@ class TemporalWorkflowTrigger:
                 self.settings, upload_message.workspace_id, upload_message.user_id
             )
 
-            # Create workflow input
-            workflow_input = DocumentIngestionInput(
-                document_id=upload_message.document_id,
-                workspace_id=upload_message.workspace_id,
-                user_id=tenant_user_id,
-                uploaded_by=upload_message.uploaded_by or upload_message.user_id,
-                filename=upload_message.filename,
-                original_filename=upload_message.original_filename,
-                content_type=upload_message.content_type,
-                size_bytes=upload_message.size_bytes,
-                storage_backend=upload_message.storage_backend,
-                storage_path=upload_message.storage_path,
-                storage_bucket=upload_message.storage_bucket,
-                storage_url=upload_message.storage_url,
-                # Source link (inherent#391): already sanitized by
-                # DocumentUploadMessage's own validator.
-                source_url=upload_message.source_url,
-                timestamp=upload_message.timestamp,
-                # Vertical pack binding (inherent#390 follow-up): resolved
-                # HERE, in plain application code, from the operator-
-                # configured WORKSPACE_VERTICAL_PACKS mapping -- never
-                # inside the workflow (Temporal determinism, #38).
-                vertical_pack=self.settings.workspace_vertical_packs.get(
-                    upload_message.workspace_id
-                ),
-            )
+            workflow_input = self._build_workflow_input(upload_message, tenant_user_id)
 
             # Start the workflow
             if self._client is None:
@@ -441,6 +464,7 @@ class TemporalWorkflowTrigger:
                 error=str(e),
             )
 
+    @logs_bound_to_message_correlation_id  # #411: trace id in every log line
     async def trigger_workflow_async(self, message: dict, *, supersede_running: bool = True) -> str:
         """Trigger a workflow without waiting for completion.
 
@@ -503,28 +527,7 @@ class TemporalWorkflowTrigger:
             self.settings, upload_message.workspace_id, upload_message.user_id
         )
 
-        # Create workflow input
-        workflow_input = DocumentIngestionInput(
-            document_id=upload_message.document_id,
-            workspace_id=upload_message.workspace_id,
-            user_id=tenant_user_id,
-            uploaded_by=upload_message.uploaded_by or upload_message.user_id,
-            filename=upload_message.filename,
-            original_filename=upload_message.original_filename,
-            content_type=upload_message.content_type,
-            size_bytes=upload_message.size_bytes,
-            storage_backend=upload_message.storage_backend,
-            storage_path=upload_message.storage_path,
-            storage_bucket=upload_message.storage_bucket,
-            storage_url=upload_message.storage_url,
-            # Source link (inherent#391): already sanitized by
-            # DocumentUploadMessage's own validator.
-            source_url=upload_message.source_url,
-            timestamp=upload_message.timestamp,
-            # Vertical pack binding (inherent#390 follow-up) -- see the
-            # other construction site's comment above for the rationale.
-            vertical_pack=self.settings.workspace_vertical_packs.get(upload_message.workspace_id),
-        )
+        workflow_input = self._build_workflow_input(upload_message, tenant_user_id)
 
         if self._client is None:
             raise RuntimeError("Temporal client not initialized")

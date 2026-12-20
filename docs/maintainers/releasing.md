@@ -9,18 +9,39 @@ This repository does not assume an automated release train.
 
 ## Versioning
 
-- Service versions live in each service `pyproject.toml`.
-- Bump versions only when the public behavior, packaging surface, or documented release unit changes in a meaningful way.
-- Keep version changes scoped to the service that actually changed unless the whole repository release story changes.
+Versions follow [SemVer](https://semver.org/). Pick the bump by the most
+significant change in the release unit:
+
+| Bump | When | Examples |
+| --- | --- | --- |
+| patch | Backward-compatible fix; no new surface | Fix a wrong status code; correct a metrics label; repair a migration bug |
+| minor | Backward-compatible addition or behavior change | New REST route or CLI command; new optional setting; new accepted file type |
+| major | Breaking change to a documented surface | Remove or rename a route, CLI flag or env var; incompatible message-schema change |
+
+**Pre-1.0 policy.** `0.x` packages may include breaking changes in a minor
+bump. Call them out in `CHANGELOG.md` under Breaking with an **Upgrade:**
+note. Use patch only for fixes.
+
+**Per-package rules.**
+
+- **Services and CLI** (`inh-ingestion-svc`, `inh-public-api-svc`, `inh-cli`)
+  move together: they share ONE version, which every release bumps in all
+  three `pyproject.toml` files (and `uv.lock`) even if one package did not
+  change. `/health/ready` reports this version, so a stale one misleads
+  operators (#410). `tests/test_package_versions.py` enforces it.
+- **Contracts** (`inh-contracts`) keeps its own independent SemVer, because it
+  is the wire/schema contract that consumers pin: a breaking schema change is a
+  major bump even when the services stay at `0.x`.
+- The git tag `vX.Y.Z` is repository-level (see
+  [Image tags vs. service versions](#image-tags-vs-service-versions)).
 
 ## Release Checklist
 
-0. Bump the `version` in each service `pyproject.toml` whose behavior or
-   packaging surface changed this cycle, then regenerate that service's
+0. Bump the shared `version` in the ingestion, public-api and cli
+   `pyproject.toml` files (see [Versioning](#versioning)), then regenerate each
    `uv.lock` (`uv lock --project services/<svc>`) — the lock pins the version
-   and the images build from it (#226). Leave a service alone if nothing in
-   it changed, or if it was already bumped by the PR that changed it. This is
-   about **package** versions; the published image tag is the repository-level
+   and the images build from it (#226). Bump `inh-contracts` only when its
+   schemas changed. This is about **package** versions; the published image tag is the repository-level
    git tag and stays decoupled (see
    [Image tags vs. service versions](#image-tags-vs-service-versions)).
 1. Confirm README and service docs match the shipped behavior.
@@ -84,7 +105,8 @@ package versions and do not have to match the release tag.
 
 ### Approval gate (required, one-time setup)
 
-`.github/workflows/publish.yml` builds both images on a `v*` tag, then the push
+`.github/workflows/publish.yml` builds both images, plus the
+`ingestion-svc:<tag>-asr` speech-to-text variant (#430), on a `v*` tag, then the push
 job is bound to the **`release-publish`** GitHub Environment. To make publishing
 require human sign-off, configure that environment once in
 **Settings → Environments → `release-publish` → Required reviewers** (add the

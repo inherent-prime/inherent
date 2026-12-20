@@ -23,6 +23,8 @@ from temporalio.exceptions import ApplicationError
 # Import directly from submodules (not through __init__.py) to avoid
 # sandbox import issues where nested package imports may fail silently.
 with workflow.unsafe.imports_passed_through():
+    from inh_contracts.file_types import get_spec_for_upload
+
     from src.temporal.activities.chunk import chunk_text
     from src.temporal.activities.cleanup import cleanup_staging
     from src.temporal.activities.completion import publish_completion
@@ -51,6 +53,7 @@ with workflow.unsafe.imports_passed_through():
         UpdateStatsInput,
         WorkflowResult,
     )
+    from src.temporal.task_queues import asr_task_queue
     from src.temporal.weaviate_store_budget import (
         weaviate_store_heartbeat_timeout,
         weaviate_store_timeout,
@@ -66,17 +69,53 @@ def _document_failure(message: str) -> ApplicationError:
     )
 
 
-def _extract_timeout_for_content_type(content_type: str) -> timedelta:
+def _is_audio_content_type(content_type: str, filename: str = "") -> bool:
+    """True for audio uploads (parameters such as ``; charset=`` ignored).
+
+    ``audio/*`` content types, plus a generic content type (e.g.
+    ``application/octet-stream``) whose ``filename`` extension resolves to the
+    ASR extractor -- the same ``get_spec_for_upload`` resolution extract_text
+    uses, so queue routing and timeout cannot disagree with extraction. Pure
+    and deterministic (no I/O), so safe inside the workflow.
+    """
+    if content_type.split(";", 1)[0].strip().lower().startswith("audio/"):
+        return True
+    spec = get_spec_for_upload(content_type, filename) if filename else None
+    return spec is not None and spec.extractor == "audio_asr"
+
+
+def _extract_timeout_for_content_type(content_type: str, filename: str = "") -> timedelta:
     """Activity start_to_close timeout for extract_text (#128).
 
     Audio ASR on CPU can run far longer than the 5-minute default (Sprint 0
     timings). Pure function of workflow input so Temporal determinism is
     preserved — no settings reads inside the workflow sandbox.
     """
-    mime = content_type.split(";", 1)[0].strip().lower()
-    if mime.startswith("audio/"):
+    if _is_audio_content_type(content_type, filename):
         return timedelta(minutes=60)
     return timedelta(minutes=5)
+
+
+# fetch_document can miss right after upload on S3-compatible stores with
+# read-after-write lag (#415). Backoff 2+4+8+16+30s gives a ~60s window, so a
+# transient miss succeeds on retry; dead-letter and the failed completion are
+# only produced after the FINAL attempt fails.
+FETCH_RETRY_POLICY = RetryPolicy(
+    maximum_attempts=6,
+    initial_interval=timedelta(seconds=2),
+    maximum_interval=timedelta(seconds=30),
+    backoff_coefficient=2.0,
+)
+
+# #429: marker recorded in the history of runs that schedule audio
+# extract_text on the ASR task queue. Runs started before this change replay
+# without it and keep their original activity options (deterministic replay).
+_ASR_TASK_QUEUE_PATCH_ID = "asr-task-queue-429"
+
+# #429: extract_text heartbeats every ~15s while audio is queued or
+# transcribing; a worker that dies mid-transcription is noticed after this
+# instead of after the 60-minute StartToClose.
+_AUDIO_EXTRACT_HEARTBEAT_TIMEOUT = timedelta(minutes=2)
 
 
 @workflow.defn
@@ -193,6 +232,10 @@ class DocumentIngestionWorkflow:
             "storage_bucket": input.storage_bucket,
             "storage_url": input.storage_url,
             "timestamp": input.timestamp,
+            # A retry must keep the per-document chunking override (#198) and
+            # the producer trace id (#411), or it silently changes behaviour.
+            "chunking_strategy": input.chunking_strategy,
+            "correlation_id": input.correlation_id,
         }
 
     async def _record_dead_letter_best_effort(
@@ -320,6 +363,9 @@ class DocumentIngestionWorkflow:
                     chunks_created=chunks_created,
                     error=error,
                     processing_time_ms=processing_time_ms,
+                    # Echo the upload request's trace id (#411). Activity
+                    # input only, so this is replay-safe.
+                    correlation_id=input.correlation_id,
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(
@@ -460,18 +506,27 @@ class DocumentIngestionWorkflow:
                     workspace_id=input.workspace_id,
                 ),
                 start_to_close_timeout=timedelta(minutes=2),
-                retry_policy=RetryPolicy(
-                    maximum_attempts=3,
-                    initial_interval=timedelta(seconds=2),
-                    maximum_interval=timedelta(seconds=30),
-                    backoff_coefficient=2.0,
-                ),
+                retry_policy=FETCH_RETRY_POLICY,
             )
 
             self._progress_percent = 30
 
             # Step 3: Extract text from document (50%)
             self._current_step = "extracting_text"
+
+            # #429: audio goes to the dedicated ASR task queue (see
+            # src/temporal/task_queues.py) with a heartbeat_timeout. Only
+            # audio consults the patch marker, so non-audio histories are
+            # unchanged.
+            # None = Temporal's default (the workflow's own task queue, no
+            # heartbeat timeout), i.e. exactly the pre-#429 options.
+            extract_task_queue: str | None = None
+            extract_heartbeat_timeout: timedelta | None = None
+            if _is_audio_content_type(
+                input.content_type, input.original_filename
+            ) and workflow.patched(_ASR_TASK_QUEUE_PATCH_ID):
+                extract_task_queue = asr_task_queue(workflow.info().task_queue)
+                extract_heartbeat_timeout = _AUDIO_EXTRACT_HEARTBEAT_TIMEOUT
 
             extract_output = await workflow.execute_activity(
                 extract_text,
@@ -486,13 +541,17 @@ class DocumentIngestionWorkflow:
                     document_id=input.document_id,
                     workspace_id=input.workspace_id,
                 ),
-                start_to_close_timeout=_extract_timeout_for_content_type(input.content_type),
+                start_to_close_timeout=_extract_timeout_for_content_type(
+                    input.content_type, input.original_filename
+                ),
                 retry_policy=RetryPolicy(
                     maximum_attempts=3,
                     initial_interval=timedelta(seconds=2),
                     maximum_interval=timedelta(seconds=30),
                     backoff_coefficient=2.0,
                 ),
+                task_queue=extract_task_queue,
+                heartbeat_timeout=extract_heartbeat_timeout,
             )
 
             self._progress_percent = 50

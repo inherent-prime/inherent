@@ -334,7 +334,7 @@ everything else.
 | Who are you, which workspaces you may search | Postgres |
 | Which chunks match the query (rank + score) | Weaviate |
 | What surrounds a match (context windows, chunk order) | Postgres |
-| Token accounting (`total_tokens`) | Postgres (`token_count`) |
+| Token accounting (`total_tokens`) | Postgres `token_count` (neighbours); estimated from content for matches (not in Weaviate) |
 | Document delete | Both — vectors deleted first, then the DB row, so orphaned vectors never survive a "deleted" document (#87) |
 
 Failure-mode consequence of the split: Postgres may hold a document's rows

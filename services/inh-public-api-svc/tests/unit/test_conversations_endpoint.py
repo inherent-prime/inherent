@@ -324,3 +324,12 @@ class TestAppendConversationTurnsQuotaEnforcement:
         response = await client.post("/v1/conversations/conv-1/turns", json=self._turns_payload())
         assert response.status_code == 202
         mock_mq.publish.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_intake_rejects_overlong_derived_document_id():
+    from src.core.exceptions import BadRequestError
+    from src.services.conversation_intake import intake_turns
+
+    with pytest.raises(BadRequestError):
+        await intake_turns(workspace_id="ws-1", user_id="u", external_id="e" * 120, turns=[])

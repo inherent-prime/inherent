@@ -200,6 +200,18 @@ CONVERSATION_STORAGE_BACKEND = "local"
 _SEEN_TURN_IDS_BOUND = 2000
 
 
+def stats_ledger_key(run_id: str, flush_seq: int) -> str:
+    """Idempotency key for one flush's workspace-stats increment (#381).
+
+    The ledger is keyed on a single string. Keying on ``run_id`` alone made
+    every flush after the first in a run a no-op. ``flush_seq`` is a
+    per-run counter advanced in workflow code, so it is deterministic under
+    replay and identical across Temporal activity retries of the SAME flush
+    (retry stays idempotent) while differing between flushes.
+    """
+    return f"{run_id}:flush-{flush_seq}"
+
+
 def _stage_from_exception(exc: Exception) -> str:
     """Best-effort "which activity failed" label for the dead-letter row's
     `error_type`/logging (#363).
@@ -255,6 +267,8 @@ class ConversationMemoryWorkflow:
         self._buffer: list[_BufferedTurn] = []
         self._buffered_chars: int = 0
         self._total_turns_flushed: int = 0
+        # Per-run flush counter feeding the stats ledger key (#381).
+        self._flush_seq: int = 0
         self._closed: bool = False
 
         # OrderedDict used as an insertion-ordered SET (values unused) so a
@@ -452,6 +466,8 @@ class ConversationMemoryWorkflow:
             return 0
 
         run_id = workflow.info().run_id
+        self._flush_seq += 1
+        stats_key = stats_ledger_key(run_id, self._flush_seq)
 
         # --- redact_turns: the ONLY step allowed to see raw turn text -----
         try:
@@ -638,7 +654,8 @@ class ConversationMemoryWorkflow:
                         chunk_output.chunk_count if (pg_result.success or wv_result.success) else 0
                     ),
                     size_delta=flush_size_bytes if pg_result.success else 0,
-                    workflow_run_id=run_id,
+                    workflow_run_id=stats_key,
+                    lineage_run_id=run_id,
                     document_id=self._document_id,
                 ),
                 start_to_close_timeout=timedelta(seconds=15),

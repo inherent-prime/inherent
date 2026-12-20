@@ -170,6 +170,14 @@ class TestHealth:
         assert data["temporal_worker"] is True
         assert "version" in data
 
+    def test_health_reports_installed_package_version(self, client: TestClient):
+        """#410: the version comes from package metadata, never a literal."""
+        from importlib.metadata import version
+
+        resp = client.get("/health")
+        assert resp.json()["version"] == version("inh-ingestion-svc")
+        assert client.app.version == version("inh-ingestion-svc")
+
 
 # ---------------------------------------------------------------------------
 # Ingest Trigger Tests

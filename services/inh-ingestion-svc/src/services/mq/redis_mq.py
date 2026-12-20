@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 import structlog
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from src.services.metrics import MQ_MESSAGES_DROPPED_TOTAL
+
 from .base import BaseMQService, MessageHandler
 
 if TYPE_CHECKING:
@@ -298,6 +300,12 @@ class RedisMQService(BaseMQService):
             if delivered > self._max_deliveries:
                 # Poison: keeps failing. Drop it so it can't loop forever.
                 await self._redis.xack(stream, group, message_id)
+                # Make the drop observable (#182). Counter + structured log
+                # only, no dead_letter_jobs row: the MQ layer has no DB handle,
+                # and that table requires document_id/workspace_id/user_id,
+                # which an arbitrary stream message (or a malformed one) may
+                # not carry.
+                MQ_MESSAGES_DROPPED_TOTAL.labels(stream=stream).inc()
                 logger.error(
                     "Redis MQ: message exceeded max deliveries, dropping",
                     stream=stream,

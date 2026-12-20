@@ -54,6 +54,10 @@ CANONICAL_V1_KEYS = {
     # Uploader attribution (prime#331): user_id is the workspace owner's tenant,
     # uploaded_by the caller who actually uploaded.
     "uploaded_by",
+    # Per-document chunking override (#198): always present, None when unset.
+    "chunking_strategy",
+    # Request trace id (#411): always present, None outside a request.
+    "correlation_id",
 }
 
 

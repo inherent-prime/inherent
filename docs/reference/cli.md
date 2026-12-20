@@ -56,10 +56,22 @@ docker compose -p inherent -f <bundled docker-compose.release.yml> \
   --env-file ~/.inherent/compose.env up -d --wait
 ```
 
-and checks `GET /v1/whoami`. Service counts come from
-`docker compose ps --format json`, not a hardcoded total. Use
+During detached startup, `up` prints a startup notice to stderr and streams
+Compose progress there as it arrives, including downloads when images are
+missing. After Compose reports readiness, `up` checks `GET /v1/whoami`, saves
+the local CLI config, and prints the readiness banner to stdout. Service
+counts come from `docker compose ps --format json`. Use
 `inherent up --registry localhost/inherent --engine-version X.Y.Z` when
 testing locally tagged service images.
+
+`inherent up --asr` starts the ingestion image with speech-to-text
+(`ingestion-svc:<version>-asr`), so mp3/wav/m4a uploads are transcribed
+instead of stored as a placeholder. It sets `INHERENT_ASR=1` for compose.
+The image is larger, and the first audio upload downloads the Whisper weights
+(~148 MB for `base`) into the `asr_hf_cache` volume. The flag applies per
+run: `inherent up` without it switches back to the default image. If the
+chosen version has no `-asr` image, `up` names the missing tag. See
+[Optional audio ASR](audio-asr.md).
 
 ## Documents, chunks, search
 

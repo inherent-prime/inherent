@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Literal
 
 from inh_contracts.defaults import DEFAULT_MONGODB_URI, DEFAULT_S3_BUCKET, DEFAULT_S3_REGION
-from inh_contracts.events import StorageBackend
+from inh_contracts.events import ChunkingStrategy, StorageBackend
 from inh_contracts.workspace_packs import parse_workspace_vertical_packs
 from inh_contracts.workspace_reuse_detection import parse_workspace_reuse_detection
 from pydantic import Field, PrivateAttr, model_validator
@@ -95,10 +95,9 @@ class Settings(BaseSettings):
     pubsub_subscription: str = Field("unused", alias="PUBSUB_SUBSCRIPTION")
 
     # Processing Configuration
-    chunking_strategy: Literal["tokens", "sentences", "paragraphs"] = Field(
-        "sentences", alias="CHUNKING_STRATEGY"
-    )
-    max_chunk_size: int = Field(1000, alias="MAX_CHUNK_SIZE")
+    # Same value set the per-document upload override accepts (#198).
+    chunking_strategy: ChunkingStrategy = Field("sentences", alias="CHUNKING_STRATEGY")
+    max_chunk_size: int = Field(1000, alias="MAX_CHUNK_SIZE", gt=0)
     chunk_overlap: int = Field(200, alias="CHUNK_OVERLAP")
 
     # Vertical packs (inherent#390): directory of mounted packs, one
@@ -356,6 +355,25 @@ class Settings(BaseSettings):
 
     # Port for Prometheus metrics server (worker mode only; standalone uses /metrics route)
     metrics_port: int = Field(9090, alias="METRICS_PORT")
+
+    # =========================================================================
+    # Image OCR limits (#432) — only used when the `ocr` extra is installed
+    # =========================================================================
+
+    # Tesseract time limit for ONE page/frame. A page that hits it is skipped
+    # and marked in the text; a document with no text left fails (#428).
+    ocr_page_timeout_seconds: int = Field(60, ge=1, alias="OCR_PAGE_TIMEOUT_SECONDS")
+    # Total OCR time per document (sum over pages). Keep it under the 5-minute
+    # extract_text activity timeout so a slow multi-page TIFF ends with its
+    # OCR'd pages instead of the whole activity timing out and retrying.
+    ocr_document_timeout_seconds: int = Field(240, ge=1, alias="OCR_DOCUMENT_TIMEOUT_SECONDS")
+    # Largest image/page (width x height) decoded for OCR. Checked from the
+    # header BEFORE decoding; 50M pixels is ~150 MB as RGB (an A4 page at
+    # 600 DPI is ~35M).
+    ocr_max_image_pixels: int = Field(50_000_000, ge=1, alias="OCR_MAX_IMAGE_PIXELS")
+    # Pages OCR'd at the same time per worker process, so parallel extract
+    # activities cannot multiply peak memory and CPU.
+    ocr_max_concurrency: int = Field(2, ge=1, alias="OCR_MAX_CONCURRENCY")
 
     # =========================================================================
     # Optional ASR (#128) — only used when the `asr` extra is installed

@@ -46,6 +46,15 @@ DOCUMENTS_PROCESSED_TOTAL = Counter(
     ["content_type"],
 )
 
+# Messages dropped by the Redis MQ consumer after exceeding the max-delivery
+# cap (poison messages, #182). Labelled by stream (a fixed, configured topic
+# name -- bounded, never per-message).
+MQ_MESSAGES_DROPPED_TOTAL = Counter(
+    "ingestion_mq_messages_dropped_total",
+    "MQ messages dropped after exceeding max deliveries",
+    ["stream"],
+)
+
 # Audit messages dropped for a permanently-invalid payload (e.g. missing
 # audit_id). Retrying can't fix these, so they are dropped — but the drop must
 # be observable, not silent (#18). `reason` is a small bounded set.
@@ -145,3 +154,45 @@ TEMPORAL_WORKER_RUNNING = Gauge(
 def get_metrics() -> bytes:
     """Generate Prometheus metrics output."""
     return generate_latest()
+
+
+# ── Business-metric helper (#411) ────────────────────────────────────
+
+
+def bounded_content_type(content_type: str | None) -> str:
+    """Collapse a user-supplied MIME type into a small fixed label set.
+
+    ``content_type`` comes from the upload, so using it raw as a Prometheus
+    label would let clients create unbounded series.
+    """
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct == "application/pdf":
+        return "pdf"
+    if ct.startswith("image/"):
+        return "image"
+    if ct.startswith("audio/"):
+        return "audio"
+    if ct.startswith("text/"):
+        return "text"
+    if ct.startswith("application/") and any(
+        k in ct
+        for k in ("word", "excel", "sheet", "presentation", "powerpoint", "opendocument", "epub")
+    ):
+        return "office"
+    return "other"
+
+
+def record_ingestion_outcome(
+    *, content_type: str | None, success: bool, chunks_created: int, processing_time_ms: int
+) -> None:
+    """Increment the ingestion business metrics for one finished workflow.
+
+    Called from an ACTIVITY (worker process), never from workflow code, which
+    must stay deterministic. The worker process serves these via
+    ``start_http_server`` (src/main.py), so they are exported.
+    """
+    WORKFLOW_RUNS_TOTAL.labels(status="success" if success else "failed").inc()
+    WORKFLOW_DURATION.observe(max(processing_time_ms, 0) / 1000.0)
+    if success:
+        CHUNKS_CREATED_TOTAL.inc(chunks_created)
+        DOCUMENTS_PROCESSED_TOTAL.labels(content_type=bounded_content_type(content_type)).inc()

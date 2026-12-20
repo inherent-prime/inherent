@@ -27,7 +27,7 @@ from src.models.document import DocumentChunk, DocumentUploadMessage
 from src.services.database import DatabaseService
 
 
-def _message(document_id: str, workspace_id: str = "ws_append") -> DocumentUploadMessage:
+def _message(document_id: str, workspace_id: str = "test_ws_append") -> DocumentUploadMessage:
     return DocumentUploadMessage(
         event_type="document.uploaded",
         document_id=document_id,
@@ -62,7 +62,7 @@ class TestAppendFalsePreservesExistingBehavior:
 
     @pytest.mark.asyncio
     async def test_default_append_false_replaces_chunks(self, db_service: DatabaseService):
-        document_id = "doc_append_false_1"
+        document_id = "test_doc_append_false_1"
         message = _message(document_id)
 
         doc_pk_1 = await db_service.store_processed_document(
@@ -107,7 +107,7 @@ class TestAppendFalsePreservesExistingBehavior:
     async def test_omitting_append_kwarg_entirely_still_replaces(self, db_service: DatabaseService):
         """A caller that never learned about `append` (every call site that
         predates #306) must see no behavior change at all."""
-        document_id = "doc_append_false_2"
+        document_id = "test_doc_append_false_2"
         message = _message(document_id)
 
         await db_service.store_processed_document(
@@ -142,7 +142,7 @@ class TestAppendTrueGrowsInsteadOfReplacing:
     async def test_second_flush_does_not_delete_first_flushes_chunks(
         self, db_service: DatabaseService
     ):
-        document_id = "conv-ws_append-conv_1"
+        document_id = "test_conv-ws_append-conv_1"
         message = _message(document_id)
 
         # Flush 1: creates the row.
@@ -203,7 +203,7 @@ class TestAppendTrueGrowsInsteadOfReplacing:
     async def test_append_true_first_call_creates_row_normally(self, db_service: DatabaseService):
         """append=True on a document with NO existing row must still work
         (the very first conversation flush) -- INSERT branch, not UPDATE."""
-        document_id = "conv-ws_append-conv_2"
+        document_id = "test_conv-ws_append-conv_2"
         message = _message(document_id)
 
         doc_pk = await db_service.store_processed_document(
@@ -236,7 +236,7 @@ class TestGetDocumentChunkCount:
 
     @pytest.mark.asyncio
     async def test_returns_stored_chunk_count(self, db_service: DatabaseService):
-        document_id = "conv-ws_append-conv_3"
+        document_id = "test_conv-ws_append-conv_3"
         message = _message(document_id)
         await db_service.store_processed_document(
             message=message,

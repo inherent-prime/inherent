@@ -84,7 +84,14 @@ from src.mcp_server.audit import (
     dispatch_and_audit,
 )
 from src.mcp_server.quotas import QuotaDenial, check_quota, publish_usage_event
-from src.mcp_server.server import _TOOLS, ToolDef, current_mcp_endpoint
+from src.mcp_server.server import (
+    _TOOLS,
+    ToolDef,
+    _resolve_single_workspace_for_upload,
+    current_mcp_endpoint,
+    standalone_memory_conversation_id,
+    structured_content_of,
+)
 from src.mcp_server.tool_profiles import resolve_profile_tools
 from src.models.api_key import APIKeyInfo
 from src.services.auth import (
@@ -232,6 +239,22 @@ def _error_result(text: str, failure_class: str) -> CallToolResult:
     )
 
 
+def _success_result(content: list) -> CallToolResult:
+    """``isError=False`` result for a successful handler call (#409).
+
+    The text ``content`` is passed through unchanged (older clients parse the
+    JSON block embedded in it); when the handler produced a structured payload
+    (``server._structured``) that payload is ALSO returned as
+    ``structuredContent`` -- e.g. ``search_documents``' ``results``,
+    ``workspaces_searched`` and ``event_id``. Before #409 only error results
+    set ``structuredContent``. Shared by both dispatchers (API key and OAuth)
+    so the success shape cannot drift between them.
+    """
+    return CallToolResult(
+        content=content, structuredContent=structured_content_of(content), isError=False
+    )
+
+
 def _quota_exceeded_result(denial: QuotaDenial) -> CallToolResult:
     """``isError=True`` result for a per-identity quota rejection (#309).
 
@@ -280,6 +303,38 @@ async def _workspace_ids_for_quota(key_info: APIKeyInfo) -> list[str]:
     docstring for why that laziness matters for the default-open path)."""
     database = await get_database()
     return await get_authorized_workspace_ids(key_info, database)
+
+
+async def _creates_new_document(key_info: APIKeyInfo, arguments: dict) -> bool:
+    """Whether a ``remember`` call would create a NEW conversation document (#308).
+
+    Without a ``conversation_id`` the standalone id derived from the text is
+    used. The conversation exists only
+    once its first flush has written a row, so this looks it up in the target
+    workspace (explicit ``workspace_id``, else the key's single workspace),
+    authorized for writing first. A
+    conversation whose first turn is still buffered reads as new, and an
+    unresolvable workspace counts as new (conservative: never bypass the cap).
+    """
+    conversation_id = (arguments or {}).get("conversation_id")
+    if not conversation_id:
+        # A standalone memory has a fixed id derived from its text, so a retry
+        # of the same text appends to the existing conversation (#308).
+        text = (arguments or {}).get("text") or ""
+        if not text.strip():
+            return True
+        conversation_id = standalone_memory_conversation_id(text)
+    # Authorize the target workspace BEFORE looking the conversation up, with
+    # the same resolution `remember` uses. An unauthorized or ambiguous
+    # workspace counts as new without a query, so the answer cannot reveal
+    # whether a conversation exists in someone else's workspace.
+    workspace_id, error = await _resolve_single_workspace_for_upload(
+        key_info, arguments.get("workspace_id")
+    )
+    if error or workspace_id is None:
+        return True
+    database = await get_database()
+    return await database.get_conversation(workspace_id, conversation_id) is None
 
 
 async def _resolve_profile_tools_safe(key_info: APIKeyInfo) -> dict[str, ToolDef]:
@@ -380,6 +435,7 @@ def create_http_mcp_server() -> Server:
                 name=name,
                 description=tool.description,
                 inputSchema=_strip_api_key(tool.input_schema),
+                annotations=tool.annotations,  # behaviour hints (#308)
             )
             for name, tool in _http_tools().items()
         ]
@@ -394,7 +450,12 @@ def create_http_mcp_server() -> Server:
             return base
         profile_tools = await _resolve_profile_tools_safe(key_info)
         base.extend(
-            Tool(name=name, description=tool.description, inputSchema=tool.input_schema)
+            Tool(
+                name=name,
+                description=tool.description,
+                inputSchema=tool.input_schema,
+                annotations=tool.annotations,
+            )
             for name, tool in profile_tools.items()
         )
         return base
@@ -472,6 +533,7 @@ def create_http_mcp_server() -> Server:
             name,
             tool.permission,
             workspace_ids_for_max_documents=lambda: _workspace_ids_for_quota(key_info),
+            creates_new_document=lambda: _creates_new_document(key_info, arguments),
         )
         if denial is not None:
             publish_usage_event(principal, name, allowed=False)
@@ -491,7 +553,7 @@ def create_http_mcp_server() -> Server:
         if content and isinstance(content[0], TextContent) and content[0].text.startswith("Error:"):
             return _error_result(content[0].text, _classify_handler_error(content[0].text))
 
-        return CallToolResult(content=content, isError=False)
+        return _success_result(content)
 
     return server
 
@@ -633,6 +695,9 @@ async def _call_tool_oauth(name: str, arguments: dict, principal: Principal) -> 
         workspace_ids_for_max_documents=(
             (lambda: _workspace_ids_for_quota(key_info)) if key_info is not None else None
         ),
+        creates_new_document=(
+            (lambda: _creates_new_document(key_info, arguments)) if key_info is not None else None
+        ),
     )
     if denial is not None:
         publish_usage_event(principal, name, allowed=False)
@@ -682,7 +747,7 @@ async def _call_tool_oauth(name: str, arguments: dict, principal: Principal) -> 
     if content and isinstance(content[0], TextContent) and content[0].text.startswith("Error:"):
         return _error_result(content[0].text, _classify_handler_error(content[0].text))
 
-    return CallToolResult(content=content, isError=False)
+    return _success_result(content)
 
 
 class _StreamableHTTPEndpoint:

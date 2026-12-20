@@ -223,7 +223,7 @@ class TestClaimOrderingIsMonotonic:
     async def test_earlier_starting_runs_late_claim_does_not_overwrite_later_run(
         self, db_service: DatabaseService
     ):
-        document_id = "doc_claim_order_1"
+        document_id = "test_doc_claim_order_1"
         t_a = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
         t_b = t_a + timedelta(milliseconds=50)  # B started AFTER A
 
@@ -271,7 +271,7 @@ class TestClaimOrderingIsMonotonic:
         the ordering fix, not just the row-ownership column."""
         from src.models.document import DocumentChunk, DocumentUploadMessage
 
-        document_id = "doc_claim_order_2"
+        document_id = "test_doc_claim_order_2"
         t_a = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
         t_b = t_a + timedelta(milliseconds=50)
 

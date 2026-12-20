@@ -7,11 +7,13 @@ This middleware:
 4. Adds request ID to response headers
 """
 
+import ipaddress
 import re
 import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import structlog
@@ -65,6 +67,16 @@ def get_request_context() -> RequestContext | None:
     return _request_context.get()
 
 
+def current_correlation_id() -> str | None:
+    """The current request's correlation id, or None outside a request (#411).
+
+    Event producers copy this onto every MQ message so the consuming service
+    can bind the same id into its logs. Already sanitized by the middleware.
+    """
+    ctx = get_request_context()
+    return ctx.correlation_id if ctx else None
+
+
 def set_request_context(context: RequestContext) -> None:
     """Set the current request context."""
     _request_context.set(context)
@@ -109,6 +121,39 @@ def _sanitize_request_id(value: str) -> str:
     return _REQUEST_ID_ALLOWED.sub("", value)[:_REQUEST_ID_MAX_LEN]
 
 
+@lru_cache(maxsize=8)
+def _parse_trusted_networks(
+    entries: tuple[str, ...],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Parse TRUSTED_PROXIES entries (IPs or CIDRs) once per distinct config (#336)."""
+    return tuple(ipaddress.ip_network(e, strict=False) for e in entries)
+
+
+def _is_trusted_proxy(peer: str, entries: list[str]) -> bool:
+    """True if ``peer`` equals a trusted IP or falls inside a trusted CIDR."""
+    try:
+        addr = ipaddress.ip_address(peer)
+        networks = _parse_trusted_networks(tuple(entries))
+    except ValueError:
+        return False
+    # Mixed families (v4 addr vs v6 net) are simply never contained.
+    return any(addr.version == net.version and addr in net for net in networks)
+
+
+def _normalize_forwarded_entry(entry: str) -> str:
+    """Strip whitespace, ``[...]`` brackets and a port from one X-Forwarded-For entry.
+
+    Handles ``1.2.3.4:port`` (Azure App Gateway), ``[v6]`` and ``[v6]:port``;
+    a bare IPv6 address is left untouched. Validity is checked by the caller.
+    """
+    value = entry.strip()
+    if value.startswith("["):
+        return value[1:].split("]", 1)[0]
+    if value.count(":") == 1:
+        return value.split(":", 1)[0]
+    return value
+
+
 def _get_client_ip(request: Request) -> str | None:
     """Extract the client IP, trusting forwarded headers only from a proxy.
 
@@ -118,11 +163,24 @@ def _get_client_ip(request: Request) -> str | None:
     """
     peer = request.client.host if request.client else None
 
-    if peer and peer in settings.trusted_proxies:
-        forwarded_for = request.headers.get("X-Forwarded-For")
+    if peer and _is_trusted_proxy(peer, settings.trusted_proxies):
+        # A proxy may append its own X-Forwarded-For field instead of
+        # extending the existing one: join every field in wire order.
+        forwarded_for = ",".join(request.headers.getlist("X-Forwarded-For"))
         if forwarded_for:
-            # Client-closest untrusted IP is the first entry.
-            return forwarded_for.split(",")[0].strip()
+            # Walk right-to-left: the leftmost entries are client-controlled,
+            # so the real client is the first entry not added by a trusted
+            # proxy (#336). A malformed entry means the chain is unreliable.
+            candidates = [_normalize_forwarded_entry(e) for e in forwarded_for.split(",")]
+            for candidate in reversed(candidates):
+                try:
+                    ipaddress.ip_address(candidate)
+                except ValueError:
+                    return peer
+                if not _is_trusted_proxy(candidate, settings.trusted_proxies):
+                    return candidate
+            # Every hop is a trusted proxy: the leftmost is the origin.
+            return candidates[0]
         real_ip = request.headers.get("X-Real-IP")
         if real_ip:
             return real_ip

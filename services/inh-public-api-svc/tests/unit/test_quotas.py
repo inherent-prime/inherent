@@ -446,3 +446,42 @@ class TestPublishUsageEvent:
         # Let the scheduled task actually run so its internal except path executes.
         await asyncio.sleep(0)
         await asyncio.sleep(0)
+
+
+# --------------------------------------------------------------------------- #
+# remember creates a counted conversation document (#308)
+# --------------------------------------------------------------------------- #
+class TestRememberCountsTowardMaxDocuments:
+    async def _check(self, *, new: bool | None, count: int = 1):
+        set_entitlements_provider(_FixedProvider(Entitlements(max_documents=1)))
+        db = AsyncMock()
+        db.get_document_count_for_workspaces = AsyncMock(return_value=count)
+
+        async def _workspace_ids():
+            return ["ws-1"]
+
+        async def _is_new():
+            return bool(new)
+
+        with patch("src.services.database.get_database", AsyncMock(return_value=db)):
+            return await quotas.check_quota(
+                _principal(),
+                "remember",
+                "write",
+                workspace_ids_for_max_documents=_workspace_ids,
+                creates_new_document=None if new is None else _is_new,
+            )
+
+    async def test_blocks_new_conversation_at_cap(self):
+        denial = await self._check(new=True)
+        assert denial is not None and denial.limit_name == "max_documents"
+
+    async def test_appending_to_existing_conversation_is_allowed_at_cap(self):
+        assert await self._check(new=False) is None
+
+    async def test_unknown_newness_counts_rather_than_bypassing_the_cap(self):
+        denial = await self._check(new=None)
+        assert denial is not None and denial.limit_name == "max_documents"
+
+    async def test_under_cap_is_allowed(self):
+        assert await self._check(new=True, count=0) is None
