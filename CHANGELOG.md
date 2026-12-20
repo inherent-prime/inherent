@@ -35,7 +35,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Removed
 
-- **Cloud deploy recipes.** `infra/azure`, `infra/hetzner`, the Helm charts (`charts/`), `scripts/deploy-azure.sh`, the k6 load test, the Azure and Hetzner deploy guides, and their CI workflows are no longer part of this repo. It now ships the engine, the Compose stacks, the CLI, and the generic [production checklist](docs/deploy/production.md). **Upgrade:** if you deployed from these recipes, pin a copy from tag `v0.9.0`.
+- **Cloud deploy recipes.** `infra/azure`, `infra/hetzner`, the Helm charts (`charts/`), `scripts/deploy-azure.sh`, the k6 load test, the Azure and Hetzner deploy guides, and their CI workflows are no longer part of this repo. It now ships the engine, the Compose stacks, the CLI, and the generic production checklist (`docs/deploy/production.md`). **Upgrade:** if you deployed from these recipes, pin a copy from tag `v0.9.0`.
 
 ## [0.9.0] — 2026-11-01
 
