@@ -51,12 +51,14 @@ and binds all datastore ports to `127.0.0.1`.
 | `MQ_REDIS_URL` | `redis://localhost:6379` | Redis/Valkey URL for publishing upload events | yes |
 | `MQ_UPLOAD_TOPIC` | `core.document.uploaded.v1` | Upload topic — must match the ingestion consumer | no |
 | `MQ_CONVERSATION_TOPIC` | `core.conversation.turn.v1` | Conversation-turn topic (#306) — must match ingestion's `MQ_CONVERSATION_TOPIC`. One message per turn, never per batch | no |
+| `MQ_DELETE_TOPIC` | `core.document.deleted.v1` | Document-deletion event topic (#406). One `document.deleted` event per successful document delete (REST, MCP, conversation delete), for downstream consumers that mirror documents. Best-effort: a failed publish is logged and counted in `document_event_publish_failed_total`, and the delete still succeeds. Empty string disables it | no |
+| `MQ_DELETE_PUBLISH_TIMEOUT_SECONDS` | `2.0` | Upper bound (seconds) on connecting to Redis and publishing the `document.deleted` event. On timeout the publish is logged and counted in `document_event_publish_failed_total`; the committed delete still returns. | no |
 | `REDIS_URL` | unset | Redis for distributed rate limiting; in-memory (per-process) fallback when unset | yes |
 | `RATE_LIMIT_ENABLED` | `true` | Master toggle (CI/e2e sets `false`) | no |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Window length | no |
 | `RATE_LIMIT_DEFAULT` | `100` | Default per-key limit per window | no |
 | `RATE_LIMIT_UNAUTHENTICATED` | `30` | Per-client-IP limit for requests without a valid key | no |
-| `TRUSTED_PROXIES` | empty | Proxy IPs whose `X-Forwarded-For`/`X-Real-IP` are trusted | no |
+| `TRUSTED_PROXIES` | empty | Proxy IPs or CIDR ranges (IPv4/IPv6, comma-separated or JSON list) whose `X-Forwarded-For`/`X-Real-IP` are trusted. An invalid entry fails startup (#336) | no |
 
 ### Search, freshness & embeddings
 
@@ -97,9 +99,10 @@ and binds all datastore ports to `127.0.0.1`.
 | --- | --- | --- |
 | `API_KEY_HEADER_NAME` | `X-API-Key` | Header carrying the client API key |
 | `ENABLE_HSTS` | `true` | Emit HSTS header in production |
+| `SECURITY_HEADERS` | `app` | `app` = the service sets its security headers; `off` = set none (including HSTS) because a reverse proxy owns them, avoiding duplicate/conflicting values (#412) |
 | `ERROR_BASE_URL` | `https://api.inherent.sh/errors` | Base URL for every served RFC 7807 problem `type` URI (dev default should be `https://dev-api.inherent.sh/errors`). One setting, not a hardcoded domain (#222) |
 | `CORS_ORIGINS` | inherent.sh origins | Allowed origins (wildcard in dev if unchanged) |
-| `CORS_ALLOW_CREDENTIALS` / `CORS_ALLOW_METHODS` / `CORS_ALLOW_HEADERS` | `true` / all standard / `*` | CORS details (credentials forced off with wildcard origin) |
+| `CORS_ALLOW_CREDENTIALS` / `CORS_ALLOW_METHODS` / `CORS_ALLOW_HEADERS` | `false` / all standard / `*` | CORS details (the API uses API-key headers, not cookies, so credentials default off) (credentials forced off with wildcard origin) |
 | `METRICS_ENABLED` / `METRICS_PORT` | `true` / `9090` | Prometheus `/metrics` on its own listener, never the public API port (#405). Do not publish or proxy this port. Started by the image entrypoint (`python -m src.main`); launching the ASGI app directly with another server serves no metrics |
 | `DATABASE_HEALTH_CHECK_TIMEOUT_SECONDS` | `5.0` | Postgres health-check timeout, used by `GET /health/ready` (#203; replaces the dead `HEALTH_CHECK_TIMEOUT_SECONDS`) |
 | `WEAVIATE_HEALTH_CHECK_TIMEOUT_SECONDS` | `5.0` | Weaviate health-check timeout, used by `GET /health/ready` (#203; replaces the dead `HEALTH_CHECK_TIMEOUT_SECONDS`) |
@@ -140,11 +143,27 @@ and binds all datastore ports to `127.0.0.1`.
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | unset | S3 credentials | yes |
 | `ALLOW_URL_BASED_INGESTION` | `false` | Gates `storage_backend="azure"` on `fetch_document`/`extract_text`. There is no real Azure Blob client in this codebase — `azure` means "fetch `storage_url` directly", which bypasses the #210 `storage_path`/`workspace_id` check entirely (#214). Off by default; enabling it leaves only #34's SSRF guard between a caller-supplied URL and the tenant's store | no |
 
+### Image OCR limits (#432)
+
+Bounds on image OCR (PNG/JPEG/WebP/TIFF/BMP, `ocr` extra). Ingestion worker
+only.
+
+| Variable | Default | Effect | Secret |
+| --- | --- | --- | --- |
+| `OCR_PAGE_TIMEOUT_SECONDS` | `60` | Tesseract time limit per page. A multi-page TIFF keeps its other pages and marks the slow one `[page N skipped: OCR timed out after Ns]`; a single image that times out fails the document (`ImageOcrTimeout`) | no |
+| `OCR_DOCUMENT_TIMEOUT_SECONDS` | `240` | Total OCR time per document. Remaining TIFF pages are dropped with a `[truncated: OCR time budget ...]` notice. Keep it below the 5-minute `extract_text` activity timeout | no |
+| `OCR_MAX_IMAGE_PIXELS` | `50000000` | Largest image or page (width × height) decoded for OCR, checked from the header before decoding. Larger single images fail (`ImageTooLarge`); larger TIFF pages are skipped and marked | no |
+| `OCR_MAX_CONCURRENCY` | `2` | Pages decoded and OCR'd at once per worker process, across all documents | no |
+
+A document left with no text because pages timed out or were too large is
+marked `failed`, never indexed as a placeholder (#428).
+
 ### Optional ASR (#128)
 
 Speech-to-text for `audio/mpeg` / `audio/wav` / `audio/mp4` requires the
 ingestion service's optional `asr` extra. Without it, extraction returns
-`[audio: <name>, transcription unavailable]`. **Not** baked into the default
+`[audio: <name>, transcription unavailable]`. With it installed, a model-load
+or transcription failure marks the document `failed` instead (#428). **Not** baked into the default
 ingestion image.
 
 **Enable (Compose overlay):**
@@ -152,6 +171,15 @@ ingestion image.
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.asr.yml up --build -d
 ```
+
+**Enable (release images, #430):** `inherent up --asr` (recommended; it
+supplies the required secrets), or
+`INHERENT_ASR=1 docker compose --env-file .env -f docker-compose.release.yml up -d`
+with `INHERENT_API_KEY`, `INGESTION_API_KEY`, `POSTGRES_PASSWORD` and `WEAVIATE_API_KEY` set in
+that env file. Both run
+the published `ingestion-svc:<version>-asr` image (built with `WITH_ASR=1`);
+the release compose file already passes the variables below and mounts
+`asr_hf_cache`.
 
 **Enable (host venv):** `uv sync --extra asr` in `inh-ingestion-svc`.
 
@@ -171,8 +199,12 @@ Model weights live under `HF_HOME` (Compose overlay defaults to
 | `HF_HOME` | unset (library default `~/.cache/huggingface`) | Model weight cache directory | no |
 
 `extract_text` uses a **60-minute** Temporal activity timeout for `audio/*`
-content types (5 minutes for everything else). Each worker transcribes one file
-at a time; queued audio waits inside that timeout.
+content types (5 minutes for everything else). Audio runs on its own task queue,
+`<TEMPORAL_TASK_QUEUE>-asr`, polled by every worker process one file at a time
+(#429): queued audio waits on the Temporal server, outside that timeout and
+without holding `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` slots. The activity
+heartbeats with a 2-minute heartbeat timeout. See
+[Optional audio ASR](audio-asr.md#task-queue-and-heartbeat-429).
 
 ### MQ
 
@@ -191,7 +223,7 @@ at a time; queued audio waits inside that timeout.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `CHUNKING_STRATEGY` | `sentences` | `tokens` / `sentences` / `paragraphs`. **#129:** only consulted for a content type with no registry entry — every currently-registered format resolves a `chunking_hint` instead (see below), so this var no longer governs chunking in practice for any of them. **No per-document override reaches the upload surface yet** (`DocumentIngestionInput.chunking_strategy` exists at the workflow layer, but neither `POST /v1/documents` nor the MCP `upload_document` tool expose it — tracked in [#198](https://github.com/inherent-prime/inherent/issues/198)); there is currently no way to force one strategy uniformly across formats after this change. |
+| `CHUNKING_STRATEGY` | `sentences` | `tokens` / `sentences` / `paragraphs`. **#129:** only consulted for a content type with no registry entry — every currently-registered format resolves a `chunking_hint` instead (see below), so this var no longer governs chunking in practice for any of them. To force one strategy for a document, pass `chunking_strategy` on the upload (REST form field, MCP `upload_document` argument, or ingestion `POST /ingest` body; #198). |
 | `MAX_CHUNK_SIZE` / `CHUNK_OVERLAP` | `1000` / `200` | Chunk sizing |
 | `VERTICAL_PACKS_DIR` | unset | Vertical packs (#390): directory of mounted packs. Unset = pack discovery off, every workspace unchanged. Also read by `inh-public-api-svc`. See [Vertical packs](vertical-packs.md) |
 | `WORKSPACE_VERTICAL_PACKS` | unset | Vertical packs (#390 follow-up): hand-onboarded pilot workspace→pack binding, `ws_abc=support,ws_def=handbook`. Unset = no bindings. Malformed value fails the service to start. Also read by `inh-public-api-svc`, identically parsed. See [Vertical packs](vertical-packs.md) |
@@ -221,11 +253,17 @@ upload chunks by this precedence, resolved once per document inside the
 hint, `CHUNKING_STRATEGY` is effectively dead for normal uploads; it only
 fires for a content type outside `FILE_TYPE_REGISTRY`:
 
-1. **Per-document override** — `tokens` / `sentences` / `paragraphs` set
-   directly on `DocumentIngestionInput.chunking_strategy`. Wins outright;
-   format-aware dispatch below never runs. Exists at the workflow/activity
-   layer only — **not yet reachable from either upload surface** (REST or
-   MCP; tracked in [#198](https://github.com/inherent-prime/inherent/issues/198)).
+1. **Per-document override** — `tokens` / `sentences` / `paragraphs`, set
+   by the caller as `chunking_strategy` on `POST /v1/documents` (form field),
+   the MCP `upload_document` tool, or ingestion's `POST /ingest`. It travels
+   on the `document.uploaded` event to
+   `DocumentIngestionInput.chunking_strategy`. Wins outright; format-aware
+   dispatch below never runs (#198). The override is stored on the document row
+   (`processed_documents.chunking_strategy`, migration 026; NULL = format
+   default), so `POST /v1/documents/{id}/refresh` and the MCP
+   `refresh_stale_source` keep it. Re-uploading identical content with a
+   different override reindexes the same document so the override applies;
+   the same override, or none, still returns the existing document.
 2. **Registry `chunking_hint`** — looked up from the document's content type
    against [`FILE_TYPE_REGISTRY`](file-types.md) (`prose` / `tabular` /
    `structured` / `media`). Maps to one of three shape-aware strategies:
@@ -297,7 +335,7 @@ docstring (`src/temporal/activities/redact.py`) for the full reasoning.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `TEMPORAL_ENABLED` | `false` | Enable Temporal orchestration |
-| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring |
+| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring. The worker also polls `<TEMPORAL_TASK_QUEUE>-asr` for audio transcription (#429) |
 | `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` / `TEMPORAL_MAX_CONCURRENT_WORKFLOW_TASKS` | `10` / `10` | Concurrency caps |
 | `TEMPORAL_AUDIT_NAMESPACE` / `TEMPORAL_AUDIT_TASK_QUEUE` | `audit` / `audit-writer-queue` | Audit workflow wiring |
 | `TENANT_IDLE_DAYS` | `30` | Inactivity days before a Weaviate tenant is deactivatable |
@@ -318,6 +356,7 @@ with whatever this same var tells the sidecar to load):
 | `POSTGRES_PASSWORD` | dev `postgres`; **release: required** | Postgres password (embedded into `DATABASE_URL`) | yes |
 | `WEAVIATE_API_KEY` | dev `local-dev-weaviate-key`; **release: required** | Configures Weaviate's accepted keys AND both clients | yes |
 | `INHERENT_REGISTRY` / `INHERENT_VERSION` | `ghcr.io/inherent-prime` / `latest` | Release-stack image source + tag | no |
+| `INHERENT_ASR` | unset | Any non-empty value (e.g. `1`) makes the release stack run `ingestion-svc:<version>-asr`, which transcribes audio (#430). Unset it to turn ASR off; `0` still turns it on. `inherent up --asr` sets it | no |
 
 ## Embedding provider & model-identity guard
 

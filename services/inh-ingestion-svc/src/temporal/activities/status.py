@@ -50,7 +50,7 @@ async def create_pending_document(input: CreatePendingDocumentInput) -> bool:
         workflow_run_id=input.workflow_run_id,
         created=created,
     )
-    return created
+    return bool(created)
 
 
 @activity.defn
@@ -90,4 +90,4 @@ async def set_document_status(input: SetDocumentStatusInput) -> bool:
         updated=updated,
     )
 
-    return updated
+    return bool(updated)

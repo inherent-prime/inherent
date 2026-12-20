@@ -114,6 +114,12 @@ _SECONDS_PER_MONTH = 30 * _SECONDS_PER_DAY
 # design constraint #5).
 _DOCUMENT_INCREASING_TOOLS = frozenset({"upload_document"})
 
+# Tools that increase the document count only when they start a NEW
+# conversation: each conversation is one counted ``processed_documents`` row,
+# so ``remember`` into a fresh (or omitted) conversation_id consumes quota
+# while appending to an existing conversation does not (#308).
+_DOCUMENT_INCREASING_WHEN_NEW_TOOLS = frozenset({"remember"})
+
 WRITE_PERMISSION = "write"
 
 
@@ -332,6 +338,7 @@ async def check_quota(
     tool_permission: str,
     *,
     workspace_ids_for_max_documents: Callable[[], Awaitable[list[str]]] | None = None,
+    creates_new_document: Callable[[], Awaitable[bool]] | None = None,
 ) -> QuotaDenial | None:
     """Return a ``QuotaDenial`` if ``principal`` is over budget for a call to
     ``tool_name`` (whose registry permission is ``tool_permission``); ``None``
@@ -408,7 +415,9 @@ async def check_quota(
         if denial is not None:
             return denial
 
-    if tool_name in _DOCUMENT_INCREASING_TOOLS and entitlements.max_documents is not None:
+    if entitlements.max_documents is not None and await _increases_documents(
+        tool_name, creates_new_document
+    ):
         denial = await _check_max_documents(
             principal, entitlements, workspace_ids_for_max_documents
         )
@@ -416,6 +425,23 @@ async def check_quota(
             return denial
 
     return None
+
+
+async def _increases_documents(
+    tool_name: str, creates_new_document: Callable[[], Awaitable[bool]] | None
+) -> bool:
+    """Whether this call can add a document row, for the ``max_documents`` check."""
+    if tool_name in _DOCUMENT_INCREASING_TOOLS:
+        return True
+    if tool_name not in _DOCUMENT_INCREASING_WHEN_NEW_TOOLS:
+        return False
+    if creates_new_document is None:
+        return True  # cannot tell: count it rather than let the cap be bypassed
+    try:
+        return await creates_new_document()
+    except Exception:
+        logger.error("new_document_check_failed", tool=tool_name, exc_info=True)
+        return True
 
 
 async def _emit_usage_event(principal: Principal, tool_name: str, *, allowed: bool) -> None:

@@ -219,6 +219,8 @@ def _make_profile_handler(profile: "ToolProfile", workspace_id: str):
                     "document_id": result.document_id,
                     "document_name": result.document_name,
                     "section_heading": section_heading,
+                    # None for chunks indexed before the property existed.
+                    "chunking_strategy": (result.metadata or {}).get("chunking_strategy"),
                     "content": result.content,
                     "score": result.score,
                     "tags": result.tags,
@@ -248,7 +250,10 @@ def build_profile_tools(
     ``existing_names`` (core's own built-in tool names) -- that pack's OTHER
     tool profiles still load normally.
     """
-    from src.mcp_server.server import ToolDef  # local import: avoids a module cycle
+    from src.mcp_server.server import (  # local import: avoids a module cycle
+        _READ_ONLY,
+        ToolDef,
+    )
 
     tools: dict[str, ToolDef] = {}
     for profile in vertical.tools:
@@ -266,6 +271,8 @@ def build_profile_tools(
             # same permission as search_documents/search_memory (#14).
             permission="search",
             handler=_make_profile_handler(profile, workspace_id),
+            # A filtered search: read-only, same hints as search_documents (#308).
+            annotations=_READ_ONLY,
             # Attribution (#393): profile tools return chunk content exactly
             # like search_documents does, so they must be audited too.
             returns_chunk_content=True,

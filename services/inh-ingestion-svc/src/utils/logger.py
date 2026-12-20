@@ -1,10 +1,19 @@
 """Logging configuration."""
 
+import functools
 import logging
 import os
 import sys
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from typing import Concatenate, ParamSpec, TypeVar
 
 import structlog
+from inh_contracts.events import coerce_correlation_id
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_S = TypeVar("_S")
 
 # Real service modes — any of these means a running deployment, so logs should
 # be JSON. The prod default is 'worker', which was previously (wrongly) excluded
@@ -58,3 +67,37 @@ def setup_logging(level: str = "INFO") -> None:
         logger_factory=structlog.PrintLoggerFactory(),
         cache_logger_on_first_use=True,
     )
+
+
+@contextmanager
+def correlation_log_context(message: object) -> Iterator[None]:
+    """Bind an MQ message's ``correlation_id`` into every log line (#411).
+
+    The public API puts its request's correlation id on each event it
+    publishes. Binding it here, for exactly as long as one message is being
+    handled, lets one id find that request's log lines in both services.
+    Reads the raw dict (not the validated model) so a poison message's
+    dead-letter log carries it too. A missing or unusable id binds nothing,
+    and the previous context is restored on exit, so nothing leaks into the
+    next message handled by the same consumer task.
+    """
+    raw = message.get("correlation_id") if isinstance(message, dict) else None
+    correlation_id = coerce_correlation_id(raw)
+    if correlation_id is None:
+        yield
+        return
+    with structlog.contextvars.bound_contextvars(correlation_id=correlation_id):
+        yield
+
+
+def logs_bound_to_message_correlation_id(
+    handler: Callable[Concatenate[_S, dict, _P], Awaitable[_R]],
+) -> Callable[Concatenate[_S, dict, _P], Awaitable[_R]]:
+    """Decorate an MQ message handler method with ``correlation_log_context``."""
+
+    @functools.wraps(handler)
+    async def wrapper(self: _S, message: dict, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with correlation_log_context(message):
+            return await handler(self, message, *args, **kwargs)
+
+    return wrapper

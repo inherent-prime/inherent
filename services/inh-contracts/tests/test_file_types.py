@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from inh_contracts.file_types import (
+    AUDIO_MAX_SIZE_BYTES,
     EXPLICITLY_UNSUPPORTED,
     FILE_TYPE_REGISTRY,
     ContentTypeMismatchError,
@@ -1436,8 +1437,19 @@ class TestAudioAsrRegistry:
         assert spec.degradation == "placeholder"
         assert spec.chunking_hint == "prose"
         assert spec.extractor == "audio_asr"
-        assert spec.max_size_bytes is None
+        # #431: an explicit per-format cap, not the inherited global default.
+        assert spec.max_size_bytes == AUDIO_MAX_SIZE_BYTES
         assert spec.magic == magic
+
+    def test_audio_size_cap_is_pinned_at_50_mib(self):
+        """#431: audio gets its OWN cap so raising the global upload cap for
+        documents can never silently admit longer recordings. 50 MiB matches
+        today's global cap: the request body is buffered in memory, so the
+        audio cap must not exceed it."""
+        assert AUDIO_MAX_SIZE_BYTES == 50 * 1024 * 1024
+        audio = [s for s in FILE_TYPE_REGISTRY if s.extractor == "audio_asr"]
+        assert {s.key for s in audio} == {"mp3", "wav", "m4a"}
+        assert all(s.max_size_bytes == AUDIO_MAX_SIZE_BYTES for s in audio)
 
     def test_m4a_accepts_both_mime_aliases(self):
         canonical = get_spec_for_mime("audio/mp4")
@@ -1643,3 +1655,79 @@ class TestOOXMLSiblingsSharedMagicFollowups:
             check_extension_consistency("workbook.xlsx", docx_spec)
         assert "xlsx" in str(exc_info.value)
         assert "docx" in str(exc_info.value)
+
+
+class TestTextContentCheck:
+    """#194: text-family uploads must look like text (bounded prefix)."""
+
+    @pytest.mark.parametrize("mime", ["text/plain", "application/json", "text/x-python"])
+    def test_nul_bytes_rejected(self, mime):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(b"MZ\x90\x00\x03\x00\x00\x00 not text", mime)
+
+    def test_high_control_ratio_rejected(self):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(bytes(range(1, 9)) * 100, "text/plain")
+
+    def test_nul_beyond_prefix_not_inspected(self):
+        assert sniff_content_type(b"a" * 9000 + b"\x00", "text/plain").key == "txt"
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            "héllo wörld\n\ttab".encode(),
+            b"\xef\xbb\xbfutf8 bom text",
+            "hello".encode("utf-16"),  # BOM + NULs
+            "hello".encode("utf-32"),
+            "caf\xe9 latin-1".encode("latin-1"),
+            b"",
+        ],
+    )
+    def test_legitimate_text_accepted(self, data):
+        assert sniff_content_type(data, "text/plain").key == "txt"
+
+
+class TestTextContentCheckWide:
+    """#194 follow-ups: decode-based UTF-16/32 check and EML containers."""
+
+    @pytest.mark.parametrize("enc", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    def test_bomless_wide_json_accepted(self, enc):
+        assert sniff_content_type('{"id":12}'.encode(enc) * 3, "application/json")
+
+    def test_wide_text_cut_at_prefix_boundary_accepted(self):
+        data = ("hello world " * 2000).encode("utf-16")
+        assert sniff_content_type(data, "text/plain").key == "txt"
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            b"\xff\xfe\x00\x00" + b"\xff" * 24,
+            b"\xff\xfe" + b"\x01\x00" * 40,
+            b"\xfe\xff" + b"\x00\x01" * 40,
+        ],
+    )
+    def test_wide_bom_does_not_exempt_binary(self, data):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(data, "text/plain")
+
+    def test_eml_with_binary_attachment_accepted(self):
+        eml = (
+            b"From: a@example.org\r\nTo: b@example.org\r\nSubject: hi\r\n"
+            b"Content-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\n"
+            b"Content-Type: text/plain\r\n\r\nbody\r\n--XX\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            b"Content-Transfer-Encoding: binary\r\n\r\n" + b"\x00\x01\x02" * 200 + b"\r\n--XX--\r\n"
+        )
+        assert sniff_content_type(eml, "message/rfc822").key == "eml"
+
+
+class TestTextContentCheckRound2:
+    @pytest.mark.parametrize("data", [b"\xff\xfeA\x00B", b"\xff\xfe\x00\x00\xff"])
+    def test_truncated_wide_whole_content_rejected(self, data):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(data, "text/plain")
+
+    @pytest.mark.parametrize("enc", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    @pytest.mark.parametrize("text", ["0", '{"k":"日本語"}', '"日本語テキスト"'])
+    def test_bomless_wide_json_short_or_cjk_accepted(self, text, enc):
+        assert sniff_content_type(text.encode(enc), "application/json").key == "json"

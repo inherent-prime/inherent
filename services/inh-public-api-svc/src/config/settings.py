@@ -1,17 +1,19 @@
 """Application settings using Pydantic Settings for environment variable management."""
 
+import ipaddress
+import json
 import re
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
-from typing import Literal
+from typing import Annotated, Literal
 
 from inh_contracts.defaults import DEFAULT_MONGODB_URI, DEFAULT_S3_BUCKET, DEFAULT_S3_REGION
 from inh_contracts.workspace_hybrid_alpha import parse_workspace_hybrid_alpha
 from inh_contracts.workspace_packs import parse_workspace_vertical_packs
 from inh_contracts.workspace_reuse_boost import parse_workspace_reuse_boost
-from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from src.config.constants import DEFAULT_DATABASE_NAME, ERROR_BASE_URL
 
@@ -234,6 +236,27 @@ class Settings(BaseSettings):
         description="MQ topic for conversation-turn events (#306), one message per turn",
     )
 
+    # Document-deletion events (#406). Published after DELETE
+    # /v1/documents/{id}, the MCP delete_document tool, or a conversation
+    # delete has removed the document, so consumers that mirror documents
+    # (dashboards, usage counters) can drop it. No service in this repo
+    # consumes it. Set to an empty string to stop publishing.
+    mq_topic_document_deleted: str = Field(
+        default="core.document.deleted.v1",
+        alias="MQ_DELETE_TOPIC",
+        description="MQ topic for document-deletion events (#406); empty disables them",
+    )
+
+    mq_publish_timeout_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        alias="MQ_DELETE_PUBLISH_TIMEOUT_SECONDS",
+        description=(
+            "Upper bound for connecting and publishing the best-effort "
+            "document.deleted event, so a stalled Redis cannot hang a committed delete (#406)"
+        ),
+    )
+
     # Redis (optional - for distributed rate limiting)
     redis_url: str | None = Field(
         default=None,
@@ -244,7 +267,9 @@ class Settings(BaseSettings):
     # believed when deriving the client IP for audit/rate-limiting (#16). Empty
     # (default) = trust nobody; the direct peer IP is always used, so a client
     # can't forge its audited IP. Set to your LB/ingress IPs in production.
-    trusted_proxies: list[str] = Field(default=[])
+    # Entries are single IPs or CIDR ranges (IPv4/IPv6); the env value may be a
+    # comma-separated string or a JSON list (#336).
+    trusted_proxies: Annotated[list[str], NoDecode] = Field(default=[])
 
     # CORS Configuration
     #
@@ -266,7 +291,9 @@ class Settings(BaseSettings):
         ],
         description="Allowed CORS origins. Use ['*'] for development only.",
     )
-    cors_allow_credentials: bool = True
+    # Off by default: the API authenticates with API-key headers, not cookies,
+    # so credentialed CORS is never needed (#412).
+    cors_allow_credentials: bool = False
     cors_allow_methods: list[str] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     cors_allow_headers: list[str] = ["*"]
 
@@ -280,6 +307,9 @@ class Settings(BaseSettings):
         default=True,
         description="Enable HSTS header in production",
     )
+    # "app" = this service sets the security headers (and HSTS); "off" = a
+    # reverse proxy owns them, so the app sets none (avoids duplicates, #412).
+    security_headers: Literal["app", "off"] = "app"
     api_key_header_name: str = "X-API-Key"
     admin_api_enabled: bool = Field(
         default=False,
@@ -830,6 +860,24 @@ class Settings(BaseSettings):
         ]:
             return ["*"]
         return self.cors_origins
+
+    @field_validator("trusted_proxies", mode="before")
+    @classmethod
+    def _parse_trusted_proxies(cls, value: object) -> object:
+        """Accept comma-separated or JSON-list input; reject invalid IP/CIDR (#336)."""
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("["):
+                value = json.loads(text)
+            else:
+                value = [part for part in text.split(",")]
+        if isinstance(value, (list, tuple)):
+            cleaned = [str(v).strip() for v in value if str(v).strip()]
+            for entry in cleaned:
+                # strict=False lets a host-bit CIDR like 10.0.0.1/24 through.
+                ipaddress.ip_network(entry, strict=False)  # ValueError -> validation error
+            return cleaned
+        return value
 
     @property
     def cors_allow_credentials_effective(self) -> bool:

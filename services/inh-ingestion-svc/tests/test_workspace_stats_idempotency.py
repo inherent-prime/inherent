@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
@@ -145,15 +146,9 @@ class TestDocumentCountSurvivesDeleteThenReflush:
         # document_delta derived from the DB signal (#364's fix), not from
         # any workflow-local "have I created this document" flag.
         #
-        # workflow_run_id intentionally omitted here (and below): the #7
-        # idempotency ledger is keyed on workflow_run_id alone and is
-        # designed for ONE execute_activity call per workflow run
-        # (DocumentIngestionWorkflow); ConversationMemoryWorkflow calls
-        # update_workspace_stats once per FLUSH, reusing the SAME run_id
-        # across flushes within one continue_as_new segment. Exercising
-        # that ledger-vs-multi-flush interaction is a separate, pre-existing
-        # concern from #364's document_delta bug -- omitting workflow_run_id
-        # isolates this test to exactly what #364 changed.
+        # workflow_run_id omitted here (and below) to isolate this test to
+        # #364's document_delta; per-flush ledger keys are covered by
+        # TestConversationFlushLedgerKey (#381).
         applied = await db_service.update_workspace_stats(
             workspace_id, document_delta=1 if info_1.row_was_inserted else 0, chunk_delta=1
         )
@@ -292,3 +287,42 @@ class TestDocumentCountSurvivesDeleteThenReflush:
                 {"ws": workspace_id},
             ).scalar_one()
         assert document_count == 1, "a repeated flush of one conversation must count ONE document"
+
+
+class TestConversationFlushLedgerKey:
+    """#381: each conversation flush needs its own ledger key."""
+
+    def test_key_differs_per_flush_and_is_stable_per_flush(self):
+        from src.temporal.workflows.conversation_memory import stats_ledger_key
+
+        assert stats_ledger_key("run", 1) != stats_ledger_key("run", 2)
+        # A Temporal retry of the same flush recomputes the same key.
+        assert stats_ledger_key("run", 1) == stats_ledger_key("run", 1)
+
+    @pytest.mark.asyncio
+    async def test_two_flushes_count_and_retry_counts_once(self, db_service: DatabaseService):
+        from src.temporal.workflows.conversation_memory import stats_ledger_key
+
+        ws = "test_381_ws"
+        await db_service.upsert_tenant("test_user_381")
+        await db_service.upsert_workspace_metadata(ws, user_id="test_user_381")
+
+        run = f"run-381-{uuid4().hex}"
+
+        def _chunks() -> int:
+            with db_service.get_session() as session:
+                return int(
+                    session.execute(
+                        text("SELECT chunk_count FROM workspace_metadata WHERE workspace_id = :w"),
+                        {"w": ws},
+                    ).scalar()
+                )
+
+        before = _chunks()  # DB may persist across runs; assert on the delta
+        k1, k2 = stats_ledger_key(run, 1), stats_ledger_key(run, 2)
+        assert await db_service.update_workspace_stats(ws, chunk_delta=2, workflow_run_id=k1)
+        assert await db_service.update_workspace_stats(ws, chunk_delta=3, workflow_run_id=k2)
+        # Retry of flush 2: skipped, not double counted.
+        assert not await db_service.update_workspace_stats(ws, chunk_delta=3, workflow_run_id=k2)
+
+        assert _chunks() - before == 5

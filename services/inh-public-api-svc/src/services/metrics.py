@@ -102,6 +102,18 @@ document_compensation_exhausted_total = Counter(
     ["operation"],
 )
 
+# Best-effort domain-event publishes that failed (#406). The action the event
+# describes (e.g. a delete) already happened and is not rolled back, so a
+# downstream mirror can now be stale -- alert on any increase. Labeled by the
+# bounded event type, never by document/workspace id (#20); those are in the
+# error log line emitted alongside.
+document_event_publish_failed_total = Counter(
+    "document_event_publish_failed_total",
+    "Best-effort document events that could not be published (#406); "
+    "downstream mirrors may be stale",
+    ["event_type"],
+)
+
 # Workspace-ownership lookup metrics (#184)
 # `DatabaseService.get_user_workspace_ids` unions a Mongo lookup with a
 # Postgres `processed_documents` fallback, and both sub-lookups log-and-swallow

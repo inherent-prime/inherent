@@ -8,6 +8,10 @@
 # images from their own public registries. Override the source with:
 #   INHERENT_REGISTRY (default ghcr.io/inherent-prime)
 #   INHERENT_VERSION  (default latest)
+#   INHERENT_ASR      (default unset) -- any non-empty value, e.g. 1, selects
+#                     the ingestion-svc:<version>-asr image, which adds
+#                     speech-to-text for mp3/wav/m4a (#430). Unset (not 0)
+#                     to turn it off. `inherent up --asr` sets it.
 #
 # Database initialization runs the ingestion image in SERVICE_MODE=migrate
 # (migrations are baked into that image) instead of bind-mounting ./scripts,
@@ -42,7 +46,7 @@ services:
   # Replaces the dev compose's bind-mounted psql `postgres-init` step so the
   # release stack needs no host files. Idempotent + non-destructive (#16).
   postgres-init:
-    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}
+    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}${INHERENT_ASR:+-asr}
     container_name: inherent-oss-postgres-init
     depends_on:
       postgres:
@@ -79,7 +83,7 @@ services:
   # never needs a database connection of its own (#275 decision 4). Same
   # pattern as postgres-init above: release image, SERVICE_MODE, exit.
   bootstrap:
-    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}
+    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}${INHERENT_ASR:+-asr}
     container_name: inherent-oss-bootstrap
     depends_on:
       postgres-init:
@@ -292,7 +296,7 @@ services:
       - inherent-oss
 
   inh-ingestion-svc:
-    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}
+    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}${INHERENT_ASR:+-asr}
     container_name: inherent-oss-ingestion
     restart: unless-stopped
     ports:
@@ -330,6 +334,18 @@ services:
       MONGODB_URI: mongodb://mongodb:27017
       MONGODB_DB_NAME: main
       LOG_LEVEL: INFO
+      # Speech-to-text settings (#430). Read only by the -asr image
+      # (INHERENT_ASR set); the default image ignores them and stores a
+      # placeholder for audio. Same defaults as docker-compose.asr.yml.
+      ASR_MODEL_SIZE: ${ASR_MODEL_SIZE:-base}
+      ASR_DEVICE: ${ASR_DEVICE:-cpu}
+      ASR_COMPUTE_TYPE: ${ASR_COMPUTE_TYPE:-int8}
+      ASR_MAX_DURATION_SECONDS: ${ASR_MAX_DURATION_SECONDS:-7200}
+      HF_HOME: /var/cache/huggingface
+    volumes:
+      # Whisper weights (~148 MB for `base`) download on the first audio
+      # upload; the volume keeps them across restarts. Empty without ASR.
+      - asr_hf_cache:/var/cache/huggingface
     depends_on:
       postgres-init:
         condition: service_completed_successfully
@@ -420,6 +436,7 @@ volumes:
   valkey_data:
   s3_data:
   tei_cache:
+  asr_hf_cache:
 
 networks:
   inherent-oss:

@@ -172,15 +172,17 @@ the retrieval-eval hard gate and both services' benchmarks. See the
 [retrieval-eval gate](#retrieval-eval-gate-baseline-ratchet-and-trend-history-139)
 section below.
 
-Two Compose checks depend on the seeded workspace and search settings.
+**Real OCR and ASR lanes (#433):** a skipped test is a green check, so these
+lanes fail on any skip (they grep pytest's `-rs` report for `SKIPPED`).
 
-- The seeded key can read `/v1/whoami`. Both admin lists must return `403`
-  because the key is workspace-scoped. The admin contract tests
-  cover successful reads with an unscoped key.
-- The deletion test passes `document_ids` to search before and after deletion.
-  This keeps other documents from crowding out the probe's second chunk
-  when diversification is enabled. The test also checks that fetching the
-  deleted document returns `404`.
+| Lane | Where | Installs | Runs |
+| --- | --- | --- | --- |
+| Real OCR | `ci.yml`, ingestion row (every PR) | `ocr` extra + `tesseract-ocr` (~20-30 s) | `tests/test_image_ocr.py` |
+| Real ASR | `integration.yml` `asr-integration` (main, nightly, dispatch) | `asr` extra, Whisper `tiny` (cached), stack with `docker-compose.asr.yml` | `TestRealWhisperTranscription`, then `test_compose_audio.py` with `INTEGRATION_EXPECT_ASR=1` |
+
+Locally: `uv sync --extra dev --extra ocr --extra asr --group dev` in
+`services/inh-ingestion-svc`, then
+`uv run pytest tests/test_image_ocr.py tests/test_audio_asr.py --no-cov -rs`.
 
 **PR-blocking smoke lane:** `.github/workflows/e2e-smoke.yml` — the `E2E
 smoke` required check, and the only live end-to-end signal a PR gets before
