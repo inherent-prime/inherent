@@ -1111,6 +1111,18 @@ def _bound_header_block(header_block: str) -> str:
     return "\n".join(bounded)
 
 
+def _cut_header_lines(text: str, header_block: str) -> list[tuple[int, str]]:
+    """``(offset in text, line)`` for each header line `_bound_header_block` cuts."""
+    cut = []
+    cursor = 0
+    for line in header_block.split("\n"):
+        cursor = text.index(line, cursor)
+        if len(line) > _MAX_HEADER_LINE_CHARS:
+            cut.append((cursor, line))
+        cursor += len(line)
+    return cut
+
+
 def _chunk_prose(
     text: str,
     document_id: str,
@@ -1155,6 +1167,7 @@ def _chunk_prose(
     if not header_block:
         return _chunk_by_sentences(text, document_id, max_size, overlap)
 
+    full_header_block = header_block
     header_block = _bound_header_block(header_block)
     reserved = len(header_block) + 2  # +2 for the "\n\n" separator
     # Header-only documents and headers leaving a sliver of budget for the body
@@ -1172,12 +1185,19 @@ def _chunk_prose(
     # Chunk only the BODY: the header is re-injected below, and leaving it in
     # the sentence stream would let the oversize splitter (#227) cut the
     # header itself. Offsets are shifted back to full-text positions.
-    chunks = _chunk_by_sentences(
-        text[header_end:], document_id, effective_max_size, effective_overlap
-    )
+    body = (header_end, text[header_end:])
+    # The copy in each chunk cuts long lines (a long Subject, a big To: list).
+    # Index those lines in full once, ahead of the body, so all of the header
+    # is searchable (#448).
+    parts = [*_cut_header_lines(text, full_header_block), body]
+    chunks: list[ChunkData] = []
+    for offset, part in parts:
+        for c in _chunk_by_sentences(part, document_id, effective_max_size, effective_overlap):
+            c.start_char += offset
+            c.end_char += offset
+            chunks.append(c)
     for n, c in enumerate(chunks):
-        c.start_char += header_end
-        c.end_char += header_end
+        c.chunk_index = n
         c.content = f"{header_block}\n\n{c.content}".strip()
         if n == 0:
             c.start_char = 0  # first chunk spans the header it now carries

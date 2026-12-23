@@ -62,6 +62,9 @@ All notable changes to Inherent are documented here. The format follows
 - **Search `include_context` `total_tokens` is no longer always 0.** Matched chunks are estimated from content (same formula as ingestion), since `token_count` is not a Weaviate property. (#410)
 - `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is now `0.8.0`, in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
+- **Images waiting for an OCR slot no longer time out (#446).** Image `extract_text` runs on its own task queue, `<TEMPORAL_TASK_QUEUE>-ocr`, which every ingestion worker polls for up to `OCR_MAX_CONCURRENCY` images at once. Waiting images stay on the Temporal server and no longer hold extraction threads that PDFs and other documents need. (#446)
+- **Ingestion metrics are recorded when the completion event can't be published (#447).** With Redis down for every attempt, finished documents were missing from `ingestion_workflow_runs_total` and the related metrics. A new counter, `ingestion_completion_publish_exhausted_total`, counts the events that were given up on. (#447)
+- **Long email header lines are fully searchable (#448).** Header text past 200 characters per line, such as a long Subject or recipient list, was not indexed. It now gets its own chunks ahead of the body. Re-ingest existing documents to benefit. (#448)
 
 ### Removed
 

@@ -12,9 +12,12 @@ failure RAISES so Temporal retries it; the workflow wraps the call so an
 exhausted retry policy still can't fail an otherwise-complete ingestion.
 """
 
+import asyncio
+
 import structlog
 from temporalio import activity
 
+from src.services.metrics import COMPLETION_PUBLISH_EXHAUSTED_TOTAL
 from src.temporal.models import PublishCompletionInput
 
 logger = structlog.get_logger(__name__)
@@ -23,9 +26,9 @@ logger = structlog.get_logger(__name__)
 def _record_metrics(input: PublishCompletionInput) -> None:
     """Increment ingestion business metrics once per finished workflow (#411).
 
-    This activity runs exactly once at the end of every workflow (success or
-    failure) in the worker process, which is the right non-deterministic place
-    for metrics. Never raises: metrics must not fail the completion event.
+    Called by the attempt that settles this activity: the one that publishes,
+    or the last one allowed to fail (#447). Retries before that don't count.
+    Never raises: metrics must not fail the completion event.
     """
     from src.services.metrics import record_ingestion_outcome
 
@@ -38,6 +41,15 @@ def _record_metrics(input: PublishCompletionInput) -> None:
         )
     except Exception:
         logger.warning("Failed to record ingestion metrics", document_id=input.document_id)
+
+
+def _is_last_attempt() -> bool:
+    """Whether Temporal will not retry this activity after a failure."""
+    if not activity.in_activity():
+        return False
+    info = activity.info()
+    max_attempts = info.retry_policy.maximum_attempts if info.retry_policy else 0
+    return 0 < max_attempts <= info.attempt  # 0 means unlimited
 
 
 @activity.defn
@@ -55,6 +67,18 @@ async def publish_completion(input: PublishCompletionInput) -> bool:
     Raises:
         Any error from the MQ publish — propagated so Temporal retries.
     """
+    try:
+        return await _publish(input)
+    except (Exception, asyncio.CancelledError):  # cancelled: the attempt timed out
+        if _is_last_attempt():
+            # The document's outcome is final even though nobody was told (#447).
+            _record_metrics(input)
+            COMPLETION_PUBLISH_EXHAUSTED_TOTAL.inc()
+        raise
+
+
+async def _publish(input: PublishCompletionInput) -> bool:
+    """One publish attempt; see `publish_completion`."""
     from inh_contracts.events import CONTRACT_VERSION
 
     from src.models.document import DocumentUploadMessage, ProcessingResult

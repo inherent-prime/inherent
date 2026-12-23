@@ -54,7 +54,11 @@ from src.temporal.activities.audit_activities import (
     validate_audit_event,
     write_audit_log_to_mongo,
 )
-from src.temporal.task_queues import ASR_WORKER_MAX_CONCURRENT_ACTIVITIES, asr_task_queue
+from src.temporal.task_queues import (
+    ASR_WORKER_MAX_CONCURRENT_ACTIVITIES,
+    asr_task_queue,
+    ocr_task_queue,
+)
 from src.temporal.workflows import (
     ChunkEditWorkflow,
     ConversationMemoryWorkflow,
@@ -66,48 +70,54 @@ from src.temporal.workflows.audit_log import WriteAuditLogWorkflow
 logger = structlog.get_logger(__name__)
 
 
-# Process-level claim: the ASR activity runs on a single-thread executor, so a
-# second ASR poller in the same process would make its transcription wait
-# inside its own StartToClose timeout (#429). Worker mode with
-# INGESTION_API_KEY starts both run_temporal_worker and the API lifespan's
-# TemporalWorkerManager; only the first caller gets an ASR worker.
+# Process-level claim: transcription and OCR are limited per process, so a
+# second poller in the same process would make its files wait inside their own
+# StartToClose timeout (#429, #446). Worker mode with INGESTION_API_KEY starts
+# both run_temporal_worker and the API lifespan's TemporalWorkerManager; only
+# the first caller gets these workers.
 # (The duplicated *ingestion* worker in that mode is pre-existing and out of
 # scope here.)
-_asr_worker_claimed = False
+_media_workers_claimed = False
 
 
-def _release_asr_worker_claim() -> None:
-    global _asr_worker_claimed
-    _asr_worker_claimed = False
+def _release_media_workers_claim() -> None:
+    global _media_workers_claimed
+    _media_workers_claimed = False
 
 
-def _create_asr_worker(client: Client, settings: Settings) -> Worker | None:
-    """Worker for the dedicated audio-transcription task queue (#429).
+def _create_media_workers(client: Client, settings: Settings) -> list[Worker]:
+    """Workers for the audio-transcription (#429) and image-OCR (#446) queues.
 
-    Polls ``<TEMPORAL_TASK_QUEUE>-asr`` for ``extract_text`` only, one
-    activity at a time, so audio never holds the main worker's activity
-    slots and queued audio waits on the Temporal server (schedule-to-start)
-    instead of inside its own StartToClose timeout. Runs in the same process
-    as the ingestion worker -- no extra container -- and scaling worker
-    replicas scales ASR with it. See src/temporal/task_queues.py.
+    Each polls its own queue for ``extract_text`` only and takes no more files
+    than it can process at once. Waiting files therefore stay on the Temporal
+    server (schedule-to-start) instead of using up their own StartToClose
+    timeout or the main worker's activity slots. They run in the same process
+    as the ingestion worker -- no extra container -- so adding replicas scales
+    them too. See src/temporal/task_queues.py.
 
-    Returns None when this process already owns an ASR worker.
+    Returns an empty list when this process already owns them.
     """
-    global _asr_worker_claimed
-    if _asr_worker_claimed:
-        logger.info("ASR worker already running in this process; not starting a second")
-        return None
+    global _media_workers_claimed
+    if _media_workers_claimed:
+        logger.info("ASR and OCR workers already running in this process; not starting more")
+        return []
     # Claim only after construction succeeds, so a failing Worker() cannot
-    # strand the claim. Whoever receives a Worker owns the claim and must call
-    # _release_asr_worker_claim() on every later failure/shutdown path.
-    worker = Worker(
-        client,
-        task_queue=asr_task_queue(settings.temporal_task_queue),
-        activities=[extract_text],
-        max_concurrent_activities=ASR_WORKER_MAX_CONCURRENT_ACTIVITIES,
-    )
-    _asr_worker_claimed = True
-    return worker
+    # strand the claim. Whoever receives the workers owns the claim and must
+    # call _release_media_workers_claim() on every later failure/shutdown path.
+    workers = [
+        Worker(
+            client,
+            task_queue=task_queue,
+            activities=[extract_text],
+            max_concurrent_activities=max_concurrent,
+        )
+        for task_queue, max_concurrent in (
+            (asr_task_queue(settings.temporal_task_queue), ASR_WORKER_MAX_CONCURRENT_ACTIVITIES),
+            (ocr_task_queue(settings.temporal_task_queue), settings.ocr_max_concurrency),
+        )
+    ]
+    _media_workers_claimed = True
+    return workers
 
 
 # All activities registered with the ingestion worker
@@ -322,12 +332,13 @@ async def run_worker(
         max_concurrent_workflow_tasks=settings.temporal_max_concurrent_workflow_tasks,
     )
 
-    asr_worker = _create_asr_worker(client, settings)
+    media_workers = _create_media_workers(client, settings)
 
     logger.info(
         "Starting Temporal ingestion worker",
         task_queue=settings.temporal_task_queue,
         asr_task_queue=asr_task_queue(settings.temporal_task_queue),
+        ocr_task_queue=ocr_task_queue(settings.temporal_task_queue),
         workflows=[w.__name__ for w in _ALL_WORKFLOWS],
         activities=[a.__name__ if hasattr(a, "__name__") else str(a) for a in _ALL_ACTIVITIES],
     )
@@ -371,8 +382,8 @@ async def run_worker(
             logger.debug("Error shutting down shared_services during cleanup", exc_info=True)
         # Drop references so the gRPC channels can be GC'd
         audit_client = None
-        if asr_worker is not None:
-            _release_asr_worker_claim()
+        if media_workers:
+            _release_media_workers_claim()
         raise
 
     logger.info(
@@ -385,19 +396,18 @@ async def run_worker(
     try:
         if shutdown_event:
             async with contextlib.AsyncExitStack() as stack:
-                for w in (ingestion_worker, asr_worker, audit_worker):
-                    if w is not None:
-                        await stack.enter_async_context(w)
+                for w in (ingestion_worker, *media_workers, audit_worker):
+                    await stack.enter_async_context(w)
                 await shutdown_event.wait()
                 logger.info("Shutdown signal received, stopping workers...")
         else:
             # Run all workers concurrently
             await asyncio.gather(
-                *(w.run() for w in (ingestion_worker, asr_worker, audit_worker) if w is not None)
+                *(w.run() for w in (ingestion_worker, *media_workers, audit_worker))
             )
     finally:
-        if asr_worker is not None:
-            _release_asr_worker_claim()
+        if media_workers:
+            _release_media_workers_claim()
         staging_sweep_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await staging_sweep_task
@@ -426,7 +436,7 @@ class TemporalWorkerManager:
         self._client: Client | None = None
         self._audit_client: Client | None = None
         self._worker: Worker | None = None
-        self._asr_worker: Worker | None = None
+        self._media_workers: list[Worker] = []
         self._audit_worker: Worker | None = None
         self._worker_task: asyncio.Task | None = None
         self._shutdown_event: asyncio.Event | None = None
@@ -464,7 +474,7 @@ class TemporalWorkerManager:
             max_concurrent_workflow_tasks=self.settings.temporal_max_concurrent_workflow_tasks,
         )
 
-        self._asr_worker = _create_asr_worker(self._client, self.settings)
+        self._media_workers = _create_media_workers(self._client, self.settings)
 
         try:
             self._audit_worker = Worker(
@@ -477,45 +487,45 @@ class TemporalWorkerManager:
             self._shutdown_event = asyncio.Event()
             self._worker_task = asyncio.create_task(
                 self._run_with_shutdown(
-                    self._worker, self._asr_worker, self._audit_worker, self._shutdown_event
+                    self._worker, self._media_workers, self._audit_worker, self._shutdown_event
                 )
             )
         except BaseException:
-            # We own the ASR claim until _run_with_shutdown takes over.
-            if self._asr_worker is not None:
-                _release_asr_worker_claim()
-                self._asr_worker = None
+            # We own the claim until _run_with_shutdown takes over.
+            if self._media_workers:
+                _release_media_workers_claim()
+                self._media_workers = []
             raise
 
         logger.info(
             "Temporal workers started",
             ingestion_queue=self.settings.temporal_task_queue,
             asr_queue=asr_task_queue(self.settings.temporal_task_queue),
+            ocr_queue=ocr_task_queue(self.settings.temporal_task_queue),
             audit_queue=self.settings.temporal_audit_task_queue,
         )
 
     async def _run_with_shutdown(
         self,
         worker: Worker,
-        asr_worker: Worker | None,
+        media_workers: list[Worker],
         audit_worker: Worker,
         shutdown_event: asyncio.Event,
     ) -> None:
-        """Run the ingestion, ASR (#429) and audit workers with graceful shutdown.
+        """Run the ingestion, ASR/OCR (#429, #446) and audit workers with graceful shutdown.
 
         Uses ``async with`` so the Temporal SDK properly drains
         in-flight activities before exiting.
         """
         try:
             async with contextlib.AsyncExitStack() as stack:
-                for w in (worker, asr_worker, audit_worker):
-                    if w is not None:
-                        await stack.enter_async_context(w)
+                for w in (worker, *media_workers, audit_worker):
+                    await stack.enter_async_context(w)
                 await shutdown_event.wait()
                 logger.info("Shutdown signal received, draining workers...")
         finally:
-            if asr_worker is not None:
-                _release_asr_worker_claim()
+            if media_workers:
+                _release_media_workers_claim()
 
     async def stop(self) -> None:
         """Stop the Temporal worker gracefully.
@@ -545,9 +555,9 @@ class TemporalWorkerManager:
 
         self._worker_task = None
         self._worker = None
-        if self._asr_worker is not None:
-            _release_asr_worker_claim()
-        self._asr_worker = None
+        if self._media_workers:
+            _release_media_workers_claim()
+        self._media_workers = []
         self._audit_worker = None
         self._client = None
         self._audit_client = None

@@ -53,7 +53,7 @@ with workflow.unsafe.imports_passed_through():
         UpdateStatsInput,
         WorkflowResult,
     )
-    from src.temporal.task_queues import asr_task_queue
+    from src.temporal.task_queues import asr_task_queue, ocr_task_queue
     from src.temporal.weaviate_store_budget import (
         weaviate_store_heartbeat_timeout,
         weaviate_store_timeout,
@@ -84,6 +84,15 @@ def _is_audio_content_type(content_type: str, filename: str = "") -> bool:
     return spec is not None and spec.extractor == "audio_asr"
 
 
+def _is_ocr_image(content_type: str, filename: str = "") -> bool:
+    """True for uploads that extract_text sends to image OCR (#446).
+
+    Uses the same lookup as extract_text, so routing and extraction agree.
+    """
+    spec = get_spec_for_upload(content_type, filename)
+    return spec is not None and spec.extractor == "image_ocr"
+
+
 def _extract_timeout_for_content_type(content_type: str, filename: str = "") -> timedelta:
     """Activity start_to_close timeout for extract_text (#128).
 
@@ -111,6 +120,9 @@ FETCH_RETRY_POLICY = RetryPolicy(
 # extract_text on the ASR task queue. Runs started before this change replay
 # without it and keep their original activity options (deterministic replay).
 _ASR_TASK_QUEUE_PATCH_ID = "asr-task-queue-429"
+
+# #446: same, for image extract_text on the OCR task queue.
+_OCR_TASK_QUEUE_PATCH_ID = "ocr-task-queue-446"
 
 # #429: extract_text heartbeats every ~15s while audio is queued or
 # transcribing; a worker that dies mid-transcription is noticed after this
@@ -515,9 +527,9 @@ class DocumentIngestionWorkflow:
             self._current_step = "extracting_text"
 
             # #429: audio goes to the dedicated ASR task queue (see
-            # src/temporal/task_queues.py) with a heartbeat_timeout. Only
-            # audio consults the patch marker, so non-audio histories are
-            # unchanged.
+            # src/temporal/task_queues.py) with a heartbeat_timeout. #446:
+            # images go to the OCR one. Each patch marker is consulted only
+            # for its own file type, so other histories are unchanged.
             # None = Temporal's default (the workflow's own task queue, no
             # heartbeat timeout), i.e. exactly the pre-#429 options.
             extract_task_queue: str | None = None
@@ -527,6 +539,10 @@ class DocumentIngestionWorkflow:
             ) and workflow.patched(_ASR_TASK_QUEUE_PATCH_ID):
                 extract_task_queue = asr_task_queue(workflow.info().task_queue)
                 extract_heartbeat_timeout = _AUDIO_EXTRACT_HEARTBEAT_TIMEOUT
+            elif _is_ocr_image(input.content_type, input.original_filename) and workflow.patched(
+                _OCR_TASK_QUEUE_PATCH_ID
+            ):
+                extract_task_queue = ocr_task_queue(workflow.info().task_queue)
 
             extract_output = await workflow.execute_activity(
                 extract_text,
