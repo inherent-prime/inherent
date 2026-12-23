@@ -59,6 +59,7 @@ inherent --json whoami
 
 - [ ] Strong secrets set: `POSTGRES_PASSWORD`, `WEAVIATE_API_KEY`, `INGESTION_API_KEY`
 - [ ] Seeded `ink_dev_local_key_001` **not** reused — your own `ink_` key created
+- [ ] Both services connect to Postgres as `inherent_app`, not the admin user
 - [ ] `ENVIRONMENT=production` on the public API
 - [ ] Real object storage configured; `s3rver` removed
 - [ ] MongoDB authentication enabled
@@ -78,6 +79,53 @@ in `docker-compose.release.yml`). Set strong, unique values for all three.
 
 Do **not** reuse the seeded application API key `ink_dev_local_key_001` or the
 dev ingestion key. Create your own — see [§8](#8-provision-workspaces-and-api-keys).
+
+### Use a least-privilege database role
+
+By default both services connect to PostgreSQL as the admin user, so a leaked
+`DATABASE_URL` gives full control of the server, including Temporal's
+databases. Run them as `inherent_app` instead:
+
+| Job | Connects as | Why |
+| --- | --- | --- |
+| `inh-ingestion-svc`, `inh-public-api-svc` | `inherent_app` | Read and write rows. No DDL, no `TRUNCATE` |
+| Migrations (`postgres-init`) | admin | Creates and drops tables |
+| `bootstrap`, `inherent keys create` / `revoke` | admin | Creates API keys |
+| Temporal | admin, or its own role | Owns its own databases |
+
+On `api_keys`, `inherent_app` can read, and can update only `status`,
+`last_used_at` and `updated_at`. It cannot create a key or change what a key
+may access. It has no access to the `_migrations` table.
+
+1. After the migrations have run, create the role **as the user that runs the
+   migrations**. Default grants for future tables apply only to that user's
+   tables.
+
+   ```bash
+   curl -O https://raw.githubusercontent.com/inherent-prime/inherent/main/scripts/postgres/create_app_role.sql
+
+   # Compose stack:
+   docker exec -i inherent-oss-postgres psql -U postgres -d knowledge_base \
+     -v ON_ERROR_STOP=1 --single-transaction < create_app_role.sql
+
+   # Managed PostgreSQL:
+   psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction \
+     -f create_app_role.sql
+   ```
+
+2. Set its password: open `psql` as the admin and run `\password inherent_app`.
+3. Point both services at the role and restart them. With Compose, set
+   `APP_DATABASE_URL`; migrations and bootstrap keep the admin user. Elsewhere,
+   set `DATABASE_URL` on the two services only. URL-encode special characters
+   in the password.
+
+   ```bash
+   APP_DATABASE_URL=postgresql://inherent_app:<password>@postgres:5432/knowledge_base
+   ```
+
+Existing volumes and data stay as they are. To go back, unset
+`APP_DATABASE_URL`. Tables added by later upgrades are covered; running the
+script again is safe.
 
 ## 2. Set `ENVIRONMENT=production`
 

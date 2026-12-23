@@ -354,6 +354,7 @@ with whatever this same var tells the sidecar to load):
 | --- | --- | --- | --- |
 | `POSTGRES_USER` / `POSTGRES_DB` | `postgres` / `knowledge_base` | Postgres identity + DB | no |
 | `POSTGRES_PASSWORD` | dev `postgres`; **release: required** | Postgres password (embedded into `DATABASE_URL`) | yes |
+| `APP_DATABASE_URL` | unset (admin user) | Full PostgreSQL URL for the two services only, so they can run as the [least-privilege role](../deploy/production.md#use-a-least-privilege-database-role) while migrations and bootstrap keep the admin user (#335) | yes |
 | `WEAVIATE_API_KEY` | dev `local-dev-weaviate-key`; **release: required** | Configures Weaviate's accepted keys AND both clients | yes |
 | `INHERENT_REGISTRY` / `INHERENT_VERSION` | `ghcr.io/inherent-prime` / `latest` | Release-stack image source + tag | no |
 | `INHERENT_ASR` | unset | Any non-empty value (e.g. `1`) makes the release stack run `ingestion-svc:<version>-asr`, which transcribes audio (#430). Unset it to turn ASR off; `0` still turns it on. `inherent up --asr` sets it | no |
