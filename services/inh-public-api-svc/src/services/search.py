@@ -41,8 +41,8 @@ DEFAULT_HYBRID_ALPHA = 0.7
 # slower for large documents: Weaviate sorts every remaining match per page.
 _ID_PAGE_SIZE = 5000
 
-# Most rows one document_ids search reads while skipping other documents'
-# rows (#223), so a search stays bounded in a workspace full of similar ids.
+# Most rows one filtered search reads while skipping rows that match the
+# filter only by word (#223), so it stays bounded.
 _MAX_FILTER_ROWS = 2000
 
 
@@ -892,14 +892,14 @@ class SearchService:
         if query_vector is not None:
             await self._ensure_identity_checked(collection_name)
 
-        # Exact document_id filter (#218, #223). In collections created before
-        # #223 the server-side `where` clause compares words, not the whole id,
-        # so "conv-ws-chat" also returns chunks of "conv-ws-chat-2". Compare
-        # the full id here, and ask again for more rows while those foreign
-        # ones leave the page short (a larger limit, not an offset: hybrid
-        # scores are only comparable within one query). Do NOT remove this as
-        # redundant: old collections keep the word index until reindexed.
-        wanted = set(request.document_ids or [])
+        # Exact document_id and tag filters (#218, #223). In collections created
+        # before #223 the server-side `where` clause compares words, so
+        # "conv-ws-chat" also returns "conv-ws-chat-2". Compare whole values
+        # here, and ask again for more rows while those foreign ones leave the
+        # page short (a larger limit, not an offset: hybrid scores are only
+        # comparable within one query). Do NOT remove this as redundant: old
+        # collections keep the word index until reindexed.
+        filtered = bool(request.document_ids or request.filters)
         page_size = self._fetch_limit(request)
         limit = page_size
         while True:
@@ -909,12 +909,12 @@ class SearchService:
                     collection_name, tenant_name, request, query_vector, fetch_limit=limit
                 ),
             )
-            chunks = [r for r in rows if not wanted or r.get("document_id") in wanted]
-            if not wanted or len(rows) < limit or len(chunks) >= page_size:
+            chunks = [r for r in rows if self._matches_filters(r, request)]
+            if not filtered or len(rows) < limit or len(chunks) >= page_size:
                 break
             if limit >= _MAX_FILTER_ROWS:
                 logger.warning(
-                    "document_ids search stopped early: too many documents with similar ids",
+                    "Filtered search stopped early: too many rows match the filter only by word",
                     collection=collection_name,
                     rows_read=len(rows),
                     matched=len(chunks),
@@ -1365,6 +1365,17 @@ class SearchService:
                 f"unknown filter field(s) {sorted(unknown)}; "
                 f"this pack's tag schema declares {sorted(vertical.tags.fields)}"
             )
+
+    @staticmethod
+    def _matches_filters(row: dict[str, Any], request: SearchRequest) -> bool:
+        """Whether a row matches document_ids and every tag filter by whole value."""
+        if request.document_ids and row.get("document_id") not in request.document_ids:
+            return False
+        tags = row.get("tags") or []
+        return all(
+            any(f"{field}={v}" in tags for v in (value if isinstance(value, list) else [value]))
+            for field, value in (request.filters or {}).items()
+        )
 
     @staticmethod
     def _tag_filter_operands(filters: dict[str, str | list[str]] | None) -> list[str]:

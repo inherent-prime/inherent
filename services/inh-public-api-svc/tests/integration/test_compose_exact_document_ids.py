@@ -1,4 +1,4 @@
-"""Live proof that document ids match exactly (#223), against a real Weaviate.
+"""Live proof that document ids and tags match exactly (#223), against a real Weaviate.
 
 Needs only Weaviate. Defaults match docker-compose.yml's host port; point
 TEST_WEAVIATE_* at any other instance.
@@ -56,7 +56,10 @@ async def workspace(request, service):
     name = _get_workspace_collection_name(workspace_id)
     properties = [{"name": n, "dataType": ["text"]} for n in _TEXT]
     properties[0]["tokenization"] = request.param
-    properties += [{"name": n, "dataType": ["text[]"]} for n in ("content_risk_reasons", "tags")]
+    properties += [
+        {"name": "content_risk_reasons", "dataType": ["text[]"]},
+        {"name": "tags", "dataType": ["text[]"], "tokenization": request.param},
+    ]
     properties += [
         {"name": n, "dataType": ["int"]}
         for n in ("chunk_index", "start_char", "end_char", "reuse_count")
@@ -75,7 +78,7 @@ async def workspace(request, service):
     await service._client.delete(f"/v1/schema/{name}")
 
 
-async def _store(service, workspace_id, document_id, count, content="rate limit policy"):
+async def _store(service, workspace_id, document_id, count, content="rate limit policy", tags=()):
     objects = [
         {
             "class": _get_workspace_collection_name(workspace_id),
@@ -86,6 +89,7 @@ async def _store(service, workspace_id, document_id, count, content="rate limit 
                 "chunk_index": i,
                 "content": content,
                 "original_filename": "f.txt",
+                "tags": list(tags),
             },
             "vector": [1.0, i / 1000, 0.0],
         }
@@ -145,3 +149,37 @@ async def test_document_ids_search_finds_the_document_behind_similar_ids(service
     )
 
     assert [r.document_id for r in results] == [DOC]
+
+
+PRICING = "section_type=pricing"
+LOOKALIKE = "pricing_note=section type"  # all the words of PRICING
+
+
+@pytest.mark.parametrize("mode", ["keyword", "semantic", "hybrid"])
+async def test_tag_filter_matches_whole_values(service, workspace, mode):
+    # 200 better-ranked look-alikes would fill any single page.
+    for i in range(4):
+        await _store(service, workspace, f"look-{i}", 50, tags=[LOOKALIKE])
+    far = "policy " + "filler " * 200
+    await _store(service, workspace, "price-a", 2, content=far, tags=[PRICING, "product=Core"])
+    await _store(service, workspace, "price-b", 2, content=far, tags=[PRICING])
+    vector = None if mode == "keyword" else [1.0, 0.5, 0.0]
+
+    async def search(**kwargs):
+        request = SearchRequest(
+            **{"query": "policy", "limit": 2, "search_mode": mode, "alpha": 0.7, **kwargs}
+        )
+        return await service._search_weaviate(workspace, USER, request, vector)
+
+    pricing = {"section_type": "pricing"}
+    # Diversification (on by default) still spreads the page over documents.
+    assert {r.document_id for r in await search(filters=pricing)} == {"price-a", "price-b"}
+    # Every declared filter applies, with document_ids and min_score on top.
+    only_a = await search(filters=pricing | {"product": "Core"})
+    assert {r.document_id for r in only_a} == {"price-a"}
+    only_b = await search(filters=pricing, document_ids=["price-b", "look-0"])
+    assert {r.document_id for r in only_b} == {"price-b"}
+    if mode == "semantic":  # the only mode with a score known in advance
+        assert len(await search(filters=pricing, min_score=0.5)) == 2
+        assert await search(filters=pricing, min_score=1.0) == []
+    assert await search(filters={"section_type": "legal"}) == []

@@ -388,7 +388,13 @@ class WeaviateService:
             # `index_searchable=False`: these are exact-match filter tokens,
             # not prose meant to be keyword/BM25-matched (same reasoning as
             # chunking_strategy above).
-            Property(name="tags", data_type=DataType.TEXT_ARRAY, index_searchable=False),
+            # FIELD (#223): "section_type=pricing" is one value, not three words.
+            Property(
+                name="tags",
+                data_type=DataType.TEXT_ARRAY,
+                index_searchable=False,
+                tokenization=Tokenization.FIELD,
+            ),
             # Section heading (inherent#390): the chunk's OWN heading line
             # ("1.1 Access control") from a pack's numbered_sections chunker,
             # so search results and pack MCP tools can show it. Persisted to

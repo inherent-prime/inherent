@@ -67,7 +67,7 @@ async def _delete(tenant: MagicMock) -> int:
 def test_identifier_properties_use_field_tokenization() -> None:
     """Schema pin: an identifier property must never fall back to WORD."""
     props = {p.name: p for p in WeaviateService(MagicMock())._get_chunk_properties()}
-    for name in ("document_id", "workspace_id", "user_id", "content_hash", "turn_id"):
+    for name in ("document_id", "workspace_id", "user_id", "content_hash", "turn_id", "tags"):
         assert props[name].tokenization == Tokenization.FIELD, name
     # A new *_id property must join the list above.
     assert not [
