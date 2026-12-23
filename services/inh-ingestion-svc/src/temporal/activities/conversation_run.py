@@ -1,21 +1,17 @@
-"""Row-ownership activities for ConversationMemoryWorkflow (#444, #445)."""
+"""Database-backed activities for ConversationMemoryWorkflow (#444, #445)."""
 
 from __future__ import annotations
 
 import structlog
 from temporalio import activity
 
-from src.temporal.models import (
-    ClaimConversationRunInput,
-    ClaimConversationRunOutput,
-    ConversationStoredInput,
-)
+from src.temporal.models import ClaimConversationRunInput, FindStoredTurnsInput
 
 logger = structlog.get_logger(__name__)
 
 
 @activity.defn
-async def claim_conversation_run(input: ClaimConversationRunInput) -> ClaimConversationRunOutput:
+async def claim_conversation_run(input: ClaimConversationRunInput) -> bool:
     """Make this workflow run the owner of the conversation's document row (#444).
 
     The store activities skip writes from any run that is not
@@ -23,12 +19,13 @@ async def claim_conversation_run(input: ClaimConversationRunInput) -> ClaimConve
     (24h idle finalize, continue_as_new), so each new run has to take the row
     over or every turn it stores is discarded as superseded.
 
-    With no row yet there is nothing to claim: the first store inserts it
-    already owned by the storing run.
+    Returns:
+        False if there is no row yet (the first store inserts it, already owned
+        by the storing run) or a later-started run owns it.
     """
     from src.temporal.shared_services import get_db_service
 
-    metadata = await get_db_service().claim_document_run(
+    claimed: bool = await get_db_service().claim_document_run(
         document_id=input.document_id,
         workspace_id=input.workspace_id,
         workflow_run_id=input.workflow_run_id,
@@ -38,22 +35,21 @@ async def claim_conversation_run(input: ClaimConversationRunInput) -> ClaimConve
         "Conversation run claim",
         document_id=input.document_id,
         workflow_run_id=input.workflow_run_id,
-        claimed=metadata is not None,
+        claimed=claimed,
     )
-    return ClaimConversationRunOutput(
-        claimed=metadata is not None,
-        turn_count=int((metadata or {}).get("turn_count") or 0),
-    )
+    return claimed
 
 
 @activity.defn
-async def conversation_is_stored(input: ConversationStoredInput) -> bool:
-    """Whether the conversation's document row still exists (#445).
+async def find_stored_turns(input: FindStoredTurnsInput) -> list[str]:
+    """Which of these turns the conversation currently has stored (#445).
 
-    False after a delete. The workflow keeps running then, so it uses this to
-    tell a redelivered turn from one saved again on purpose.
+    A deleted conversation keeps its workflow running, so this is how the
+    workflow tells a redelivered turn from one saved again on purpose.
     """
     from src.temporal.shared_services import get_db_service
 
-    status = await get_db_service().get_document_status(input.document_id)
-    return status is not None and status["workspace_id"] == input.workspace_id
+    _, stored = await get_db_service().get_stored_turns(
+        document_id=input.document_id, workspace_id=input.workspace_id, turn_ids=input.turn_ids
+    )
+    return sorted(stored)

@@ -53,6 +53,7 @@ async def _store(
                 chunk_index=index,
                 start_char=0,
                 end_char=5,
+                metadata={"turn_id": f"t{index}"},
             )
         ],
         text_length=5,
@@ -80,26 +81,26 @@ async def test_new_run_can_append_only_after_claiming(db_service: DatabaseServic
     assert await _store(db_service, doc, "run-1") is not None
     assert await _store(db_service, doc, "run-2", index=1) is None, "the #444 failure"
 
-    assert await _claim(db_service, doc, "run-2", NOW) == {"turn_count": 1}
+    assert await _claim(db_service, doc, "run-2", NOW)
     assert await _store(db_service, doc, "run-2", index=1) is not None
     assert await db_service.get_document_chunk_count(doc) == 2
 
 
 async def test_earlier_run_cannot_take_the_row_back(db_service: DatabaseService, doc: str):
     await _store(db_service, doc, "run-1")
-    assert await _claim(db_service, doc, "run-2", NOW) is not None
-    assert await _claim(db_service, doc, "run-1", NOW - timedelta(hours=1)) is None
+    assert await _claim(db_service, doc, "run-2", NOW)
+    assert not await _claim(db_service, doc, "run-1", NOW - timedelta(hours=1))
     assert await _store(db_service, doc, "run-1", index=1) is None
 
 
 async def test_claim_never_creates_a_row_or_crosses_workspaces(
     db_service: DatabaseService, doc: str
 ):
-    assert await _claim(db_service, doc, "run-1", NOW) is None
+    assert not await _claim(db_service, doc, "run-1", NOW)
     assert await db_service.get_document_status(doc) is None
 
     await _store(db_service, doc, "run-1")
-    assert await _claim(db_service, doc, "run-2", NOW, workspace="test_ws_other") is None
+    assert not await _claim(db_service, doc, "run-2", NOW, workspace="test_ws_other")
 
 
 async def test_lookup_returns_a_conversation_only_to_its_owner(
@@ -113,3 +114,50 @@ async def test_lookup_returns_a_conversation_only_to_its_owner(
 
     assert await db_service.get_conversation_document_id(*owner) == doc
     assert await db_service.get_conversation_document_id(*other) is None
+
+
+async def test_stored_turns_reflect_the_database_across_runs_and_deletes(
+    db_service: DatabaseService, doc: str
+):
+    ws, asked = "test_ws_claim", ["t0", "t1", "missing"]
+    assert await db_service.get_stored_turns(doc, ws, asked) == (0, set())
+
+    await _store(db_service, doc, "run-1")
+    await _claim(db_service, doc, "run-2", NOW)
+    await _store(db_service, doc, "run-2", index=1)
+
+    assert await db_service.get_stored_turns(doc, ws, asked) == (2, {"t0", "t1"})
+    assert await db_service.get_stored_turns(doc, "test_ws_other", asked) == (0, set())
+
+
+async def test_chunking_leaves_out_turns_an_earlier_run_stored(
+    db_service: DatabaseService, doc: str, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    from src.temporal import shared_services
+    from src.temporal.activities.conversation_chunk import _chunk_conversation_inner
+    from src.temporal.models import ChunkConversationInput, RedactedTurn
+
+    await _store(db_service, doc, "run-1")
+    staging = MagicMock()
+    settings = MagicMock(max_chunk_size=1000, chunk_overlap=0)
+    monkeypatch.setattr("src.config.settings.get_settings", lambda: settings)
+    monkeypatch.setattr(shared_services, "get_db_service", lambda: db_service)
+    monkeypatch.setattr(shared_services, "get_staging_service", lambda: staging)
+
+    out = await _chunk_conversation_inner(
+        ChunkConversationInput(
+            workflow_run_id="run-2",
+            document_id=doc,
+            workspace_id="test_ws_claim",
+            redacted_turns=[
+                RedactedTurn(turn_id=t, text="hi", role="user", original_index=i)
+                for i, t in enumerate(("t0", "t1"))
+            ],
+        )
+    )
+
+    assert (out.chunk_count, out.already_stored_turn_ids, out.stored_turn_count) == (1, ["t0"], 1)
+    (staged,) = staging.write_chunks.call_args.args[1]
+    assert (staged["turn_id"], staged["chunk_index"]) == ("t1", 1)

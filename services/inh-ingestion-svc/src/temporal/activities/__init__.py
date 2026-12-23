@@ -15,7 +15,7 @@ from src.temporal.activities.completion import publish_completion
 from src.temporal.activities.conversation_chunk import chunk_conversation
 from src.temporal.activities.conversation_run import (
     claim_conversation_run,
-    conversation_is_stored,
+    find_stored_turns,
 )
 from src.temporal.activities.dead_letter import record_dead_letter, resolve_dead_letter_jobs
 from src.temporal.activities.extract import extract_text
@@ -61,7 +61,7 @@ __all__ = [
     "redact_turns",
     "chunk_conversation",
     "claim_conversation_run",
-    "conversation_is_stored",
+    "find_stored_turns",
     # Vertical pack tagging (inherent#390)
     "tag_chunks",
     # Workspace purge (inherent#395)

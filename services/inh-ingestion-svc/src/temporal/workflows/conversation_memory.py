@@ -144,6 +144,7 @@ was gone, and the caller had already received ``202 Accepted``.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -160,7 +161,7 @@ with workflow.unsafe.imports_passed_through():
     from src.temporal.activities.conversation_chunk import chunk_conversation
     from src.temporal.activities.conversation_run import (
         claim_conversation_run,
-        conversation_is_stored,
+        find_stored_turns,
     )
     from src.temporal.activities.dead_letter import record_dead_letter
     from src.temporal.activities.redact import redact_turns
@@ -172,10 +173,10 @@ with workflow.unsafe.imports_passed_through():
         ClaimConversationRunInput,
         CleanupStagingInput,
         ConversationMemoryInput,
-        ConversationStoredInput,
         ConversationTurnMeta,
         ConversationTurnSignal,
         EnsureTenantInput,
+        FindStoredTurnsInput,
         PublishCompletionInput,
         RecordDeadLetterInput,
         RedactedTurn,
@@ -210,9 +211,10 @@ _SEEN_TURN_IDS_BOUND = 2000
 _RUN_CLAIM_PATCH_ID = "conversation-run-claim-444"
 _DELETION_AWARE_DEDUP_PATCH_ID = "conversation-deletion-aware-dedup-445"
 
-# Most turn text one run hands to the next. Temporal rejects a payload over
-# 2 MB; above this limit the run flushes first and hands over afterwards.
-_MAX_CARRIED_CHARS = 200_000
+# Most turn text one run hands to the next, in serialized bytes. Temporal
+# rejects a payload over 2 MB; above this limit the run flushes first and hands
+# over afterwards. Half the limit leaves room for ids and other fields.
+_MAX_CARRIED_BYTES = 1_000_000
 
 
 class ConversationRunSupersededError(Exception):
@@ -302,6 +304,9 @@ class ConversationMemoryWorkflow:
 
         # Whether this run owns the document row yet (#444).
         self._run_claimed: bool = False
+        # See `_checks_resent_turns` (#445).
+        self._resent_check_enabled: bool = False
+        self._resent_seq: int = 0
         # Already-seen turns waiting for the main loop to check whether their
         # conversation was deleted since (#445).
         self._resent_turns: list[ConversationTurnSignal] = list(input.resent_turns)
@@ -347,8 +352,7 @@ class ConversationMemoryWorkflow:
             # saved again after a delete looks like a redelivery (#445). Only
             # the database can tell them apart, so the main loop checks. A turn
             # still in the buffer is always a plain duplicate.
-            still_buffered = any(t.turn_id == turn.turn_id for t in self._buffer)
-            if not still_buffered and workflow.patched(_DELETION_AWARE_DEDUP_PATCH_ID):
+            if not self._is_buffered(turn.turn_id) and self._checks_resent_turns():
                 self._resent_turns.append(turn)
                 return
             # f-string, not kwargs: `workflow.logger` is a stdlib
@@ -518,10 +522,12 @@ class ConversationMemoryWorkflow:
                     continue
                 break
 
-            carried_chars = self._buffered_chars + sum(len(t.text) for t in self._resent_turns)
-            if (
-                turns_since_continue >= continue_as_new_turns
-                and carried_chars <= _MAX_CARRIED_CHARS
+            # json.dumps escapes like Temporal's payload converter does, so an
+            # emoji counts as the 12 bytes it takes on the wire, not as 1.
+            if turns_since_continue >= continue_as_new_turns and (
+                sum(len(json.dumps(t.text)) for t in self._buffer)
+                + sum(len(json.dumps(t.text)) for t in self._resent_turns)
+                <= _MAX_CARRIED_BYTES
             ):
                 workflow.continue_as_new(
                     ConversationMemoryInput(
@@ -552,26 +558,41 @@ class ConversationMemoryWorkflow:
                 )
 
     async def _readmit_deleted_turns(self) -> None:
-        """Accept re-sent turns whose conversation was deleted; drop the rest (#445)."""
+        """Accept re-sent turns that are no longer stored; drop the rest (#445)."""
         resent, self._resent_turns = self._resent_turns, []
         # No attempt limit: guessing would either lose the turn or store it
         # twice, and nothing can be flushed while the database is down anyway.
         stored = await workflow.execute_activity(
-            conversation_is_stored,
-            ConversationStoredInput(document_id=self._document_id, workspace_id=self._workspace_id),
+            find_stored_turns,
+            FindStoredTurnsInput(
+                document_id=self._document_id,
+                workspace_id=self._workspace_id,
+                turn_ids=[t.turn_id for t in resent],
+            ),
             start_to_close_timeout=timedelta(seconds=15),
             retry_policy=RetryPolicy(maximum_interval=timedelta(seconds=30)),
         )
-        if not stored:
-            self._forget_stored_turns()
         for turn in resent:
-            # Also catches the same turn re-sent twice in this batch.
-            if turn.turn_id not in self._seen_turn_ids:
+            # The buffer check also catches a turn re-sent twice in this batch.
+            if turn.turn_id not in stored and not self._is_buffered(turn.turn_id):
                 self._buffer_turn(turn)
 
-    def _forget_stored_turns(self) -> None:
-        """Drop dedup entries for turns that were deleted with the conversation."""
-        self._seen_turn_ids = OrderedDict((t.turn_id, None) for t in self._buffer)
+    def _is_buffered(self, turn_id: str) -> bool:
+        return any(t.turn_id == turn_id for t in self._buffer)
+
+    def _checks_resent_turns(self) -> bool:
+        """Whether this run looks up re-sent turns instead of dropping them (#445).
+
+        The patch id is numbered for the same reason as in `_claim_run`: a
+        duplicate dropped before the upgrade must not disable the check for
+        the rest of the run.
+        """
+        if not self._resent_check_enabled:
+            self._resent_seq += 1
+            self._resent_check_enabled = workflow.patched(
+                f"{_DELETION_AWARE_DEDUP_PATCH_ID}-{self._resent_seq}"
+            )
+        return self._resent_check_enabled
 
     async def _claim_run(self) -> None:
         """Take over the document row before this run's first store (#444).
@@ -582,7 +603,7 @@ class ConversationMemoryWorkflow:
         """
         if self._run_claimed or not workflow.patched(f"{_RUN_CLAIM_PATCH_ID}-{self._flush_seq}"):
             return
-        claim = await workflow.execute_activity(
+        await workflow.execute_activity(
             claim_conversation_run,
             ClaimConversationRunInput(
                 document_id=self._document_id,
@@ -599,8 +620,6 @@ class ConversationMemoryWorkflow:
             ),
         )
         self._run_claimed = True
-        # Continue the count earlier runs stored instead of restarting it.
-        self._total_turns_flushed = claim.turn_count
 
     async def _flush(self) -> int:
         """Run the redact -> chunk -> store(append=True) -> update_stats
@@ -706,14 +725,25 @@ class ConversationMemoryWorkflow:
             if chunk_output.chunk_count == 0:
                 return len(turns_to_flush)
 
-            flush_text_length = sum(len(rt.text) for rt in redact_output.redacted_turns)
+            # Turns an earlier run already stored were left out of the chunks:
+            # this run's own memory can't recognise them (#444).
+            already_stored = set(chunk_output.already_stored_turn_ids)
+            flush_text_length = sum(
+                len(rt.text)
+                for rt in redact_output.redacted_turns
+                if rt.turn_id not in already_stored
+            )
             # size_bytes must stay > 0 (processed_documents' CHECK, migration
             # 001) -- always true here since this branch only runs when at least
             # one turn redacted successfully, i.e. flush_text_length >= 1.
             flush_size_bytes = max(flush_text_length, 1)
 
             await self._claim_run()
-            self._total_turns_flushed += len(turns_to_flush)
+            # Count from what is stored, not from this run's memory: an earlier
+            # run may have stored turns, or a delete may have removed them.
+            if chunk_output.stored_turn_count is not None:
+                self._total_turns_flushed = chunk_output.stored_turn_count
+            self._total_turns_flushed += len(turns_to_flush) - len(already_stored)
 
             store_input = StoreDocumentInput(
                 workflow_run_id=run_id,
@@ -770,17 +800,6 @@ class ConversationMemoryWorkflow:
                 raise ConversationRunSupersededError(
                     "store skipped: another workflow run owns this conversation's document"
                 )
-
-            # A new row after this conversation was already stored means it was
-            # deleted in between: only this flush's turns are stored now (#445).
-            if (
-                pg_result.document_row_inserted
-                and self._document_created
-                and workflow.patched(_DELETION_AWARE_DEDUP_PATCH_ID)
-            ):
-                self._forget_stored_turns()
-                for flushed in turns_to_flush:
-                    self._seen_turn_ids[flushed.turn_id] = None
 
             # `self._document_created` is workflow-LOCAL memory of "have I ever
             # successfully stored a document for this conversation" -- still the

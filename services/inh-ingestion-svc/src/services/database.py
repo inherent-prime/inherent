@@ -1657,7 +1657,7 @@ class DatabaseService:
         workspace_id: str,
         workflow_run_id: str,
         workflow_start_time: datetime,
-    ) -> dict[str, Any] | None:
+    ) -> bool:
         """Move an EXISTING document row's fencing token to this run (#444).
 
         Same start-time ordering as the claim in ``create_pending_document``,
@@ -1666,15 +1666,15 @@ class DatabaseService:
         (#364).
 
         Returns:
-            The row's metadata ({} if unset) once this run owns it, or None if
-            there is no such row or a later-started run owns it.
+            True if this run now owns the row; False if there is no such row
+            or a later-started run owns it.
         """
         if not self.engine:
             raise RuntimeError("Database not connected")
 
         table = self.processed_documents
         with self.get_session() as session:
-            row = session.execute(
+            result = session.execute(
                 table.update()
                 .where(
                     table.c.document_id == document_id,
@@ -1686,9 +1686,41 @@ class DatabaseService:
                     active_run_id=workflow_run_id,
                     active_run_claimed_at=workflow_start_time,
                 )
-                .returning(table.c.metadata)
+            )
+            return bool(result.rowcount > 0)  # type: ignore[attr-defined]
+
+    async def get_stored_turns(
+        self, document_id: str, workspace_id: str, turn_ids: list[str]
+    ) -> tuple[int, set[str]]:
+        """What a conversation has stored right now (#444, #445).
+
+        A workflow run can't know this by itself: an earlier run may have
+        stored turns, and a delete removes them without telling the workflow.
+
+        Returns:
+            The conversation's turn count, and which of ``turn_ids`` have
+            chunks. ``(0, set())`` if it isn't stored.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        documents, chunks = self.processed_documents, self.document_chunks
+        with self.get_session() as session:
+            row = session.execute(
+                select(documents.c.id, documents.c.metadata).where(
+                    documents.c.document_id == document_id,
+                    documents.c.workspace_id == workspace_id,
+                )
             ).first()
-        return None if row is None else dict(row[0] or {})
+            if row is None:
+                return 0, set()
+            turn_id = chunks.c.metadata["turn_id"].astext
+            stored = session.execute(
+                select(turn_id)
+                .distinct()
+                .where(chunks.c.processed_document_id == row[0], turn_id.in_(turn_ids))
+            ).scalars()
+            return int((row[1] or {}).get("turn_count") or 0), set(stored)
 
     async def get_conversation_document_id(self, workspace_id: str, external_id: str) -> str | None:
         """The document id a workspace's conversation is stored under (#443).

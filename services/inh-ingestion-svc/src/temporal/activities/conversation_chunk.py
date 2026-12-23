@@ -116,6 +116,14 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
     db = get_db_service()
     start_index = await db.get_document_chunk_count(input.document_id)
 
+    # A retried turn can reach a later workflow run, which has no memory of the
+    # turns before it. Leave out what is stored so it isn't stored twice (#444).
+    stored_turn_count, already_stored = await db.get_stored_turns(
+        document_id=input.document_id,
+        workspace_id=input.workspace_id or "",
+        turn_ids=[t.turn_id for t in input.redacted_turns],
+    )
+
     # Single pass: for each turn (in order), split its text into one or more
     # word-boundary-respecting pieces (usually exactly one -- see
     # _split_turn_text), stamping every piece with that SAME turn's
@@ -128,6 +136,8 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
     chunks_dicts: list[dict] = []
     chunk_index = start_index
     for turn in input.redacted_turns:
+        if turn.turn_id in already_stored:
+            continue
         # `turn.original_index` is this turn's position in the ORIGINAL
         # pre-drop batch (redact.py stamps it) -- NOT its position in this
         # (possibly filtered) `redacted_turns` list. Re-deriving it from
@@ -165,6 +175,7 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
         "chunk_conversation: batch chunked",
         document_id=input.document_id,
         turns_in=len(input.redacted_turns),
+        turns_already_stored=len(already_stored),
         chunk_count=len(chunks_dicts),
         start_index=start_index,
     )
@@ -172,7 +183,11 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
     staging = get_staging_service()
     staging.write_chunks(input.workflow_run_id, chunks_dicts)
 
-    return ChunkConversationOutput(chunk_count=len(chunks_dicts))
+    return ChunkConversationOutput(
+        chunk_count=len(chunks_dicts),
+        already_stored_turn_ids=sorted(already_stored),
+        stored_turn_count=stored_turn_count,
+    )
 
 
 def _split_turn_text(text: str, max_size: int, overlap: int) -> list[tuple[str, int, int]]:

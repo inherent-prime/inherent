@@ -25,8 +25,7 @@ from src.temporal.models import (
     ChunkConversationInput,
     ChunkConversationOutput,
     ClaimConversationRunInput,
-    ClaimConversationRunOutput,
-    ConversationStoredInput,
+    FindStoredTurnsInput,
     PublishCompletionInput,
     RecordDeadLetterInput,
     StoreDocumentInput,
@@ -71,23 +70,29 @@ class _Backend:
         self.during_finalize = None
 
     def delete(self) -> None:
-        self.row_exists, self.owner, self.stored = False, None, []
+        self.row_exists, self.owner, self.stored, self.turn_count = False, None, [], 0
 
     @activity.defn(name="claim_conversation_run")
-    async def claim(self, input: ClaimConversationRunInput) -> ClaimConversationRunOutput:
+    async def claim(self, input: ClaimConversationRunInput) -> bool:
         if not self.row_exists or not self.claimable:
-            return ClaimConversationRunOutput(claimed=False)
+            return False
         self.owner = input.workflow_run_id
-        return ClaimConversationRunOutput(claimed=True, turn_count=self.turn_count)
+        return True
 
-    @activity.defn(name="conversation_is_stored")
-    async def is_stored(self, input: ConversationStoredInput) -> bool:
-        return self.row_exists
+    @activity.defn(name="find_stored_turns")
+    async def find_stored(self, input: FindStoredTurnsInput) -> list[str]:
+        return [t for t in input.turn_ids if t in self.stored]
 
     @activity.defn(name="chunk_conversation")
     async def chunk(self, input: ChunkConversationInput) -> ChunkConversationOutput:
-        self._staged[input.workflow_run_id] = [t.turn_id for t in input.redacted_turns]
-        return ChunkConversationOutput(chunk_count=len(input.redacted_turns))
+        turn_ids = [t.turn_id for t in input.redacted_turns]
+        new = [t for t in turn_ids if t not in self.stored]
+        self._staged[input.workflow_run_id] = new
+        return ChunkConversationOutput(
+            chunk_count=len(new),
+            already_stored_turn_ids=[t for t in turn_ids if t in self.stored],
+            stored_turn_count=self.turn_count,
+        )
 
     @activity.defn(name="store_in_postgresql")
     async def store_pg(self, input: StoreDocumentInput) -> StoreDocumentOutput:
@@ -145,7 +150,7 @@ def _worker(env: WorkflowEnvironment, backend: _Backend) -> Worker:
             mock_update_workspace_stats,
             mock_cleanup_staging,
             backend.claim,
-            backend.is_stored,
+            backend.find_stored,
             backend.chunk,
             backend.store_pg,
             backend.store_wv,
@@ -183,6 +188,32 @@ class TestRunClaim:
         assert backend.turn_count == 2, "the second run must continue the count"
         assert backend.dead_lettered == []
 
+    async def test_turn_retried_after_finalize_is_not_stored_twice(self, env):
+        backend = _Backend()
+        async with _worker(env, backend):
+            for turn_id in ("t1", "t1"):
+                handle = await _start(env, turn_id)
+                await handle.signal(ConversationMemoryWorkflow.add_turn, _turn(turn_id="t2"))
+                await handle.signal(ConversationMemoryWorkflow.close)
+                await handle.result()
+
+        assert backend.stored == ["t1", "t2"]
+        assert backend.turn_count == 2
+
+    async def test_duplicate_that_beats_the_new_runs_first_task_is_not_stored_twice(self, env):
+        """Signals sent with the start run before `run()` restores the seen ids."""
+        backend = _Backend()
+        async with _worker(env, backend):
+            handle = await _start(env, "t1")
+            await handle.signal(ConversationMemoryWorkflow.close)
+            await handle.result()
+
+            handle = await _start(env, "t1", seen_turn_ids=["t1"], document_created=True)
+            await handle.signal(ConversationMemoryWorkflow.close)
+            await handle.result()
+
+        assert backend.stored == ["t1"]
+
     async def test_turns_added_after_continue_as_new_are_stored(self, env):
         backend = _Backend()
         async with _worker(env, backend):
@@ -211,6 +242,24 @@ class TestRunClaim:
 
         assert backend.stored == ["t1", "t2"]
         assert len(backend.runs) == 2, "a waiting turn must not postpone the hand-over"
+
+    async def test_hand_over_waits_when_pending_turns_exceed_the_payload_limit(self, env):
+        """18 turns of 10k emoji are 180k characters but over 2 MB serialized."""
+        backend = _Backend()
+        async with _worker(env, backend):
+
+            async def add_large_turns() -> None:
+                handle = env.client.get_workflow_handle("convh-test")
+                for n in range(18):
+                    await handle.signal(
+                        "add_turn", _turn(turn_id=f"big{n}", text="\U0001f600" * 10_000)
+                    )
+
+            backend.during_store = add_large_turns
+            await _start(env, "t1", continue_as_new_turns=1)
+            await backend.wait_for(lambda b: len(b.stored) == 19)
+
+        assert len(backend.runs) == 1, "all 19 turns belong to the first run"
 
     async def test_resent_turn_waiting_at_the_hand_over_is_still_checked(self, env):
         """The conversation is deleted and t1 re-sent while t2's flush finishes."""
@@ -301,6 +350,25 @@ class TestDeletionAwareDedup:
             await handle.result()
 
         assert backend.stored == ["t2", "t1"]
+        assert backend.turn_count == 2, "deleted turns must not be counted"
+
+    async def test_resent_turn_is_accepted_when_the_insert_was_reported_as_an_update(self, env):
+        """A retried store sees the row its first attempt inserted, so the
+        insert flag can't be used to detect a delete."""
+        backend = _Backend()
+        async with _worker(env, backend):
+            handle = await _start(env, "t1")
+            await backend.wait_for(lambda b: b.stored == ["t1"])
+            owner = backend.owner
+            backend.delete()
+            backend.row_exists, backend.owner = True, owner
+            for turn_id in ("t2", "t1"):
+                await handle.signal(ConversationMemoryWorkflow.add_turn, _turn(turn_id=turn_id))
+                await backend.wait_for(lambda b, t=turn_id: t in b.stored)
+            await handle.signal(ConversationMemoryWorkflow.close)
+            await handle.result()
+
+        assert backend.stored == ["t2", "t1"]
 
 
 class TestConversationIsolation:
@@ -325,6 +393,22 @@ class TestConversationIsolation:
 
 
 class TestUpgradeCompatibility:
+    def test_duplicate_dropped_before_the_upgrade_does_not_disable_the_check(self, monkeypatch):
+        """`patched` answers once per id, so the second duplicate needs a new id."""
+        from src.temporal.workflows import conversation_memory
+
+        answers: dict[str, bool] = {}
+        replaying = True
+
+        def patched(patch_id: str) -> bool:
+            return answers.setdefault(patch_id, not replaying)
+
+        monkeypatch.setattr(conversation_memory.workflow, "patched", patched)
+        run = ConversationMemoryWorkflow(_input())
+        assert run._checks_resent_turns() is False
+        replaying = False
+        assert run._checks_resent_turns() is True
+
     async def test_pre_fix_history_replays(self):
         history = WorkflowHistory.from_json("conv-ws1-conv1", HISTORY.read_text())
         await Replayer(workflows=[ConversationMemoryWorkflow]).replay_workflow(history)

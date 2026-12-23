@@ -705,24 +705,12 @@ class ClaimConversationRunInput:
 
 
 @dataclass
-class ClaimConversationRunOutput:
-    """Output of the claim_conversation_run activity (#444).
-
-    claimed: False if there is no row yet or a later-started run owns it.
-    turn_count: turns stored by earlier runs, so this run continues the count
-        instead of restarting it at zero.
-    """
-
-    claimed: bool
-    turn_count: int = 0
-
-
-@dataclass
-class ConversationStoredInput:
-    """Input for the conversation_is_stored activity (#445)."""
+class FindStoredTurnsInput:
+    """Input for the find_stored_turns activity (#445)."""
 
     document_id: str
     workspace_id: str
+    turn_ids: list[str]
 
 
 @dataclass
@@ -820,9 +808,16 @@ class ChunkConversationOutput:
     'chunks' key `chunk_text` uses, see staging.py) so
     `store_in_postgresql`/`store_in_weaviate` read them completely
     unmodified -- only the count crosses the gRPC boundary.
+
+    already_stored_turn_ids (#444): turns left out because an earlier run of
+        this conversation stored them.
+    stored_turn_count: the conversation's turn count before this flush. None
+        in histories recorded before this field existed.
     """
 
     chunk_count: int = 0
+    already_stored_turn_ids: list[str] = field(default_factory=list)
+    stored_turn_count: int | None = None
 
 
 # =============================================================================

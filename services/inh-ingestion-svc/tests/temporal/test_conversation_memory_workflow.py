@@ -37,13 +37,12 @@ from src.temporal.models import (
     ChunkConversationInput,
     ChunkConversationOutput,
     ClaimConversationRunInput,
-    ClaimConversationRunOutput,
     CleanupStagingInput,
     ConversationMemoryInput,
-    ConversationStoredInput,
     ConversationTurnSignal,
     EnsureTenantInput,
     EnsureTenantOutput,
+    FindStoredTurnsInput,
     PublishCompletionInput,
     RecordDeadLetterInput,
     RedactTurnsInput,
@@ -254,15 +253,13 @@ async def mock_cleanup_staging(input: CleanupStagingInput) -> None:
 
 
 @activity.defn(name="claim_conversation_run")
-async def mock_claim_conversation_run(
-    input: ClaimConversationRunInput,
-) -> ClaimConversationRunOutput:
-    return ClaimConversationRunOutput(claimed=True)
-
-
-@activity.defn(name="conversation_is_stored")
-async def mock_conversation_is_stored(input: ConversationStoredInput) -> bool:
+async def mock_claim_conversation_run(input: ClaimConversationRunInput) -> bool:
     return True
+
+
+@activity.defn(name="find_stored_turns")
+async def mock_find_stored_turns(input: FindStoredTurnsInput) -> list[str]:
+    return input.turn_ids
 
 
 class _RecordingPublishCompletion:
@@ -287,7 +284,7 @@ def _activities(
         stats.__call__ if stats is not None else mock_update_workspace_stats,
         mock_cleanup_staging,
         mock_claim_conversation_run,
-        mock_conversation_is_stored,
+        mock_find_stored_turns,
         publisher.__call__,
     ]
 
@@ -634,7 +631,7 @@ class TestDeadLetterOnFlushFailure:
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
                     mock_claim_conversation_run,
-                    mock_conversation_is_stored,
+                    mock_find_stored_turns,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -727,7 +724,7 @@ class TestDeadLetterOnFlushFailure:
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
                     mock_claim_conversation_run,
-                    mock_conversation_is_stored,
+                    mock_find_stored_turns,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -810,7 +807,7 @@ class TestDeadLetterOnFlushFailure:
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
                     mock_claim_conversation_run,
-                    mock_conversation_is_stored,
+                    mock_find_stored_turns,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -895,7 +892,7 @@ class TestDeadLetterOnFlushFailure:
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
                     mock_claim_conversation_run,
-                    mock_conversation_is_stored,
+                    mock_find_stored_turns,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],

@@ -24,11 +24,11 @@ from src.temporal.activities import (
     chunk_text,
     claim_conversation_run,
     cleanup_staging,
-    conversation_is_stored,
     create_pending_document,
     ensure_tenant_ready,
     extract_text,
     fetch_document,
+    find_stored_turns,
     mark_workspace_purged,
     mark_workspace_purging,
     publish_completion,
@@ -134,7 +134,7 @@ _ALL_ACTIVITIES: list[Callable[..., Any]] = [
     redact_turns,
     chunk_conversation,
     claim_conversation_run,
-    conversation_is_stored,
+    find_stored_turns,
     # Vertical pack tagging (inherent#390)
     tag_chunks,
     # Workspace purge (inherent#395)
