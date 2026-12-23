@@ -79,6 +79,6 @@ guard to an adopted collection after its next restart.
 Resubmit the documents that failed before adoption, for example with
 `POST /v1/documents/{id}/refresh`.
 
-`scripts/adopt_embedding_identity.py` is the same command for a checkout with
-direct access to Weaviate. It needs gRPC port 50051 on the `WEAVIATE_URL` host,
-which Docker Compose does not publish, so use the Make target there.
+`scripts/adopt_embedding_identity.py` is the same command, run on the host from
+a checkout. See
+[Running from the host](index-consistency-runbook.md#running-from-the-host).

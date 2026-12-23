@@ -14,8 +14,7 @@ Answers the two data questions issue #221 asks for directly from its output:
 Scans one or more workspaces (``--workspace-id``, repeatable) or every
 workspace that has at least one processed_documents row (``--all-workspaces``).
 
-Run from the repository root (resolves ``REPO_ROOT/.env`` the same way
-``scripts/validate_env.py`` does):
+Run from the repository root (reads ``REPO_ROOT/.env``; see ``_operator_env.py``):
 
     uv --project services/inh-public-api-svc run python \\
         scripts/check_index_consistency.py --workspace-id ws_abc123
@@ -36,42 +35,10 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from _operator_env import load_operator_env
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PUBLIC_API_SVC = REPO_ROOT / "services" / "inh-public-api-svc"
-
-
-def _load_repo_env() -> None:
-    """Load ``REPO_ROOT/.env`` into ``os.environ`` before any service import.
-
-    ``src.config.settings`` instantiates its ``Settings`` singleton at IMPORT
-    time (``settings = get_settings()``), so env vars must already be in
-    ``os.environ`` before that import happens. Mirrors
-    ``scripts/validate_env.py::_load_dotenv`` (same python-dotenv-first,
-    minimal-parser-fallback approach) so both operator scripts behave
-    identically when python-dotenv isn't installed in a given service venv.
-    """
-    import os
-
-    env_path = REPO_ROOT / ".env"
-    if not env_path.exists():
-        return
-    try:
-        from dotenv import dotenv_values  # type: ignore[import-not-found]
-
-        for key, value in dotenv_values(env_path).items():
-            if value is not None and key not in os.environ:
-                os.environ[key] = value
-    except ImportError:
-        for raw in env_path.read_text().splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key, value = key.strip(), value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            if key and key not in os.environ:
-                os.environ[key] = value
 
 
 async def _all_workspace_ids(database) -> list[str]:
@@ -145,7 +112,7 @@ def _print_backfill_signature_summary(all_orphaned: list) -> None:
 
 
 async def _main(args: argparse.Namespace) -> int:
-    _load_repo_env()
+    load_operator_env()
     sys.path.insert(0, str(PUBLIC_API_SVC))
 
     from src.services.database import close_database, get_database

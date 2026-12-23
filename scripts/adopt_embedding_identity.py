@@ -3,9 +3,10 @@
 identity (#408).
 
 Same command as ``python -m src.services.embedding_adoption`` inside the
-ingestion container, for deployments operated from a checkout. Needs Weaviate's
-HTTP address in ``WEAVIATE_URL`` and its gRPC port 50051 on the same host, so
-for Docker Compose use ``make adopt-embedding-identity`` instead.
+ingestion container (``make adopt-embedding-identity``), run from a checkout.
+Reads ``REPO_ROOT/.env`` and works against a local Compose stack as is. For any
+other Weaviate, export ``WEAVIATE_URL`` and, unless its gRPC port is 50051,
+``WEAVIATE_GRPC_PORT``.
 
 Dry run by default. Run from the repository root:
 
@@ -21,13 +22,12 @@ Exit code is 1 when any collection was refused, 0 otherwise.
 import sys
 from pathlib import Path
 
+from _operator_env import load_operator_env
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 if __name__ == "__main__":
-    from dotenv import load_dotenv
-
-    # Exported variables win over .env, as in the other operator scripts.
-    load_dotenv(REPO_ROOT / ".env")
+    load_operator_env()
     sys.path.insert(0, str(REPO_ROOT / "services" / "inh-ingestion-svc"))
 
     from src.services.embedding_adoption import main

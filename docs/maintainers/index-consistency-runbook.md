@@ -98,6 +98,15 @@ document first (idempotent — safe to re-run).
 Re-run step 1 afterward to confirm the document no longer appears in the
 report.
 
+### Running from the host
+
+The scripts read `.env` in the repository root. Its addresses name Compose
+services, which only containers can resolve, so the scripts switch them to the
+ports Compose publishes on `localhost` and print each switch. Exported
+variables win over `.env`. For a deployment other than the local Compose stack,
+export `DATABASE_URL`, `WEAVIATE_URL`, `WEAVIATE_API_KEY`,
+`EMBEDDING_SERVICE_URL` and, unless it is `50051`, `WEAVIATE_GRPC_PORT`.
+
 ## 3. Prevent recurrence
 
 There is no application-code prevention fix for a direct SQL write against

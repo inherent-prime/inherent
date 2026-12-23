@@ -27,6 +27,7 @@ class TestWeaviateService:
         settings = MagicMock(spec=Settings)
         settings.weaviate_url = "http://localhost:8080"
         settings.weaviate_api_key = None
+        settings.weaviate_grpc_port = 50051
         return settings
 
     @pytest.fixture

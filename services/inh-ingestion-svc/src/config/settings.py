@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     # Weaviate Configuration
     weaviate_url: str = Field(..., alias="WEAVIATE_URL")
     weaviate_api_key: str | None = Field(None, alias="WEAVIATE_API_KEY")
+    # On the same host as WEAVIATE_URL. Compose publishes it as 15051 on the host.
+    weaviate_grpc_port: int = Field(50051, ge=1, le=65535, alias="WEAVIATE_GRPC_PORT")
 
     # GCP Configuration (only needed when using GCS storage or Pub/Sub MQ)
     gcp_project_id: str = Field("", alias="GCP_PROJECT_ID")

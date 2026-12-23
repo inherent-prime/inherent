@@ -125,7 +125,7 @@ class WeaviateService:
                     http_port=port,
                     http_secure=use_https,
                     grpc_host=hostname,
-                    grpc_port=50051,
+                    grpc_port=self.settings.weaviate_grpc_port,
                     grpc_secure=use_https,
                     auth_credentials=Auth.api_key(self.settings.weaviate_api_key),
                 )
@@ -135,7 +135,7 @@ class WeaviateService:
                     http_port=port,
                     http_secure=use_https,
                     grpc_host=hostname,
-                    grpc_port=50051,
+                    grpc_port=self.settings.weaviate_grpc_port,
                     grpc_secure=use_https,
                 )
 

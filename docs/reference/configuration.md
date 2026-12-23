@@ -125,6 +125,7 @@ and binds all datastore ports to `127.0.0.1`.
 | `SERVICE_MODE` | `worker` | `worker`, `standalone`, or `migrate` (release init runs migrations) | no |
 | `DATABASE_URL` | **required** | PostgreSQL (read/write; migration target). Boot fails if unset | yes |
 | `WEAVIATE_URL` | **required** | Weaviate URL. Boot fails if unset | no |
+| `WEAVIATE_GRPC_PORT` | `50051` | Weaviate gRPC port, on the host of `WEAVIATE_URL`. Compose publishes it to the host as `15051`; the operator scripts in `scripts/` pick that up by themselves | no |
 | `WEAVIATE_API_KEY` | unset | Weaviate Bearer key | yes |
 | `MONGODB_URI` / `MONGODB_DB_NAME` | `mongodb://localhost:27017` / `main` | Mongo for audit-log writes | yes / no |
 | `WORKSPACE_OWNER_LOOKUP_ENABLED` | `true` | Store each document under the workspace owner's tenant, looked up from Mongo `workspaces.user_id` (prime#331). Set `false` only for a deployment that runs without Mongo; then the event's `user_id` is the tenant |
