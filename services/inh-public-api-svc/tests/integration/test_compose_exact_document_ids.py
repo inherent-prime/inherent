@@ -130,6 +130,20 @@ async def test_delete_spans_full_sized_pages(service, workspace):
     assert await _counts(service, workspace) == Counter({"conv-ws-chat-2": 3})
 
 
+async def test_missing_tenant_is_already_clean_but_an_inactive_one_is_not(service, workspace):
+    assert await service.delete_document_vectors(workspace, "never-uploaded", DOC) == 0
+    assert not await _has_vectors(
+        service, workspace_id=workspace, user_id="never-uploaded", document_id=DOC
+    )
+
+    await _store(service, workspace, DOC, 1)
+    name = _get_workspace_collection_name(workspace)
+    tenant = [{"name": _get_user_tenant_name(USER), "activityStatus": "COLD"}]
+    (await service._client.put(f"/v1/schema/{name}/tenants", json=tenant)).raise_for_status()
+    with pytest.raises(RuntimeError, match="not active"):
+        await service.delete_document_vectors(workspace, USER, DOC)
+
+
 async def test_never_ingested_workspace_is_already_clean(service, workspace):
     assert await service.delete_document_vectors("never-ingested", USER, DOC) == 0
 

@@ -592,6 +592,17 @@ class TestDeleteDocumentVectors:
         assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 0
         client.request.assert_not_awaited()
 
+    async def test_missing_uploader_tenant_is_already_clean(self):
+        """Raising here answered 503 on every retry: the document was undeletable."""
+        from src.services.search import _get_user_tenant_name
+
+        tenant = _get_user_tenant_name("test-user-id")
+        message = f'explorer: list class: search: tenant not found: "{tenant}"'
+        service, client = self._service([_lookup([], errors=[{"message": message}])], [])
+
+        assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 0
+        client.request.assert_not_awaited()
+
     async def test_weaviate_without_any_collection_is_already_clean(self):
         text = '{"error":[{"message":"no graphql provider present, this is most likely ..."}]}'
         service, client = self._service([Response(422, text=text)], [])
@@ -604,6 +615,8 @@ class TestDeleteDocumentVectors:
         [
             Response(500, text="internal error"),
             Response(200, json={"errors": [{"message": "shard is read-only"}]}),
+            Response(200, json={"errors": [{"message": 'tenant not active: "User_X"'}]}),
+            Response(200, json={"errors": [{"message": 'tenant not found: "User_OTHER"'}]}),
             Response(200, json={"data": {"Get": {}}}),
         ],
     )

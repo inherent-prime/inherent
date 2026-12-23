@@ -274,8 +274,8 @@ class SearchService:
         ``user_id`` must be the STORED document's uploader (vectors live in
         that user's tenant), not necessarily the caller.
 
-        Returns the number of objects deleted. A collection that was never
-        created (workspace with nothing ingested) counts as already clean (0).
+        Returns the number of objects deleted. A collection or tenant that was
+        never created (nothing ingested) counts as already clean (0).
         Any other Weaviate failure raises so the caller aborts BEFORE deleting
         the database row — orphaned vectors must not survive a "deleted"
         document.
@@ -303,7 +303,8 @@ class SearchService:
         offset: Weaviate rejects offsets past QUERY_MAXIMUM_RESULTS, and the
         caller may delete a page before asking for the next one.
 
-        A missing collection yields nothing; any other failure raises.
+        A missing collection or tenant yields nothing (nothing was ever stored
+        there); any other failure raises.
         """
         collection_name = _get_workspace_collection_name(workspace_id)
         tenant_name = _get_user_tenant_name(user_id)
@@ -340,7 +341,10 @@ class SearchService:
             data = response.json()
             if data.get("errors"):
                 message = data["errors"][0].get("message", "unknown")
-                if self._is_missing_collection(message, collection_name):
+                if (
+                    self._is_missing_collection(message, collection_name)
+                    or f'tenant not found: "{tenant_name}"' in message
+                ):
                     return
                 raise RuntimeError(f"Weaviate lookup failed for {document_id}: {message}")
 

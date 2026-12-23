@@ -98,12 +98,8 @@ async def _has_vectors(
     a similar id never hide an orphan. A collection or tenant that was never
     created reads as zero vectors rather than raising.
     """
-    try:
-        async for _ in search_service.iter_document_object_ids(workspace_id, user_id, document_id):
-            return True
-    except RuntimeError as exc:
-        if "tenant not found" not in str(exc):
-            raise
+    async for _ in search_service.iter_document_object_ids(workspace_id, user_id, document_id):
+        return True
     return False
 
 

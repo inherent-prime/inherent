@@ -35,6 +35,7 @@ from weaviate.classes.config import Configure, DataType, Property, Tokenization
 from weaviate.classes.init import Auth
 from weaviate.classes.query import Filter, MetadataQuery, Sort
 from weaviate.classes.tenants import Tenant, TenantActivityStatus
+from weaviate.exceptions import WeaviateQueryError
 
 from src.config.settings import Settings
 from src.models.document import DocumentChunk
@@ -1254,9 +1255,15 @@ class WeaviateService:
 
             # Off the event loop: a large document takes seconds, and other
             # activities must keep heartbeating meanwhile.
-            deleted_count = await asyncio.to_thread(
-                self._delete_document_objects, tenant_collection, document_id
-            )
+            try:
+                deleted_count = await asyncio.to_thread(
+                    self._delete_document_objects, tenant_collection, document_id
+                )
+            except WeaviateQueryError as e:
+                # The tenant was never created, so nothing was ever stored.
+                if f'tenant not found: "{tenant_name}"' not in str(e):
+                    raise
+                deleted_count = 0
             logger.info(
                 "Deleted chunks from tenant",
                 document_id=document_id,

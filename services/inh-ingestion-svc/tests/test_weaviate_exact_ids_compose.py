@@ -95,6 +95,11 @@ async def test_delete_and_lookup_touch_only_the_exact_document(
     assert await service.delete_document_chunks_graceful(workspace, DOC, USER) == (True, 0)
 
 
+async def test_missing_tenant_has_nothing_to_delete(service, workspace) -> None:
+    result = await service.delete_document_chunks_graceful(workspace, DOC, "never-uploaded")
+    assert result == (True, 0)
+
+
 async def test_delete_removes_more_than_one_weaviate_batch(service, workspace) -> None:
     """Weaviate deletes at most 10000 objects per call; the old code stopped there."""
     _store(service, workspace, DOC, 10_500)

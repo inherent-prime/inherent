@@ -13,10 +13,11 @@ from unittest.mock import MagicMock
 
 import pytest
 from weaviate.classes.config import DataType, Tokenization
+from weaviate.exceptions import WeaviateQueryError
 
 from src.config.settings import Settings
 from src.services import weaviate as weaviate_module
-from src.services.weaviate import WeaviateService
+from src.services.weaviate import WeaviateService, get_user_tenant_name
 
 DOC = "conv-ws-chat"
 OTHER = "conv-ws-chat-2"
@@ -139,6 +140,23 @@ async def test_unconfirmed_delete_raises(results) -> None:
     tenant.data.delete_many.side_effect = results
 
     with pytest.raises(RuntimeError):
+        await _delete(tenant)
+
+
+async def test_missing_tenant_has_nothing_to_delete() -> None:
+    tenant = MagicMock()
+    name = get_user_tenant_name("user")
+    tenant.query.fetch_objects.side_effect = WeaviateQueryError(
+        f'search: tenant not found: "{name}"', "GRPC search"
+    )
+    assert await _delete(tenant) == 0
+
+
+@pytest.mark.parametrize("message", ['tenant not active: "User_X"', "shard is read-only"])
+async def test_other_lookup_errors_still_raise(message) -> None:
+    tenant = MagicMock()
+    tenant.query.fetch_objects.side_effect = WeaviateQueryError(message, "GRPC search")
+    with pytest.raises(WeaviateQueryError):
         await _delete(tenant)
 
 
