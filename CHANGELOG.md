@@ -46,7 +46,7 @@ All notable changes to Inherent are documented here. The format follows
 ### Changed
 
 - **Audio uploads have their own 50 MiB cap.** mp3, wav and m4a set `max_size_bytes` (`AUDIO_MAX_SIZE_BYTES` in `inh-contracts`) instead of inheriting the global cap, so raising the global cap no longer admits longer recordings. The effective limit is unchanged; `docs/reference/file-types.md` ("Size limits") lists what 50 MiB holds per encoding. (#431)
-- **Releases are verified after publishing.** The GitHub Release goes public only after the published images were pulled, booted with `docker-compose.release.yml` and smoke-tested, and a daily check confirms that tag, changelog, Release, images and the list of new migrations agree. `make release-check` now fails without a migrated PostgreSQL instead of passing with hundreds of skipped tests. (#375)
+- **Releases are verified after publishing.** The GitHub Release goes public only after the published images were pulled, booted with `docker-compose.release.yml` and smoke-tested, and a daily check confirms that tag, changelog, Release, images and the list of new migrations agree. `make release-check` now fails without a migrated PostgreSQL instead of passing with hundreds of skipped tests. (#460, #375)
 - `inherent up` streams Compose download and startup progress to stderr during detached startup; the readiness banner stays on stdout, and the Compose output no longer echoes the API key. (#426)
 
 ### Fixed
@@ -62,7 +62,7 @@ All notable changes to Inherent are documented here. The format follows
 - **Ingestion business metrics now increment.** `ingestion_workflow_runs_total`, `ingestion_workflow_duration_seconds`, `ingestion_chunks_created_total` and `ingestion_documents_processed_total` are recorded by the completion activity in the worker process (#411).
 - **Search `include_context` `total_tokens` is no longer always 0.** Matched chunks are estimated from content (same formula as ingestion), since `token_count` is not a Weaviate property. (#410)
 - `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is versioned in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
-- **A release can no longer report the wrong version.** `inh-ingestion-svc`, `inh-public-api-svc` and the CLI are now `0.9.0`, matching the released images, so `/health/ready`, `whoami` and the ingestion `/health` report the engine that runs. Publishing refuses a tag that does not match the package versions, their `uv.lock` files and the newest changelog release. The already published `0.9.0` images still report `0.6.0`; the next release fixes them. (#410)
+- **A release can no longer report the wrong version.** `inh-ingestion-svc`, `inh-public-api-svc` and the CLI are now `0.9.0`, matching the released images, so `/health/ready`, `whoami` and the ingestion `/health` report the engine that runs. Publishing refuses a tag that does not match the package versions, their `uv.lock` files and the newest changelog release. The already published `0.9.0` images still report `0.6.0`; the next release fixes them. (#460, #410)
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 
 ### Removed
