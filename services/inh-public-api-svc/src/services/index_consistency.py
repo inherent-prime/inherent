@@ -33,12 +33,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from src.services.lineage import build_lineage
-from src.services.search import (
-    SearchService,
-    _get_user_tenant_name,
-    _get_workspace_collection_name,
-    _require_safe_name,
-)
+from src.services.search import SearchService
 from src.utils import get_logger
 
 if TYPE_CHECKING:
@@ -99,67 +94,17 @@ async def _has_vectors(
 ) -> bool:
     """Return True iff at least one Weaviate object exists for ``document_id``.
 
-    Reuses the exact collection/tenant naming and safe-name guard SearchService
-    itself uses for a real query (single source of truth, no drift risk), and
-    tolerates the same "nothing indexed yet" states
-    (``SearchService._is_missing_collection`` / "tenant not found") search
-    already treats as empty — a workspace/tenant that was never created reads
-    as zero vectors rather than raising.
+    Compares the full document id (#223), so vectors of another document with
+    a similar id never hide an orphan. A collection or tenant that was never
+    created reads as zero vectors rather than raising.
     """
-    collection_name = _get_workspace_collection_name(workspace_id)
-    tenant_name = _get_user_tenant_name(user_id)
-    _require_safe_name(collection_name, "collection")
-    _require_safe_name(tenant_name, "tenant")
-
-    # document_id is a UUID-like opaque string in this codebase (never
-    # user-authored free text), but escape defensively the same way
-    # SearchService._build_graphql escapes the query string, since this
-    # value is interpolated into a GraphQL literal below.
-    escaped_id = document_id.replace("\\", "\\\\").replace('"', '\\"')
-    graphql_query = f"""
-    {{
-        Aggregate {{
-            {collection_name}(
-                tenant: "{tenant_name}"
-                where: {{
-                    path: ["document_id"]
-                    operator: Equal
-                    valueText: "{escaped_id}"
-                }}
-            ) {{
-                meta {{ count }}
-            }}
-        }}
-    }}
-    """
-
-    client = await search_service._get_client()
-    response = await client.post("/v1/graphql", json={"query": graphql_query})
-
-    if response.status_code != 200:
-        body = response.text
-        # Same "no collection ingested yet for this workspace" tolerance as
-        # SearchService.delete_document_vectors — nothing to find means zero
-        # vectors, not an error.
-        if collection_name in body and "could not find class" in body.lower():
-            return False
-        response.raise_for_status()
-
-    data = response.json()
-    if data.get("errors"):
-        message = data["errors"][0].get("message", "unknown")
-        if (
-            SearchService._is_missing_collection(message, collection_name)
-            or "tenant not found" in message
-        ):
-            return False
-        raise RuntimeError(f"Weaviate Aggregate query failed for {document_id}: {message}")
-
-    aggregate = data.get("data", {}).get("Aggregate", {}).get(collection_name) or []
-    if not aggregate:
-        return False
-    count = aggregate[0].get("meta", {}).get("count", 0) or 0
-    return count > 0
+    try:
+        async for _ in search_service.iter_document_object_ids(workspace_id, user_id, document_id):
+            return True
+    except RuntimeError as exc:
+        if "tenant not found" not in str(exc):
+            raise
+    return False
 
 
 async def check_workspace_index_consistency(

@@ -10,6 +10,31 @@ this file — read the matching entry before touching the related area. Add an
 entry when a shipped defect teaches something a rule alone can't carry: one
 entry per root cause, newest first.
 
+## #223 — A Weaviate filter on an id is a word match, not an equality check (2026-12-24)
+
+**What happened.** Identifier properties were created with Weaviate's default
+`word` tokenization. `Equal "conv-ws-chat"` therefore matched every id that
+contains the words `conv`, `ws` and `chat`, in any order or case. Deletes used
+that filter directly, so deleting one conversation removed the vectors of
+others. `NotEqual` has the mirror problem: it also hides those documents.
+
+**Rules.**
+
+- Tokenization is fixed when a property is created. Collections created before
+  #223 keep `word` until they are reindexed, so never trust a server-side
+  filter on an identifier: compare the full string on the returned rows.
+- Delete by object id, after that comparison. Use
+  `WeaviateService._delete_document_objects` (ingestion) or
+  `SearchService.iter_document_object_ids` (public API).
+- Create every new identifier property with `Tokenization.FIELD`;
+  `tests/test_weaviate_exact_ids.py` pins the list.
+- Page by object id (`_id` greater than the last one), not by offset: Weaviate
+  rejects `offset + limit` above 10,000 and deletes at most 10,000 per call.
+
+**Live proof.** `test_weaviate_exact_ids_compose.py` (ingestion) and
+`test_compose_exact_document_ids.py` (public API) run against a real Weaviate,
+with both the old and the new schema.
+
 ## #298 — A budget cap sized for "hang" and a budget cap sized for "large but healthy" are different numbers (2026-08-30)
 
 **What happened.** #239 (closing #228's scaling gap) made `store_in_weaviate`'s

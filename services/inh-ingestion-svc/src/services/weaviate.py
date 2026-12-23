@@ -9,6 +9,7 @@ Multi-tenancy Design:
 import asyncio
 import hashlib
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -30,9 +31,9 @@ from inh_contracts.naming import (
     get_workspace_collection_name,
 )
 from temporalio import activity
-from weaviate.classes.config import Configure, DataType, Property
+from weaviate.classes.config import Configure, DataType, Property, Tokenization
 from weaviate.classes.init import Auth
-from weaviate.classes.query import Filter, MetadataQuery
+from weaviate.classes.query import Filter, MetadataQuery, Sort
 from weaviate.classes.tenants import Tenant, TenantActivityStatus
 
 from src.config.settings import Settings
@@ -50,6 +51,11 @@ logger = structlog.get_logger(__name__)
 
 # Legacy collection name (kept for backward compatibility)
 DOCUMENT_CHUNKS_COLLECTION = "DocumentChunk"
+
+# Objects read or deleted per request when walking one document's chunks.
+# Under Weaviate's default QUERY_MAXIMUM_RESULTS (10000). Smaller pages are
+# slower for large documents: Weaviate sorts every remaining match per page.
+_ID_PAGE_SIZE = 5000
 
 
 def _heartbeat_embed_progress(completed_batches: int, total_batches: int) -> None:
@@ -275,11 +281,19 @@ class WeaviateService:
             )
 
     def _get_chunk_properties(self) -> list[Property]:
-        """Get the standard properties for chunk collections."""
+        """Get the standard properties for chunk collections.
+
+        Identifier properties use FIELD tokenization (#223): the whole value is
+        one token, so a filter on them is exact. Weaviate's default (WORD)
+        splits "conv-ws-chat" into words, and a filter for it then also matches
+        "conv-ws-chat-2". Tokenization cannot change on an existing property,
+        so older collections keep WORD; code that filters on an identifier must
+        still compare the full string (see ``_iter_document_objects``).
+        """
         return [
-            Property(name="document_id", data_type=DataType.TEXT),
-            Property(name="workspace_id", data_type=DataType.TEXT),
-            Property(name="user_id", data_type=DataType.TEXT),
+            Property(name="document_id", data_type=DataType.TEXT, tokenization=Tokenization.FIELD),
+            Property(name="workspace_id", data_type=DataType.TEXT, tokenization=Tokenization.FIELD),
+            Property(name="user_id", data_type=DataType.TEXT, tokenization=Tokenization.FIELD),
             Property(name="content", data_type=DataType.TEXT),
             Property(name="chunk_index", data_type=DataType.INT),
             Property(name="start_char", data_type=DataType.INT),
@@ -288,7 +302,7 @@ class WeaviateService:
             Property(name="content_type", data_type=DataType.TEXT),
             Property(name="created_at", data_type=DataType.DATE),
             # Provenance (#41): auditable evidence trail for returned chunks.
-            Property(name="content_hash", data_type=DataType.TEXT),
+            Property(name="content_hash", data_type=DataType.TEXT, tokenization=Tokenization.FIELD),
             Property(name="source_uri", data_type=DataType.TEXT),
             # Source link (inherent#391): the connector's link back to the
             # ORIGINAL file in its source system (e.g. a Drive webViewLink).
@@ -343,7 +357,12 @@ class WeaviateService:
             # above. Absent (never set) on an ordinary document chunk -- only
             # chunk_conversation's staged chunks carry these keys.
             Property(name="turn_index", data_type=DataType.INT),
-            Property(name="turn_id", data_type=DataType.TEXT, index_searchable=False),
+            Property(
+                name="turn_id",
+                data_type=DataType.TEXT,
+                index_searchable=False,
+                tokenization=Tokenization.FIELD,
+            ),
             Property(name="role", data_type=DataType.TEXT, index_searchable=False),
             Property(name="turn_ts", data_type=DataType.TEXT, index_searchable=False),
             Property(name="client", data_type=DataType.TEXT, index_searchable=False),
@@ -694,6 +713,61 @@ class WeaviateService:
             uuid.NAMESPACE_DNS, f"{workspace_id}:{user_id}:{document_id}:{chunk_index}"
         )
 
+    @staticmethod
+    def _iter_document_objects(
+        collection: Any, document_id: str, return_properties: list[str] | None = None
+    ) -> Iterator[list[Any]]:
+        """Yield pages of the objects whose document_id is EXACTLY ``document_id``.
+
+        In collections created before #223 the filter compares words, not the
+        whole string, so Weaviate also returns other documents' objects. Those
+        are dropped here. Pages follow the object id instead of an offset:
+        Weaviate rejects offsets past QUERY_MAXIMUM_RESULTS, and callers may
+        delete a page before asking for the next one.
+        """
+        by_document = Filter.by_property("document_id").equal(document_id)
+        filters: Any = by_document
+        while True:
+            objects = collection.query.fetch_objects(
+                filters=filters,
+                limit=_ID_PAGE_SIZE,
+                sort=Sort.by_id(),
+                return_properties=return_properties,
+            ).objects
+            exact = [o for o in objects if o.properties.get("document_id") == document_id]
+            if exact:
+                yield exact
+            if len(objects) < _ID_PAGE_SIZE:
+                return
+            filters = by_document & Filter.by_property("_id").greater_than(str(objects[-1].uuid))
+
+    def _delete_document_objects(self, collection: Any, document_id: str) -> int:
+        """Delete exactly one document's objects, by object id (#223).
+
+        Raises when Weaviate does not confirm every delete, so a partial
+        delete is never reported as success (same rule as the public API, #413).
+        """
+        deleted = 0
+        for page in self._iter_document_objects(collection, document_id, ["document_id"]):
+            by_id = Filter.by_id().contains_any([str(o.uuid) for o in page])
+            remaining: int | None = None
+            while True:
+                result = collection.data.delete_many(where=by_id)
+                pending = result.matches - result.successful
+                deleted += result.successful
+                if result.failed:
+                    raise RuntimeError(
+                        f"Weaviate failed to delete {result.failed} objects of "
+                        f"document {document_id}"
+                    )
+                if pending <= 0:
+                    break
+                # Weaviate caps one batch delete; repeat while it makes progress.
+                if not result.successful or (remaining is not None and pending >= remaining):
+                    raise RuntimeError(f"Weaviate delete made no progress for {document_id}")
+                remaining = pending
+        return deleted
+
     async def find_similar_chunks(
         self,
         *,
@@ -721,7 +795,11 @@ class WeaviateService:
         detection would need to iterate every tenant in the workspace and
         was judged out of proportion for this first cut; see #394's design
         notes. ``exclude_document_id`` keeps a chunk from ever matching
-        itself or another chunk of the SAME document/version.
+        itself or another chunk of the SAME document/version. It is compared
+        here, on the full string: in collections created before #223 a
+        server-side NotEqual also hides other documents whose id shares words
+        with it. That filter is only the fallback for when this document's own
+        chunks fill the first page.
 
         Best-effort by contract of the caller (``reuse_detection.py``): this
         method itself lets a Weaviate error propagate so the caller's own
@@ -735,17 +813,38 @@ class WeaviateService:
         collection = self.client.collections.get(collection_name)
         tenant_collection = collection.with_tenant(tenant_name)
 
-        response = tenant_collection.query.near_object(
-            near_object=chunk_uuid,
-            certainty=certainty_threshold,
-            limit=top_k,
-            filters=Filter.by_property("document_id").not_equal(exclude_document_id),
-            return_metadata=MetadataQuery(certainty=True),
-            return_properties=["document_id", "chunk_index", "content"],
-        )
+        def neighbours(limit: int, filters: Any = None) -> list[Any]:
+            return list(
+                tenant_collection.query.near_object(
+                    near_object=chunk_uuid,
+                    certainty=certainty_threshold,
+                    limit=limit,
+                    filters=filters,
+                    return_metadata=MetadataQuery(certainty=True),
+                    return_properties=["document_id", "chunk_index", "content"],
+                ).objects
+            )
+
+        def is_foreign(obj: Any) -> bool:
+            return bool(obj.properties.get("document_id") != exclude_document_id)
+
+        page_size = top_k * 4
+        nearest = neighbours(page_size)
+        found = [o for o in nearest if is_foreign(o)]
+        if len(found) < top_k and len(nearest) == page_size:
+            seen = {o.uuid for o in found}
+            # Everything on the first page is nearer than what it cut off, so
+            # appending keeps the nearest-first order.
+            found += [
+                o
+                for o in neighbours(
+                    top_k, Filter.by_property("document_id").not_equal(exclude_document_id)
+                )
+                if o.uuid not in seen and is_foreign(o)
+            ]
 
         candidates: list[dict[str, Any]] = []
-        for obj in response.objects:
+        for obj in found[:top_k]:
             certainty = obj.metadata.certainty if obj.metadata is not None else None
             candidates.append(
                 {
@@ -1101,11 +1200,11 @@ class WeaviateService:
             collection = self.client.collections.get(collection_name)
             tenant_collection = collection.with_tenant(tenant_name)
 
-            result = tenant_collection.data.delete_many(
-                where=Filter.by_property("document_id").equal(document_id)
+            # Off the event loop: a large document takes seconds, and other
+            # activities must keep heartbeating meanwhile.
+            deleted_count = await asyncio.to_thread(
+                self._delete_document_objects, tenant_collection, document_id
             )
-
-            deleted_count = result.successful if hasattr(result, "successful") else 0
             logger.info(
                 "Deleted chunks from tenant",
                 document_id=document_id,
@@ -1251,18 +1350,11 @@ class WeaviateService:
             collection = self.client.collections.get(collection_name)
             tenant_collection = collection.with_tenant(tenant_name)
 
-            results = tenant_collection.query.fetch_objects(
-                filters=Filter.by_property("document_id").equal(document_id),
-                limit=10000,  # High limit to get all chunks
-            )
-
-            chunks = []
-            for obj in results.objects:
-                chunk_data = {
-                    "uuid": str(obj.uuid),
-                    **obj.properties,
-                }
-                chunks.append(chunk_data)
+            chunks = [
+                {"uuid": str(obj.uuid), **obj.properties}
+                for page in self._iter_document_objects(tenant_collection, document_id)
+                for obj in page
+            ]
 
             # Sort by chunk_index
             chunks.sort(key=lambda x: int(x.get("chunk_index", 0)))  # type: ignore[arg-type]
@@ -1317,11 +1409,7 @@ class WeaviateService:
         collection = self.client.collections.get(DOCUMENT_CHUNKS_COLLECTION)
 
         try:
-            result = collection.data.delete_many(
-                where=Filter.by_property("document_id").equal(document_id)
-            )
-
-            deleted_count = result.successful if hasattr(result, "successful") else 0
+            deleted_count = self._delete_document_objects(collection, document_id)
             logger.info(
                 "Deleted chunks from legacy collection",
                 document_id=document_id,
@@ -1392,23 +1480,31 @@ class WeaviateService:
         try:
             filters = Filter.by_property("workspace_id").equal(workspace_id)
 
-            results = collection.query.bm25(
-                query=query,
-                limit=limit,
-                filters=filters,
-                return_metadata=MetadataQuery(score=True),
-            )
-
-            chunks = []
-            for obj in results.objects:
-                chunk_data = {
-                    "uuid": str(obj.uuid),
-                    "score": obj.metadata.score if obj.metadata else None,
-                    **obj.properties,
-                }
-                chunks.append(chunk_data)
-
-            return chunks
+            chunks: list[dict[str, Any]] = []
+            offset = 0
+            while True:
+                objects = collection.query.bm25(
+                    query=query,
+                    limit=limit,
+                    offset=offset,
+                    filters=filters,
+                    return_metadata=MetadataQuery(score=True),
+                ).objects
+                for obj in objects:
+                    # The filter matches words, so "ws-1" also returns "ws-1-b".
+                    # Never hand back another workspace's chunk (#223).
+                    if obj.properties.get("workspace_id") != workspace_id:
+                        continue
+                    chunks.append(
+                        {
+                            "uuid": str(obj.uuid),
+                            "score": obj.metadata.score if obj.metadata else None,
+                            **obj.properties,
+                        }
+                    )
+                if len(chunks) >= limit or len(objects) < limit:
+                    return chunks[:limit]
+                offset += limit
 
         except Exception as e:
             logger.error("Search failed", query=query, error=str(e))

@@ -140,10 +140,11 @@ async def test_find_similar_chunks_maps_weaviate_response():
             "content": "reused text",
         }
     ]
-    # certainty/limit are pushed server-side, not filtered client-side.
+    # certainty is pushed server-side; the page leaves room for own chunks.
+    mock_tenant_collection.query.near_object.assert_called_once()
     _, kwargs = mock_tenant_collection.query.near_object.call_args
     assert kwargs["certainty"] == 0.92
-    assert kwargs["limit"] == 5
+    assert kwargs["limit"] == 20
 
 
 @pytest.mark.asyncio

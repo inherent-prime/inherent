@@ -1,5 +1,6 @@
 """Tests for Weaviate service."""
 
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -103,9 +104,12 @@ class TestWeaviateService:
         weaviate_service.client.collections.get.return_value = mock_collection
         mock_collection.with_tenant.return_value = mock_tenant_collection
 
-        mock_result = MagicMock()
-        mock_result.successful = 5
-        mock_tenant_collection.data.delete_many.return_value = mock_result
+        mock_tenant_collection.query.fetch_objects.return_value.objects = [
+            MagicMock(uuid=uuid.uuid4(), properties={"document_id": document_id}) for i in range(5)
+        ]
+        mock_tenant_collection.data.delete_many.return_value = MagicMock(
+            matches=5, successful=5, failed=0
+        )
 
         count = await weaviate_service.delete_document_chunks_with_tenant(
             document_id, workspace_id, user_id
@@ -158,7 +162,7 @@ class TestWeaviateService:
 
         mock_obj = MagicMock()
         mock_obj.uuid = "uuid1"
-        mock_obj.properties = {"chunk_index": 0}
+        mock_obj.properties = {"document_id": document_id, "chunk_index": 0}
 
         mock_results = MagicMock()
         mock_results.objects = [mock_obj]
