@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -92,6 +93,19 @@ async def _fail(
             "error_type": "storage_failed",
             **overrides,
         }
+    )
+
+
+async def _record_without_document(db: DatabaseService, document_id: str) -> int:
+    """Record a failure of a run whose document row was never created."""
+    return await db.add_dead_letter_job(
+        document_id=document_id,
+        workspace_id=WS,
+        user_id="test_user",
+        workflow_run_id="run-1",
+        original_message=_message(document_id),
+        error_message="boom",
+        error_type="fetch_failed",
     )
 
 
@@ -263,6 +277,16 @@ class TestReplayStatus:
         assert "expired" in resp.json()["detail"]
         api.trigger.trigger_workflow_async.assert_not_awaited()
 
+    async def test_job_whose_document_was_never_created_can_be_retried(self, api, db_service):
+        doc = _doc_id()
+        job = await _record_without_document(db_service, doc)
+
+        assert self._retry(api, job).status_code == 200
+        api.trigger.trigger_workflow_async.assert_awaited_once_with(
+            _message(doc), supersede_running=False
+        )
+        assert (await _job(db_service, job))["status"] == "retrying"
+
     async def test_collision_never_reopens_a_row_resolved_meanwhile(self, api, db_service):
         doc = _doc_id()
         job = await _fail(db_service, doc)
@@ -360,26 +384,47 @@ class TestReconcile:
         await db_service.reconcile_dead_letter_jobs(doc)
         assert (await _job(db_service, job))["status"] == "pending"
 
-    async def test_deleted_document_expires_but_poison_and_conversation_stay(self, db_service):
+    async def test_deleted_document_expires_but_conversation_stays(self, db_service):
         doc = _doc_id()
         job = await _fail(db_service, doc)
         await db_service.delete_document(doc, WS)
-        poison = await _fail(db_service, _doc_id(), None, original_message={})
-        conversation = await db_service.add_dead_letter_job(
-            document_id=_doc_id(),
-            workspace_id=WS,
-            user_id="test_user",
-            workflow_run_id="run-c",
+        conversation_doc = _doc_id()
+        conversation = await _fail(
+            db_service,
+            conversation_doc,
             original_message={"turn_ids": ["t1"]},
-            error_message="boom",
             error_type="conversation_flush_store_failed",
         )
+        await db_service.delete_document(conversation_doc, WS)
 
         await db_service.reconcile_dead_letter_jobs()
 
         assert (await _job(db_service, job))["status"] == "expired"
-        assert (await _job(db_service, poison))["status"] == "pending"
         assert (await _job(db_service, conversation))["status"] == "pending"
+
+    async def test_document_that_was_never_created_stays_pending(self, db_service):
+        """The row is also missing after a database outage at the start of a run."""
+        never_created = await _record_without_document(db_service, _doc_id())
+
+        await db_service.reconcile_dead_letter_jobs()
+
+        assert (await _job(db_service, never_created))["status"] == "pending"
+
+    async def test_row_from_an_older_version_is_not_expired(self, db_service):
+        doc = _doc_id()
+        job = await _fail(db_service, doc)
+        with db_service.get_session() as session:  # older versions recorded no proof
+            session.execute(
+                text(
+                    "UPDATE dead_letter_jobs SET original_message = CAST(:m AS jsonb) WHERE id = :i"
+                ),
+                {"m": json.dumps(_message(doc)), "i": job},
+            )
+        await db_service.delete_document(doc, WS)
+
+        await db_service.reconcile_dead_letter_jobs()
+
+        assert (await _job(db_service, job))["status"] == "pending"
 
     async def test_abandoned_rows_and_single_open_failures_are_untouched(self, db_service):
         abandoned = await _fail(db_service, _doc_id())

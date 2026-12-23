@@ -23,11 +23,14 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    case,
     create_engine,
+    exists,
     func,
     select,
     text,
 )
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import sessionmaker
@@ -126,6 +129,12 @@ class DatabaseService:
     # error_type prefix of rows written by ConversationMemoryWorkflow. They hold
     # a batch of turns, not an upload event, so they cannot be replayed (#370).
     CONVERSATION_ERROR_TYPE_PREFIX = "conversation_flush_"
+
+    # Key added to a dead-letter row's original_message when the document row
+    # existed as the failure was recorded. Only with this proof does a missing
+    # document row mean "deleted": the row is also missing when it was never
+    # created, e.g. after a database outage at the start of the run (#370).
+    DOCUMENT_EXISTED_KEY = "_document_existed"
 
     def __init__(self, settings: Settings):
         """Initialize database service."""
@@ -2595,6 +2604,7 @@ class DatabaseService:
         # A failed retry is a new run, so it gets a new row. Carry the count over,
         # or a document that fails every retry always reads retry_count=0 (#370).
         retry_count: Any = 0
+        payload: Any = original_message
         if not error_type.startswith(self.CONVERSATION_ERROR_TYPE_PREFIX):
             previous = self.dead_letter_jobs.alias("previous")
             retry_count = (
@@ -2605,6 +2615,17 @@ class DatabaseService:
                     previous.c.status == "retrying",
                 )
                 .scalar_subquery()
+            )
+            # Checked inside the INSERT, so the row and the proof are written together.
+            document_existed = exists().where(
+                self.processed_documents.c.document_id == document_id,
+                self.processed_documents.c.workspace_id == workspace_id,
+            )
+            payload = sql_cast(original_message, JSONB).op("||")(
+                case(
+                    (document_existed, sql_cast({self.DOCUMENT_EXISTED_KEY: True}, JSONB)),
+                    else_=sql_cast({}, JSONB),
+                )
             )
 
         with self.get_session() as session:
@@ -2624,7 +2645,7 @@ class DatabaseService:
                     workspace_id=workspace_id,
                     user_id=user_id,
                     workflow_run_id=workflow_run_id,
-                    original_message=original_message,
+                    original_message=payload,
                     error_message=error_message,
                     error_type=error_type,
                     dedup_key=dedup_key,
@@ -2863,9 +2884,10 @@ class DatabaseService:
           best-effort resolve did not land. Proof is the stats ledger, written
           only after both stores succeeded; ``status='processed'`` is not
           enough, because it is set before the vectors are written.
-        * ``expired``: the document row is gone, so the document was deleted.
-          Rows without a run id are left alone: such a message was rejected
-          before any document row was created for it.
+        * ``expired``: the document row existed when the failure was recorded
+          (``DOCUMENT_EXISTED_KEY``) and is gone now, so the document was deleted.
+          Without that proof the row stays open and retriable: the document row
+          may never have been created. Rows from older versions have no proof.
         * ``superseded``: a newer unresolved row exists for the same document.
           That one carries the current failure and payload.
 
@@ -2890,7 +2912,8 @@ class DatabaseService:
                     WITH candidates AS (
                         SELECT d.id,
                             CASE
-                                WHEN p.id IS NULL AND d.workflow_run_id IS NOT NULL
+                                WHEN p.id IS NULL
+                                    AND d.original_message->:existed_key IS NOT NULL
                                     THEN 'expired'
                                 WHEN p.status = 'processed'
                                     AND p.workspace_id = d.workspace_id
@@ -2929,6 +2952,7 @@ class DatabaseService:
                 {
                     "document_id": document_id,
                     "conversation": self.CONVERSATION_ERROR_TYPE_PREFIX,
+                    "existed_key": self.DOCUMENT_EXISTED_KEY,
                 },
             ).fetchall()
 

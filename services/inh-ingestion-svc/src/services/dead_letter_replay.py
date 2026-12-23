@@ -70,7 +70,7 @@ async def replay_dead_letter_job(
     if reason := _not_replayable_reason(job):
         return outcome("skipped", reason=reason)
 
-    # Close the row first if the document was deleted, repaired or has a newer
+    # Close the row first if the document is known to be deleted, repaired or has a newer
     # failure: replaying would bring back deleted or outdated content. The claim
     # below then refuses it, because the status is no longer the one we read.
     await db_svc.reconcile_dead_letter_jobs(document_id=document_id)
@@ -79,12 +79,16 @@ async def replay_dead_letter_job(
         now_status = current.get("status") if current else "deleted"
         return outcome("skipped", reason=f"status is now '{now_status}'")
 
+    # Our own marker, not part of the upload event.
+    message = {
+        k: v
+        for k, v in job["original_message"].items()
+        if k != DatabaseService.DOCUMENT_EXISTED_KEY
+    }
     try:
         # supersede_running=False (#110 blocker 3): the payload may be stale, so
         # it must never terminate a healthy newer run of the same document.
-        workflow_id = await trigger.trigger_workflow_async(
-            job["original_message"], supersede_running=False
-        )
+        workflow_id = await trigger.trigger_workflow_async(message, supersede_running=False)
     except Exception as e:
         in_flight = isinstance(e, WorkflowAlreadyStartedError)
         # A row that was already 'retrying' stays so while a run is open.

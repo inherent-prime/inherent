@@ -1016,7 +1016,8 @@ document is processed again) or `pending` again (the retry attempt itself failed
 see below) or `abandoned` (an operator gave up on it via `POST .../abandon`). Two more states
 close a job that is no longer an open failure (#370): `superseded` (a newer job for the same
 document holds the current failure; it keeps the `retry_count`) and `expired` (the document was
-deleted). The worker closes such jobs every 60 seconds; list them with `status=superseded` or
+deleted). A job is only `expired` if the document is known to have existed when the job was
+recorded; jobs from older versions carry no such proof and stay `pending`. The worker closes such jobs every 60 seconds; list them with `status=superseded` or
 `status=expired`. `resolved` is set
 automatically — there is no endpoint for it. It is written best-effort by the document-ingestion
 workflow's success path, keyed on the job's `document_id`: a successful ingestion resolves every
@@ -1059,7 +1060,7 @@ curl -s "$INGEST_BASE/dead-letter?workspace_id=$WORKSPACE_ID&status=pending&limi
       "workspace_id": "ws_local_001",
       "user_id": "user_local_001",
       "workflow_run_id": "ingest-3fa85f64-5717-4562-b3fc-2c963f66afa6",
-      "original_message": { "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "workspace_id": "ws_local_001" },
+      "original_message": { "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "workspace_id": "ws_local_001", "_document_existed": true },
       "error_message": "Embedding service timeout",
       "error_type": "TimeoutError",
       "retry_count": 0,
@@ -1112,7 +1113,7 @@ auto-resolved because the document was repaired another way (#287), so a stale p
 replayed over a healthy document. Returns **404** if missing or not owned by `workspace_id`,
 **500** if the re-trigger fails (and resets the job's status back to `pending` so
 it can be retried again). A job that cannot be replayed also returns **409**: a failed
-conversation flush, a message that is not a valid upload event, or a deleted document. On success the job's status becomes `retrying`; it transitions on its
+conversation flush, a message that is not a valid upload event, or a document known to be deleted. On success the job's status becomes `retrying`; it transitions on its
 own to `resolved` once the re-triggered workflow run completes successfully — see the status
 lifecycle note above.
 
