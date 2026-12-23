@@ -4,9 +4,8 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any, TypeVar
+from typing import Any
 
 import httpx
 from inh_contracts.conversation import is_conversation
@@ -27,8 +26,6 @@ from src.services.workspace_pack import resolve_workspace_pack
 from src.utils import get_logger
 
 logger = get_logger(__name__)
-
-T = TypeVar("T")
 
 
 # Global default hybrid fusion weight (inherent#391): unchanged from the
@@ -141,21 +138,51 @@ def chunk_vector_uuid(workspace_id: str, user_id: str, document_id: str, chunk_i
     )
 
 
-def merge_page(items: list[T], limit: int, result_of: Callable[[T], SearchResult]) -> list[T]:
+def merge_page(items: list[tuple[str, SearchResult]], limit: int) -> list[tuple[str, SearchResult]]:
     """Merge results of several workspaces into one ranked page (REST and MCP).
 
     Ties break on chunk and document id so identical requests rank identically
     (#13, #28). Which results make the page is decided on relevance alone, so the
     stale down-weight (#161) can reorder the page but never push a result out.
-    ``result_of`` picks the result out of an item, which may carry its workspace.
+    It is computed again here because it depends on the lowest score of the page
+    that is returned, not of each workspace's own page.
+    Items are ``(workspace_id, result)``.
     """
 
-    def _key(item: T, score: float) -> tuple[float, str, str]:
-        result = result_of(item)
+    def _key(result: SearchResult, score: float) -> tuple[float, str, str]:
         return (-score, result.chunk_id, result.document_id)
 
-    page = sorted(items, key=lambda i: _key(i, result_of(i).relevance_score))[:limit]
-    return sorted(page, key=lambda i: _key(i, result_of(i).score))
+    page = sorted(items, key=lambda item: _key(item[1], item[1].relevance_score))[:limit]
+    weighted = _weigh_stale([result for _, result in page], settings.stale_result_weight)
+    merged = [(workspace_id, result) for (workspace_id, _), result in zip(page, weighted)]
+    return sorted(merged, key=lambda item: _key(item[1], item[1].score))
+
+
+def _weigh_stale(results: list[SearchResult], weight: float) -> list[SearchResult]:
+    """Shrink each stale result's lead over the lowest score in ``results`` (#161).
+
+    ``score = lowest + weight * (score - lowest)`` for stale results; order is
+    kept. Measured from the lowest score instead of from zero because semantic
+    scores all sit in a narrow high band: multiplying the raw score pushes a
+    stale result that is the only right answer below unrelated ones.
+
+    Always starts from the unweighted score, so weighing twice is safe.
+    """
+    if weight >= 1.0 or not any(r.is_stale for r in results):
+        return results
+    lowest = min(r.relevance_score for r in results)
+
+    def _weighted(r: SearchResult) -> SearchResult:
+        if not r.is_stale:
+            return r
+        unweighted = r.relevance_score
+        score = round(lowest + weight * (unweighted - lowest), 4)
+        citation = r.citation and r.citation.model_copy(update={"score": score})
+        return r.model_copy(
+            update={"score": score, "unweighted_score": unweighted, "citation": citation}
+        )
+
+    return [_weighted(r) for r in results]
 
 
 class SearchService:
@@ -680,27 +707,11 @@ class SearchService:
 
     @staticmethod
     def _down_weight_stale(results: list[SearchResult], weight: float) -> list[SearchResult]:
-        """Shrink each stale result's lead over the page's lowest score (#161).
-
-        ``score = lowest + weight * (score - lowest)`` for stale results, then
-        re-sort. Measured from the lowest score instead of from zero because
-        semantic scores all sit in a narrow high band: multiplying the raw score
-        pushes a stale result that is the only right answer below unrelated ones.
-        """
-        if weight >= 1.0 or not any(r.is_stale for r in results):
-            return results
-        lowest = min(r.score for r in results)
-
-        def _weighted(r: SearchResult) -> SearchResult:
-            if not r.is_stale:
-                return r
-            score = round(lowest + weight * (r.score - lowest), 4)
-            citation = r.citation and r.citation.model_copy(update={"score": score})
-            return r.model_copy(
-                update={"score": score, "unweighted_score": r.score, "citation": citation}
-            )
-
-        return sorted((_weighted(r) for r in results), key=lambda r: r.score, reverse=True)
+        """Rank stale results lower within one workspace's page (#161)."""
+        weighted = _weigh_stale(results, weight)
+        if weighted is results:
+            return results  # keep an order that is not by score (diversification)
+        return sorted(weighted, key=lambda r: r.score, reverse=True)
 
     @staticmethod
     def _is_missing_collection(text: str, collection_name: str) -> bool:

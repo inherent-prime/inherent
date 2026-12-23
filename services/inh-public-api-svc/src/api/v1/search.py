@@ -510,7 +510,8 @@ async def search_documents(
         # Deterministic global top-k: sort by descending score with a stable
         # tiebreaker on (chunk_id, document_id) so equal scores rank consistently
         # across requests, then truncate to the requested limit (#13).
-        return merge_page(merged, req.limit, result_of=lambda r: r), wall_ms
+        page = merge_page([("", result) for result in merged], req.limit)
+        return [result for _, result in page], wall_ms
 
     limited, wall_clock_ms = await _retrieve_multi(request)
 

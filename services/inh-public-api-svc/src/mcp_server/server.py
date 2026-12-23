@@ -668,7 +668,7 @@ async def _run_search(
             # this cannot turn into a search failure.
             await purge_expired_events(workspace_id)
 
-    page = merge_page(tagged, request.limit, result_of=lambda pair: pair[1])
+    page = merge_page(tagged, request.limit)
     return page, workspace_ids, None, event_id
 
 
