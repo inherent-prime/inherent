@@ -27,6 +27,7 @@ from inh_contracts.file_types import (
     get_spec_for_extension,
     get_spec_for_mime,
     get_spec_for_upload,
+    junk_file_message,
     legacy_format_hint_for_mime,
     mcp_mime_types,
     mime_type_for_extension,
@@ -1751,3 +1752,32 @@ class TestTextContentCheckRound2:
     @pytest.mark.parametrize("text", ["0", '{"k":"日本語"}', '"日本語テキスト"'])
     def test_bomless_wide_json_short_or_cjk_accepted(self, text, enc):
         assert sniff_content_type(text.encode(enc), "application/json").key == "json"
+
+
+class TestJunkFileMessage:
+    """#162: files an OS or Office creates on its own are refused by name."""
+
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            ".DS_Store",
+            "Thumbs.db",
+            "THUMBS.DB",
+            "Desktop.ini",
+            "._report.pdf",
+            "~$report.docx",
+            "folder/.DS_Store",
+            "C:\\docs\\~$report.docx",
+        ],
+    )
+    def test_junk_names_get_a_reason(self, filename):
+        message = junk_file_message(filename)
+        assert message is not None
+        assert "not a document" in message
+
+    @pytest.mark.parametrize(
+        "filename",
+        ["report.docx", ".gitignore", "_notes.md", "~draft.md", "my.DS_Store.md", "._dir/a.md", ""],
+    )
+    def test_ordinary_names_pass(self, filename):
+        assert junk_file_message(filename) is None

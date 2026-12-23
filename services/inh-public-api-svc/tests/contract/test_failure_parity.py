@@ -1823,3 +1823,21 @@ class TestUploadNotebookParity:
         assert rest.status_code == 201
         assert rest.json()["mime_type"] == "application/json"
         assert "Error" in mcp_text
+
+
+class TestUploadJunkFileParity:
+    """#162: both surfaces refuse the same names with the same reason and
+    store nothing, whatever content type was declared."""
+
+    @pytest.mark.parametrize("content_type", [None, "text/plain", "application/x-unknown"])
+    @pytest.mark.parametrize(
+        "filename", [".DS_Store", "Thumbs.db", "desktop.ini", "._report.md", "~$report.docx"]
+    )
+    async def test_junk_file_refused(self, filename, content_type):
+        rest, mcp_text, dbs, mqs = await _upload_on_both_surfaces(filename, "x", content_type)
+        assert rest.status_code == 400
+        assert filename in rest.json()["detail"]
+        assert mcp_text == f"Error: {rest.json()['detail']}"
+        for db, mq in zip(dbs, mqs, strict=True):
+            db.create_or_reset_pending_document.assert_not_awaited()
+            mq.publish.assert_not_awaited()

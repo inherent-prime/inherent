@@ -907,6 +907,27 @@ def explicitly_unsupported_message_for_extension(filename: str) -> str | None:
     return None
 
 
+# Files an operating system or Office creates on its own (#162). They hold no
+# user content, so uploading one is always an accident. Compared lowercased.
+_JUNK_FILENAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+_JUNK_FILENAME_PREFIXES = ("._", "~$")
+
+
+def junk_file_message(filename: str) -> str | None:
+    """Why `filename` is refused as an OS junk file (#162), or None.
+
+    Only the last path component is checked, so a folder upload that sends
+    relative paths is covered too.
+    """
+    name = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if name.lower() in _JUNK_FILENAMES or name.startswith(_JUNK_FILENAME_PREFIXES):
+        return (
+            f"'{name}' is a system or temporary file, not a document, so it was "
+            f"not uploaded. Rename it if it holds real content."
+        )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Lookups derived from the registry -- REST, MCP, and extraction all call
 # these instead of maintaining their own copy.

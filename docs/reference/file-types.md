@@ -197,6 +197,12 @@ before anything is stored:
 Between the two checks, any pairwise disagreement among {declared type,
 filename, bytes} is caught by at least one of them.
 
+**Junk file names (#162).** Files an operating system or Office creates on its
+own are refused by name on REST (`400`), MCP and the CLI, with the same reason:
+`.DS_Store`, `Thumbs.db`, `desktop.ini` (any letter case), and names starting
+with `._` (macOS metadata) or `~$` (Office lock files). Nothing is stored. The
+list is fixed; there are no per-workspace rules.
+
 **Stored `content_type` label (#211).** A validated upload's `content_type`
 is normally stored exactly as the client declared it. One exception is an
 `.ipynb` file declared `application/json` (see

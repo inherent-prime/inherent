@@ -149,8 +149,10 @@ one:
   other operational file becomes searchable chunks like everything else.
   Manifests are especially damaging: they usually contain the eval questions
   themselves, so they match strongly on keyword and hybrid modes and displace
-  the real answers. There are no ingestion exclusion rules today — the
-  candidate set is exactly what you uploaded. Tracked as
+  the real answers. Upload refuses only
+  [system junk files](reference/file-types.md#validation-at-upload) such as
+  `.DS_Store`; there are no per-workspace exclusion rules, so filter anything
+  else before uploading. Tracked as
   [#162](https://github.com/inherent-prime/inherent/issues/162).
 - **Upload one revision per document.** If the corpus contains superseded
   material, either upload only the current revision or expect both to be

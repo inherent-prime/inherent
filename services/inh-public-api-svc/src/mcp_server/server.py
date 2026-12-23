@@ -115,6 +115,7 @@ from inh_contracts.file_types import (
     explicitly_unsupported_message_for_mime,
     get_narrower_spec,
     get_spec_for_extension,
+    junk_file_message,
     legacy_format_hint_for_mime,
     mcp_mime_types,
     mime_type_for_extension,
@@ -1593,9 +1594,15 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
     # outcome both issues forbid. Sourced from the SAME
     # inh_contracts.EXPLICITLY_UNSUPPORTED table REST's intake_document
     # reads, so the two surfaces cannot drift on which formats this covers.
+    # Junk names (#162) go first, as in intake_document, so both surfaces give
+    # the same reason whatever content_type was declared.
     rejection_message = (
-        declared_content_type and explicitly_unsupported_message_for_mime(declared_content_type)
-    ) or explicitly_unsupported_message_for_extension(filename)
+        junk_file_message(filename)
+        or (
+            declared_content_type and explicitly_unsupported_message_for_mime(declared_content_type)
+        )
+        or explicitly_unsupported_message_for_extension(filename)
+    )
     if rejection_message is not None:
         return [TextContent(type="text", text=f"Error: {rejection_message}")]
 

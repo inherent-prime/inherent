@@ -47,6 +47,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Changed
 
+- **System junk files are refused at upload.** `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*` and `~$*` get a `400` (REST) or a tool error (MCP) with the same reason, whatever content type is declared. (#162)
 - **Audio uploads have their own 50 MiB cap.** mp3, wav and m4a set `max_size_bytes` (`AUDIO_MAX_SIZE_BYTES` in `inh-contracts`) instead of inheriting the global cap, so raising the global cap no longer admits longer recordings. The effective limit is unchanged; `docs/reference/file-types.md` ("Size limits") lists what 50 MiB holds per encoding. (#431)
 - `inherent up` streams Compose download and startup progress to stderr during detached startup; the readiness banner stays on stdout, and the Compose output no longer echoes the API key. (#426)
 
