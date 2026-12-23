@@ -104,6 +104,17 @@ MQ_STREAM_PENDING = Gauge(
     ["stream", "group"],
 )
 
+# Dead-letter rows that still need attention, over all workspaces (#370). Set by
+# a background task in the worker, because worker mode serves /metrics from a
+# thread with no per-scrape hook. Every replica reports the same database-wide
+# number, so aggregate with max(), not sum(). `kind` separates conversation
+# flushes, which a retry cannot fix. No workspace label: it would be unbounded.
+DEAD_LETTER_JOBS = Gauge(
+    "ingestion_dead_letter_jobs",
+    "Unresolved dead-letter jobs, by status and kind",
+    ["status", "kind"],
+)
+
 # ── Redaction Metrics (#307) ─────────────────────────────────────────
 
 # Credential redactions performed by the redact_turns activity, by detector

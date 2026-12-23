@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -389,3 +390,47 @@ class TestReconcile:
 
         assert (await _job(db_service, abandoned))["status"] == "abandoned"
         assert (await _job(db_service, open_failure))["status"] == "pending"
+
+
+class TestMaintenance:
+    async def _run_once(self, db_service) -> None:
+        from src.temporal.worker import _maintain_dead_letters
+
+        with patch("src.temporal.shared_services.get_db_service", return_value=db_service):
+            await _maintain_dead_letters()
+
+    async def test_backlog_gauge_counts_by_status_and_kind_only(self, db_service):
+        from src.services.metrics import DEAD_LETTER_JOBS, get_metrics
+
+        def value(status: str, kind: str) -> float:
+            return DEAD_LETTER_JOBS.labels(status=status, kind=kind)._value.get()
+
+        await self._run_once(db_service)
+        documents, conversations = value("pending", "document"), value("pending", "conversation")
+
+        job = await _fail(db_service, _doc_id())
+        await _fail(db_service, _doc_id(), workspace_id=OTHER_WS)
+        await _fail(db_service, _doc_id(), error_type="conversation_flush_store_failed")
+        await self._run_once(db_service)
+        assert value("pending", "document") == documents + 2
+        assert value("pending", "conversation") == conversations + 1
+        assert WS not in get_metrics().decode()
+
+        await db_service.update_dead_letter_status(job, "abandoned")
+        await self._run_once(db_service)
+        assert value("pending", "document") == documents + 1
+
+    async def test_database_error_does_not_stop_the_loop(self):
+        from src.temporal.worker import _periodic_dead_letter_maintenance
+
+        db = MagicMock()
+        db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
+        db.count_unresolved_dead_letter_jobs = AsyncMock(side_effect=RuntimeError("db down"))
+        with patch("src.temporal.shared_services.get_db_service", return_value=db):
+            task = asyncio.create_task(_periodic_dead_letter_maintenance(interval_seconds=0.01))
+            await asyncio.sleep(0.1)
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert db.count_unresolved_dead_letter_jobs.await_count >= 2

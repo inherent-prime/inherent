@@ -138,6 +138,9 @@ class TestTemporalWorkerManagerStagingSweepLifecycle:
 
             assert manager._staging_sweep_task is not None
             assert not manager._staging_sweep_task.done()
+            # #370: the dead-letter backlog gauge is refreshed the same way.
+            assert manager._dead_letter_task is not None
+            assert not manager._dead_letter_task.done()
 
             await manager.stop()
 
@@ -155,12 +158,15 @@ class TestTemporalWorkerManagerStagingSweepLifecycle:
         ):
             await manager.start()
             sweep_task = manager._staging_sweep_task
+            dead_letter_task = manager._dead_letter_task
             assert sweep_task is not None
 
             await manager.stop()
 
             assert sweep_task.done()
             assert manager._staging_sweep_task is None
+            assert dead_letter_task.cancelled()
+            assert manager._dead_letter_task is None
 
 
 # ---------------------------------------------------------------------------

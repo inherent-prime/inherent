@@ -2943,6 +2943,34 @@ class DatabaseService:
             )
         return counts
 
+    async def count_unresolved_dead_letter_jobs(self) -> dict[tuple[str, str], int]:
+        """Count unresolved rows over all workspaces, keyed by (status, kind).
+
+        For the /metrics gauge (#370): numbers only, never rows. Combinations
+        without rows are returned as 0, so a drained backlog reads 0.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        counts = {
+            (status, kind): 0
+            for status in self.DEAD_LETTER_UNRESOLVED_STATUSES
+            for kind in ("document", "conversation")
+        }
+        jobs = self.dead_letter_jobs
+        is_conversation = jobs.c.error_type.startswith(
+            self.CONVERSATION_ERROR_TYPE_PREFIX, autoescape=True
+        ).label("is_conversation")
+        with self.get_session() as session:
+            for row in session.execute(
+                select(jobs.c.status, is_conversation, func.count().label("total"))
+                .where(jobs.c.status.in_(self.DEAD_LETTER_UNRESOLVED_STATUSES))
+                .group_by(jobs.c.status, is_conversation)
+            ):
+                kind = "conversation" if row.is_conversation else "document"
+                counts[(row.status, kind)] = int(row.total)
+        return counts
+
     async def increment_dead_letter_retry(self, job_id: int, *, expected_status: str) -> bool:
         """Claim a job for retry: count the attempt and set it to 'retrying'.
 

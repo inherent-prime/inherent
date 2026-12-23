@@ -118,6 +118,12 @@ written best-effort by `DocumentIngestionWorkflow`'s success path
 (`resolve_dead_letter_jobs` activity -> `DatabaseService.resolve_dead_letter_jobs_for_document`),
 keyed on `document_id`, and only advances rows still in `pending` or `retrying` (#249, #287).
 
+The backlog is on `/metrics` as `ingestion_dead_letter_jobs{status, kind}`: `status` is `pending`
+or `retrying`, `kind` is `document` or `conversation` (a retry cannot fix conversation jobs). It
+covers all workspaces and refreshes every 60 seconds. Every replica reports the same number, so
+aggregate with `max`, not `sum`:
+`max(ingestion_dead_letter_jobs{status="pending", kind="document"}) > 0`.
+
 Every route above that takes a `document_id` or dead-letter `job_id` now also requires and
 verifies `workspace_id` against PostgreSQL (#134, #175, #177) -- `verify_api_key` alone only
 proves the caller holds the one shared `INGESTION_API_KEY`, not that it's entitled to a specific

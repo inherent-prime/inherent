@@ -221,6 +221,46 @@ async def _periodic_staging_cleanup(
         await _cleanup_stale_staging(settings)
 
 
+# Often enough for an alert on the backlog; both queries only read rows that are
+# still unresolved.
+_DEAD_LETTER_INTERVAL_SECONDS = 60
+
+
+async def _maintain_dead_letters() -> None:
+    """Refresh the dead-letter backlog gauge (#370).
+
+    Never raises: on an error the gauge keeps its last value until the next pass.
+    """
+    from src.services.metrics import DEAD_LETTER_JOBS
+    from src.temporal.shared_services import get_db_service
+
+    try:
+        db_service = get_db_service()
+        counts = await db_service.count_unresolved_dead_letter_jobs()
+        for (status, kind), total in counts.items():
+            DEAD_LETTER_JOBS.labels(status=status, kind=kind).set(total)
+    except Exception as e:
+        logger.warning("Dead-letter maintenance failed", error=str(e))
+
+
+async def _periodic_dead_letter_maintenance(
+    interval_seconds: float = _DEAD_LETTER_INTERVAL_SECONDS,
+) -> None:
+    """Run _maintain_dead_letters now and then on an interval until cancelled."""
+    while True:
+        await _maintain_dead_letters()
+        await asyncio.sleep(interval_seconds)
+
+
+async def _stop_background_tasks(*tasks: asyncio.Task) -> None:
+    """Cancel the periodic tasks and wait until they have stopped."""
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 async def create_temporal_client(settings: Settings) -> Client:
     """Create and configure a Temporal client.
 
@@ -302,6 +342,7 @@ async def run_worker(
     # orphan staging rows during normal operation, not only on a crash.
     await _cleanup_stale_staging(settings)
     staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(settings))
+    dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
     client = await create_temporal_client(settings)
     # Registered so the cancel_inflight_ingestion purge activity (inherent#395)
@@ -362,9 +403,7 @@ async def run_worker(
         # stop. Harmless either way here (the task just stops sweeping), but
         # inconsistency invites someone to later "fix" one site and miss the
         # others.
-        staging_sweep_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await staging_sweep_task
+        await _stop_background_tasks(staging_sweep_task, dead_letter_task)
         try:
             shared_services.shutdown()
         except Exception:
@@ -398,9 +437,7 @@ async def run_worker(
     finally:
         if asr_worker is not None:
             _release_asr_worker_claim()
-        staging_sweep_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await staging_sweep_task
+        await _stop_background_tasks(staging_sweep_task, dead_letter_task)
         shared_services.shutdown()
 
     logger.info("Temporal workers stopped")
@@ -431,6 +468,7 @@ class TemporalWorkerManager:
         self._worker_task: asyncio.Task | None = None
         self._shutdown_event: asyncio.Event | None = None
         self._staging_sweep_task: asyncio.Task | None = None
+        self._dead_letter_task: asyncio.Task | None = None
 
     async def start(self) -> None:
         """Start the Temporal workers (ingestion + audit)."""
@@ -450,6 +488,7 @@ class TemporalWorkerManager:
         # supersede (and thus orphan the staging of) a workflow run.
         await _cleanup_stale_staging(self.settings)
         self._staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(self.settings))
+        self._dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
         self._client = await create_temporal_client(self.settings)
         self._audit_client = await create_audit_temporal_client(self.settings)
@@ -537,11 +576,11 @@ class TemporalWorkerManager:
         except asyncio.CancelledError:
             pass
 
-        if self._staging_sweep_task is not None:
-            self._staging_sweep_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._staging_sweep_task
-            self._staging_sweep_task = None
+        for task in (self._staging_sweep_task, self._dead_letter_task):
+            if task is not None:
+                await _stop_background_tasks(task)
+        self._staging_sweep_task = None
+        self._dead_letter_task = None
 
         self._worker_task = None
         self._worker = None
