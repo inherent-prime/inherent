@@ -146,6 +146,15 @@ class SearchResult(BaseModel):
     # can hit POST /v1/documents/{id}/refresh to re-ingest).
     ingested_at: datetime | None = None
     is_stale: bool = False
+    # ``score`` before STALE_RESULT_WEIGHT lowered it (#161), None when it did
+    # not. Internal: keeps the quality gate and the multi-workspace cut judging
+    # relevance instead of age.
+    unweighted_score: float | None = Field(default=None, exclude=True)
+
+    @property
+    def relevance_score(self) -> float:
+        """The score without the stale down-weight."""
+        return self.score if self.unweighted_score is None else self.unweighted_score
 
     # RAG-poisoning / prompt-injection risk (#44) — optional, backward-compatible.
     # Promoted from the chunk so callers can see (and down-weight) evidence that

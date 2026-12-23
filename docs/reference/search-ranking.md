@@ -46,6 +46,39 @@ it also removes relevant results (semantic, top 5, same model):
 | `0.82` | 0.48 | 0.85 | 2 of 72 |
 | `0.85` | 0.77 | 0.62 | 19 of 72 |
 
+## Down-weight stale results (#161)
+
+A short old policy often outranks the longer current one. Set
+`STALE_RESULT_WEIGHT` on `inh-public-api-svc` to rank `is_stale` results lower:
+
+```bash
+STALE_RESULT_WEIGHT=0.5      # 1.0 (default) is off
+FRESHNESS_MAX_AGE_DAYS=90    # when a result counts as stale
+```
+
+For each stale result, `score = lowest + weight × (score − lowest)`, where
+`lowest` is the lowest score on the page. The page is then re-sorted. The same
+results are returned, in a different order. It applies to REST and MCP, in every
+search mode.
+
+Measured on 2026-12-24 against a live stack, top 5, with 6 old and 6 current
+policies added to the eval corpus and a random third of its other documents aged
+past the window:
+
+| Mode | Current policy first, off → `0.5` | MRR of the other 72 queries, off → `0.5` |
+|---|---|---|
+| semantic | 2 of 17 → 16 of 17 | 0.900 → 0.881 |
+| hybrid | 2 of 17 → 16 of 17 | 0.936 → 0.932 |
+| keyword | 2 of 17 → 6 of 17 | 0.873 → 0.866 |
+
+Know the limits before turning it on:
+
+- It costs some ranking quality, because an old document can still be the right
+  answer. The more of your corpus is past the window, the higher the cost.
+- It only knows when a chunk was ingested. Two versions uploaded on the same day
+  are not told apart. Delete a superseded document instead.
+- `0.5` was chosen on these same policy pairs. Measure on your own data.
+
 ## Usage-based reuse boost (#394)
 
 Sections that keep reappearing in newer documents in a workspace rank somewhat higher for the same query. The boost is off by default and enabled per workspace.

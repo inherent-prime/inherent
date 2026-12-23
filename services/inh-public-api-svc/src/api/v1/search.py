@@ -30,7 +30,7 @@ from src.services.eval_capture import (
     purge_expired_events,
 )
 from src.services.quality_gate import evaluate as evaluate_quality
-from src.services.search import SearchService, TagFilterError, get_search_service
+from src.services.search import SearchService, TagFilterError, get_search_service, merge_page
 from src.utils import get_logger
 
 router = APIRouter()
@@ -510,8 +510,7 @@ async def search_documents(
         # Deterministic global top-k: sort by descending score with a stable
         # tiebreaker on (chunk_id, document_id) so equal scores rank consistently
         # across requests, then truncate to the requested limit (#13).
-        merged.sort(key=lambda r: (-r.score, r.chunk_id, r.document_id))
-        return merged[: req.limit], wall_ms
+        return merge_page(merged, req.limit, result_of=lambda r: r), wall_ms
 
     limited, wall_clock_ms = await _retrieve_multi(request)
 

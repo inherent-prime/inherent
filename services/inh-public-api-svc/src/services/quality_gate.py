@@ -56,13 +56,16 @@ def _nothing_relevant(results: list[SearchResult], request: SearchRequest) -> bo
 
 
 def _top_score(results: list[SearchResult]) -> float:
-    """Return the best (max) score across results, or 0.0 when empty.
+    """Return the best (max) relevance across results, or 0.0 when empty.
+
+    Ignores the stale down-weight (#161): old evidence is not weak evidence, and
+    a "low confidence" verdict would replace the results with a keyword retry.
 
     Results are not assumed to be pre-sorted, so we take the max defensively.
     """
     if not results:
         return 0.0
-    return max((r.score for r in results), default=0.0)
+    return max((r.relevance_score for r in results), default=0.0)
 
 
 def evaluate(results: list[SearchResult], request: SearchRequest) -> QualityVerdict:

@@ -18,6 +18,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Added
 
+- **Opt-in down-weighting of stale results (#161).** `STALE_RESULT_WEIGHT` (default `1.0`, off) ranks `is_stale` results lower within the returned page, on REST and MCP. `0.5` put the current version of a policy first in 16 of 17 test queries, up from 2 (semantic and hybrid), at a small cost for old documents that are still correct. No result is removed. See `docs/reference/search-ranking.md`. (#161)
 - **Image OCR for JPEG, WebP, TIFF, and BMP (#120).** Extends the existing
   PNG OCR path (`image_ocr` extractor, optional `ocr` extra, placeholder
   degradation) to `image/jpeg` (`.jpg`/`.jpeg`), `image/webp`, `image/tiff`

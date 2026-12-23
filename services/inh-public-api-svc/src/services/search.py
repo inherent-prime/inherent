@@ -4,8 +4,9 @@ import asyncio
 import json
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from inh_contracts.conversation import is_conversation
@@ -26,6 +27,8 @@ from src.services.workspace_pack import resolve_workspace_pack
 from src.utils import get_logger
 
 logger = get_logger(__name__)
+
+T = TypeVar("T")
 
 
 # Global default hybrid fusion weight (inherent#391): unchanged from the
@@ -64,6 +67,7 @@ __all__ = [
     "get_search_service",
     "close_search_service",
     "build_search_request",
+    "merge_page",
 ]
 
 
@@ -135,6 +139,23 @@ def chunk_vector_uuid(workspace_id: str, user_id: str, document_id: str, chunk_i
             f"{workspace_id}:{user_id}:{document_id}:{chunk_index}",
         )
     )
+
+
+def merge_page(items: list[T], limit: int, result_of: Callable[[T], SearchResult]) -> list[T]:
+    """Merge results of several workspaces into one ranked page (REST and MCP).
+
+    Ties break on chunk and document id so identical requests rank identically
+    (#13, #28). Which results make the page is decided on relevance alone, so the
+    stale down-weight (#161) can reorder the page but never push a result out.
+    ``result_of`` picks the result out of an item, which may carry its workspace.
+    """
+
+    def _key(item: T, score: float) -> tuple[float, str, str]:
+        result = result_of(item)
+        return (-score, result.chunk_id, result.document_id)
+
+    page = sorted(items, key=lambda i: _key(i, result_of(i).relevance_score))[:limit]
+    return sorted(page, key=lambda i: _key(i, result_of(i).score))
 
 
 class SearchService:
@@ -609,9 +630,7 @@ class SearchService:
             )
             request = request.model_copy(update={"alpha": effective_alpha})
         results = await self._search_weaviate(workspace_id, user_id, request, query_vector)
-        # Advanced-methods dispatch point (#47). NO-OP by default — when the
-        # experimental flags are off (the default) this returns results
-        # unchanged. See _apply_advanced_methods.
+        # Opt-in methods (#47, #161). NO-OP by default. See _apply_advanced_methods.
         results = self._apply_advanced_methods(results, request)
         processing_time = (time.time() - start_time) * 1000
         return SearchResponse(
@@ -627,23 +646,18 @@ class SearchService:
         results: list[SearchResult],
         request: SearchRequest,
     ) -> list[SearchResult]:
-        """Dispatch point for advanced retrieval methods (#47) — NO-OP scaffolding.
+        """Dispatch point for opt-in retrieval methods, all off by default.
 
-        Advanced retrieval methods (cross-encoder rerank, GraphRAG-style graph
-        index, hierarchical index) are EXPERIMENTAL, OFF BY DEFAULT, and NOT yet
-        implemented. They are gated by the ``enable_reranker`` /
-        ``enable_graphrag_index`` / ``enable_hierarchy_index`` settings flags and
-        by the eval-gate policy (no method on-by-default without a documented
-        eval improvement vs the hybrid baseline #45 + maintainer approval; see
-        docs/advanced-indexes.md).
+        Implemented: the stale down-weight (#161, ``STALE_RESULT_WEIGHT``). It
+        reorders the page and never removes a result.
 
-        This method is deliberately side-effect-free: when a flag is on it only
-        logs that the method is enabled-but-not-implemented and returns
-        ``results`` UNCHANGED. When every flag is off (the default) it returns
-        ``results`` unchanged without logging. No graph/rerank/hierarchy logic is
-        performed here.
+        Scaffolding only (#47): cross-encoder rerank, GraphRAG-style graph index
+        and hierarchical index. Their flags log that the method is not
+        implemented and change nothing. No method may default on without a
+        documented eval improvement vs the hybrid baseline (#45) and maintainer
+        approval; see docs/advanced-indexes.md.
         """
-        # NOTE: scaffolding only — these branches must NOT mutate ``results``.
+        # NOTE: scaffolding only — these three branches must NOT mutate ``results``.
         if settings.enable_reranker:
             logger.info(
                 "advanced method 'reranker' enabled but not implemented (scaffolding)",
@@ -662,7 +676,31 @@ class SearchService:
                 search_mode=request.search_mode,
                 issue="#47",
             )
-        return results
+        return self._down_weight_stale(results, settings.stale_result_weight)
+
+    @staticmethod
+    def _down_weight_stale(results: list[SearchResult], weight: float) -> list[SearchResult]:
+        """Shrink each stale result's lead over the page's lowest score (#161).
+
+        ``score = lowest + weight * (score - lowest)`` for stale results, then
+        re-sort. Measured from the lowest score instead of from zero because
+        semantic scores all sit in a narrow high band: multiplying the raw score
+        pushes a stale result that is the only right answer below unrelated ones.
+        """
+        if weight >= 1.0 or not any(r.is_stale for r in results):
+            return results
+        lowest = min(r.score for r in results)
+
+        def _weighted(r: SearchResult) -> SearchResult:
+            if not r.is_stale:
+                return r
+            score = round(lowest + weight * (r.score - lowest), 4)
+            citation = r.citation and r.citation.model_copy(update={"score": score})
+            return r.model_copy(
+                update={"score": score, "unweighted_score": r.score, "citation": citation}
+            )
+
+        return sorted((_weighted(r) for r in results), key=lambda r: r.score, reverse=True)
 
     @staticmethod
     def _is_missing_collection(text: str, collection_name: str) -> bool:

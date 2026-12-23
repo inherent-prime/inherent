@@ -115,7 +115,7 @@ sequenceDiagram
     participant TEI as TEI sidecar<br/>(BAAI/bge-small-en-v1.5, 384-dim)
     participant WV as Weaviate
 
-    Note over SS: search() → _search_weaviate() → _apply_advanced_methods() (no-op)
+    Note over SS: search() → _search_weaviate() → _apply_advanced_methods() (no-op unless STALE_RESULT_WEIGHT < 1, #161)
 
     alt semantic / hybrid mode, no precomputed vector
         SS->>EM: asyncio.to_thread(embed_query_vector) — never blocks event loop (#19)

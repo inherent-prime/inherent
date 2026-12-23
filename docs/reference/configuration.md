@@ -66,6 +66,7 @@ and binds all datastore ports to `127.0.0.1`.
 | --- | --- | --- |
 | `SEARCH_MAX_WORKSPACE_CONCURRENCY` | `8` | Max workspaces searched concurrently per multi-workspace request |
 | `FRESHNESS_MAX_AGE_DAYS` | `90` | Evidence older than this is flagged `is_stale` (never filtered) |
+| `STALE_RESULT_WEIGHT` | `1.0` (off) | Down-weights `is_stale` results within the returned page (#161): each keeps this share (`0.0`–`1.0`) of its score lead over the page's lowest score. Never removes a result. Applies to REST and MCP. See [Search ranking](search-ranking.md#down-weight-stale-results-161) |
 | `EMBEDDING_PROVIDER` | `tei` | `tei` (default, non-negotiable) or `openai_compatible` — see [Embedding provider](#embedding-provider-model-identity-guard) below |
 | `EMBEDDING_SERVICE_URL` | `http://text-embeddings-inference:80` | Base URL of the embedding endpoint |
 | `EMBEDDING_API_KEY` | unset | `Authorization: Bearer <key>` sent to the provider. TEI works with none set; never logged (**secret**) |
