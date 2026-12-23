@@ -27,6 +27,12 @@ class TestRateLimitInfo:
         )
         assert 28 <= info.reset_in_seconds <= 30
 
+    def test_reset_in_seconds_rounds_up(self):
+        """A client told to wait N seconds must not still be blocked after N (#264)."""
+        info = RateLimitInfo(limit=1, remaining=0, reset_at=time.time() + 0.5, window_seconds=60)
+
+        assert info.reset_in_seconds == 1
+
     def test_reset_in_seconds_zero(self):
         """Test reset_in_seconds when reset is in the past."""
         info = RateLimitInfo(
@@ -164,8 +170,8 @@ class _FakeAsyncRedis:
         self.counters[key] = self.counters.get(key, 0) + 1
         return self.counters[key]
 
-    async def ttl(self, key: str) -> int:
-        return self.ttls.get(key, -1)
+    async def pttl(self, key: str) -> int:
+        return self.ttls[key] * 1000 if key in self.ttls else -1
 
     async def expire(self, key: str, seconds: int) -> bool:
         self.ttls[key] = seconds

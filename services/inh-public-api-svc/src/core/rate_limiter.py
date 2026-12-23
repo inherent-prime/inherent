@@ -5,6 +5,7 @@ Supports per-key rate limiting with configurable limits and windows.
 """
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -25,8 +26,12 @@ class RateLimitInfo:
 
     @property
     def reset_in_seconds(self) -> int:
-        """Seconds until the rate limit resets."""
-        return max(0, int(self.reset_at - time.time()))
+        """Whole seconds until the rate limit resets, rounded up.
+
+        Sent as Retry-After, so rounding down would tell the client to retry
+        while it is still blocked.
+        """
+        return max(0, math.ceil(self.reset_at - time.time()))
 
 
 @dataclass
@@ -215,11 +220,12 @@ class RedisBackend:
         bucket = self._bucket_key(key, window_seconds)
         count = int(await self._redis.incr(bucket))
 
-        ttl = int(await self._redis.ttl(bucket))
-        if ttl < 0:
+        # Milliseconds: TTL rounds to whole seconds and can end before the key does.
+        ttl_ms = int(await self._redis.pttl(bucket))
+        if ttl_ms < 0:
             # No expiry set yet (first hit, or a prior crash before EXPIRE).
             await self._redis.expire(bucket, window_seconds)
-            ttl = window_seconds
+            ttl_ms = window_seconds * 1000
 
         allowed = count <= limit
         remaining = max(0, limit - count)
@@ -228,7 +234,7 @@ class RedisBackend:
             info=RateLimitInfo(
                 limit=limit,
                 remaining=remaining,
-                reset_at=time.time() + ttl,
+                reset_at=time.time() + ttl_ms / 1000,
                 window_seconds=window_seconds,
             ),
         )
@@ -237,11 +243,11 @@ class RedisBackend:
         bucket = self._bucket_key(key, window_seconds)
         raw = await self._redis.get(bucket)
         count = int(raw) if raw is not None else 0
-        ttl = int(await self._redis.ttl(bucket))
+        ttl_ms = int(await self._redis.pttl(bucket))
         return RateLimitInfo(
             limit=limit,
             remaining=max(0, limit - count),
-            reset_at=time.time() + (ttl if ttl > 0 else window_seconds),
+            reset_at=time.time() + (ttl_ms / 1000 if ttl_ms > 0 else window_seconds),
             window_seconds=window_seconds,
         )
 
