@@ -32,6 +32,7 @@ from src.temporal.activities import (
     mark_workspace_purged,
     mark_workspace_purging,
     publish_completion,
+    publish_workspace_purged,
     purge_audit_logs,
     purge_postgres_documents,
     purge_postgres_side_tables,
@@ -148,6 +149,7 @@ _ALL_ACTIVITIES: list[Callable[..., Any]] = [
     purge_audit_logs,
     verify_purge,
     record_purge_receipt,
+    publish_workspace_purged,
 ]
 
 # All workflows registered with the ingestion worker

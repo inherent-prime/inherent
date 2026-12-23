@@ -34,16 +34,19 @@ already self-cleans on workflow completion; cancelling in-flight ingestion
 1. **Mark the workspace `purging`.** `ensure_workspace_ready` (the first
    step of every ingestion) now checks this marker and refuses new writes
    for a workspace that is purging or already purged.
-2. **Cancel in-flight ingestion.** Any document still `pending`/`processing`
-   in this workspace has its Temporal ingestion workflow cancelled, so a
-   slow run can't write data back in after later steps have already counted
-   the workspace as empty.
+2. **Stop running workflows.** Any document still `pending`/`processing`
+   in this workspace has its Temporal ingestion workflow cancelled, and every
+   open conversation of the workspace has its workflow terminated (they stay
+   open for a day after the last turn), so neither can write data back in
+   after later steps have already counted the workspace as empty. Turns that
+   were still buffered are discarded.
 3. **Delete, store by store** (the table above).
 4. **Revoke API keys.**
 5. **Mark the workspace `purged`** (terminal state).
 6. **Verify**: count what's left, per store. This is the proof-of-purge
    report.
 7. **Record a durable receipt** (see below).
+8. **Publish `workspace.purged`** (see "Telling other systems").
 
 Every step is idempotent — re-running the whole purge after a partial
 failure just deletes zero rows for the steps that already ran.
@@ -72,6 +75,26 @@ is safe.
 mutating ingestion route. This is ingestion's internal/operator secret —
 no per-tenant customer ever holds it — so no new auth mechanism was
 introduced for this endpoint.
+
+## Telling other systems
+
+The last step publishes one `workspace.purged` event (`workspace_id`,
+`purged_at`) to `core.workspace.purged.v1` (`MQ_WORKSPACE_PURGED_TOPIC`; empty
+disables it). A system that mirrors documents, conversations or usage must
+drop everything it holds for that workspace. The purge sends no
+`document.deleted` events.
+
+The data is already gone at this point, so a failed publish does not fail the
+purge: after 5 attempts the worker logs an error that names the workspace.
+Run the purge again to publish the event again.
+
+## Limits
+
+- A store activity that was already running when its workflow was stopped can
+  still finish its write. If `verified` is `false`, run the purge again.
+- Temporal keeps the history of closed workflows, which includes conversation
+  turns as they were sent, until the namespace retention period ends. The
+  purge does not delete it, and `verified` does not cover it.
 
 ## Audit log retention
 

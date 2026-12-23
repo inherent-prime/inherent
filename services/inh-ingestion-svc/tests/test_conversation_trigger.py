@@ -111,6 +111,8 @@ class TestTriggerTurnAsync:
 
         _, kwargs = trigger._client.start_workflow.call_args
         assert kwargs["id"] == conversation_id("ws-x", "conv-y")
+        # A workspace purge finds the workspace's conversations by this memo (#450).
+        assert kwargs["memo"] == {"workspace_id": "ws-x"}
 
     @pytest.mark.asyncio
     async def test_two_turns_for_same_conversation_use_the_same_workflow_id(self):

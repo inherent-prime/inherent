@@ -6,7 +6,8 @@ Operator-triggered, idempotent. Steps run in a fixed order that matters:
    (the ingestion workflow's own first activity) checks this marker and
    refuses to prepare tenant infrastructure for a workspace already
    purging, so nothing new can land mid-purge.
-2. `cancel_inflight_ingestion` -- stop what's already running, so no
+2. `cancel_inflight_ingestion` -- stop what's already running, document
+   ingestion and conversations alike, so no
    in-flight run can still write AFTER step 3+ below have already counted
    this workspace as empty.
 3. Delete everything: Postgres (documents+chunks, dead-letters, ingestion
@@ -19,6 +20,9 @@ Operator-triggered, idempotent. Steps run in a fixed order that matters:
 6. `verify_purge` -- count residue per store. This IS the proof-of-purge
    report the issue asks for.
 7. `record_purge_receipt` -- durable, content-free record of the whole run.
+8. `publish_workspace_purged` -- tell downstream mirrors to drop the workspace
+   (#450). Best-effort: the data is already gone, so a failed publish must not
+   fail the purge.
 
 Every activity is independently idempotent (see purge.py's module
 docstring), so if this workflow is re-run for the same workspace after a
@@ -30,6 +34,7 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ActivityError
 
 with workflow.unsafe.imports_passed_through():
     from src.temporal.models import PurgeWorkspaceInput, PurgeWorkspaceResult
@@ -127,6 +132,27 @@ class PurgeWorkspaceWorkflow:
             start_to_close_timeout=timedelta(seconds=30),
             retry_policy=_DEFAULT_RETRY,
         )
+
+        # 8. Announce it (#450). `patched`: purges started before this step
+        # existed must replay without it.
+        if workflow.patched("publish-workspace-purged-450"):
+            try:
+                await workflow.execute_activity(
+                    "publish_workspace_purged",
+                    # The workflow's clock, so every retry sends the same event.
+                    args=[input, workflow.now().isoformat()],
+                    start_to_close_timeout=timedelta(seconds=30),
+                    retry_policy=RetryPolicy(
+                        maximum_attempts=5, initial_interval=timedelta(seconds=2)
+                    ),
+                )
+            except ActivityError as e:
+                workflow.logger.error(
+                    "Workspace purged, but workspace.purged was not published. "
+                    "Run the purge again to publish it. workspace_id=%s error=%s",
+                    input.workspace_id,
+                    e.cause or e,
+                )
 
         return PurgeWorkspaceResult(
             workspace_id=input.workspace_id,

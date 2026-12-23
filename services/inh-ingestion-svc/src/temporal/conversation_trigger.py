@@ -136,6 +136,8 @@ class ConversationTurnTrigger:
                 document_id=document_id,
             ),
             id=workflow_id,
+            # Lets a workspace purge find this workspace's conversations (#450).
+            memo={"workspace_id": turn_message.workspace_id},
             task_queue=self.settings.temporal_task_queue,
             id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
             start_signal="add_turn",
