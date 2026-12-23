@@ -3,8 +3,8 @@
 Extracted out of `POST /v1/conversations/{external_id}/turns`
 (`src/api/v1/conversations.py`) the same way `document_intake.py` was
 extracted from `POST /v1/documents` (#87) -- a single place both the REST
-route and any future second caller (an MCP tool, say) can share so behavior
-can never drift between them.
+route and the MCP tools ``remember`` and ``append_conversation_turns`` share,
+so behavior can never drift between them.
 
 Unlike document intake, there is no S3 upload, no content-hash dedup, and no
 durable `pending` row written here: public-api does not talk to Temporal

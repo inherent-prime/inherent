@@ -90,6 +90,7 @@ HTTP_EXPOSED_TOOLS = {
     "delete_chunk",
     # remember (#308): agent-shaped write through conversation ingestion.
     "remember",
+    "append_conversation_turns",
 }
 
 # Excluded from HTTP: the issue's explicit 3, plus report_feedback (see the

@@ -121,6 +121,7 @@ from inh_contracts.file_types import (
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
+from pydantic import ValidationError
 from sqlalchemy import text
 
 from src.api.v1.whoami import build_whoami
@@ -135,7 +136,7 @@ from src.mcp_server.audit import (
 )
 from src.middleware.request_context import current_correlation_id
 from src.models.api_key import APIKeyInfo
-from src.models.conversation import ConversationTurnIn
+from src.models.conversation import ConversationTurnBatchRequest, ConversationTurnIn
 from src.models.document import (
     DEFAULT_MAX_CHARS,
     MAX_CHUNK_CONTENT_CHARS,
@@ -1905,6 +1906,57 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
     )
 
 
+async def _handle_append_conversation_turns(
+    key_info: APIKeyInfo, arguments: dict
+) -> list[TextContent]:
+    """Handle append_conversation_turns: save real conversation turns (#436).
+
+    The MCP twin of ``POST /v1/conversations/{external_id}/turns``: same
+    request model and same ``intake_turns`` service. Workspace and role rules
+    are those of ``remember``.
+    """
+    conversation_id = arguments.get("conversation_id")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return [TextContent(type="text", text="Error: conversation_id is required")]
+    try:
+        batch = ConversationTurnBatchRequest(turns=arguments.get("turns"))  # type: ignore[arg-type]
+    except ValidationError as exc:
+        # Names the bad fields only; the message must not echo the turn text.
+        problems = "; ".join(
+            f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:5]
+        )
+        return [
+            TextContent(type="text", text=f"Error: turns must be a list of valid turns: {problems}")
+        ]
+
+    workspace_id, error = await _resolve_single_workspace_for_upload(
+        key_info, arguments.get("workspace_id")
+    )
+    if error:
+        return [TextContent(type="text", text=error)]
+    assert workspace_id is not None  # narrowed by the error check above
+
+    try:
+        accepted = await intake_turns(
+            workspace_id=workspace_id,
+            user_id=key_info.user_id,
+            external_id=conversation_id,
+            turns=batch.turns,
+        )
+    except (BadRequestError, ServiceUnavailableError) as exc:
+        return [TextContent(type="text", text=f"Error: turns not saved: {exc.detail}")]
+
+    return _structured(
+        f"Accepted {accepted.accepted} turn(s) for conversation '{conversation_id}' in "
+        f"workspace '{workspace_id}'. They become searchable after a short processing delay.",
+        {
+            "workspace_id": accepted.workspace_id,
+            "conversation_id": accepted.external_id,
+            "accepted": accepted.accepted,
+        },
+    )
+
+
 # =============================================================================
 # Tool registry — THE single place a tool exists (#100)
 # =============================================================================
@@ -2420,6 +2472,61 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_remember,
+        annotations=_WRITE_IDEMPOTENT,
+    ),
+    "append_conversation_turns": ToolDef(
+        description="Save turns of a conversation, with who said what, so it can be "
+        "searched in later sessions. Use remember instead for a single fact or note. "
+        "Reuse the same conversation_id for the whole conversation. Safe to retry: a "
+        "turn_id that was already saved is ignored, so give every turn its own stable "
+        "turn_id. Turns are searchable with search_documents after a short processing "
+        "delay. Requires 'write' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "conversation_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Your id for this conversation (same id as "
+                    "POST /v1/conversations/{id}/turns)",
+                },
+                "turns": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "The turns to add, oldest first",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "turn_id": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Unique within the conversation",
+                            },
+                            "role": {"type": "string", "enum": ["user", "assistant"]},
+                            "text": {"type": "string", "minLength": 1},
+                            "ts": {
+                                "type": "string",
+                                "description": "When the turn was produced (ISO 8601)",
+                            },
+                            "client": {
+                                "type": "string",
+                                "description": "Optional: name of the application",
+                            },
+                        },
+                        "required": ["turn_id", "role", "text", "ts"],
+                    },
+                },
+                "workspace_id": {
+                    "type": "string",
+                    "description": "Optional: target workspace. Required if your key "
+                    "can write to more than one workspace.",
+                },
+            },
+            "required": ["api_key", "conversation_id", "turns"],
+        },
+        permission="write",
+        handler=_handle_append_conversation_turns,
         annotations=_WRITE_IDEMPOTENT,
     ),
 }
