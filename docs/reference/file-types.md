@@ -51,6 +51,7 @@ the build if this table and the registry ever disagree.
 | mp3 | `.mp3` | `audio/mpeg`, `audio/mp3` | rest | prose | `asr` |
 | wav | `.wav` | `audio/wav`, `audio/x-wav` | rest | prose | `asr` |
 | m4a | `.m4a` | `audio/mp4`, `audio/x-m4a` | rest | prose | `asr` |
+| ipynb | `.ipynb` | `application/x-ipynb+json` | rest + mcp | structured | — |
 
 <!-- END GENERATED FILE TYPES TABLE -->
 
@@ -130,6 +131,24 @@ motivating case, but neither change is contract-specific: any DOCX using
 built-in heading styles, automatic numbering, or tables, and any PDF with
 numbered or lettered lines, benefits the same way.
 
+## Jupyter notebooks (#123)
+
+`.ipynb` files (nbformat 4, and the older nbformat 2/3 `worksheets` layout)
+are read cell by cell. Each cell becomes its own section, so two cells never
+share a chunk.
+
+| Kept | Dropped |
+| --- | --- |
+| Markdown and raw cells, as written | Images, HTML, widgets and other rich output |
+| Code cells, fenced with the notebook's language | Error tracebacks (the error name and message stay) |
+| Printed output and `text/plain` results, up to 2,000 characters each | Base64 data anywhere: `data:` URIs, unbroken runs of 200+ characters, or lines wrapped at 64/76 columns, replaced with `[base64 data removed]` |
+
+An `.ipynb` uploaded as `application/json` is still treated as a notebook on
+REST and MCP, and stored as `application/x-ipynb+json`. Any other declared type,
+such as `text/plain`, is honored as given and indexes the raw JSON. A file that
+is not a valid notebook, or has no text in any cell, ends as `status=failed`
+with the reason, without retries.
+
 ## Validation at upload
 
 An upload carries three independent signals: the declared `Content-Type`,
@@ -166,7 +185,9 @@ Between the two checks, any pairwise disagreement among {declared type,
 filename, bytes} is caught by at least one of them.
 
 **Stored `content_type` label (#211).** A validated upload's `content_type`
-is normally stored exactly as the client declared it. The one exception is a
+is normally stored exactly as the client declared it. One exception is an
+`.ipynb` file declared `application/json` (see
+[Jupyter notebooks](#jupyter-notebooks-123)). The other is a
 GENERIC or absent declared type (`application/octet-stream`, or no header at
 all) that only validated because the filename extension resolved it via the
 fallback above: that carries no real information from the client, so the

@@ -18,6 +18,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Added
 
+- **Jupyter notebook support.** `.ipynb` (`application/x-ipynb+json`) uploads on REST and MCP are indexed cell by cell: markdown, code and short text output are kept; images, HTML and base64 data are dropped. A notebook sent as `application/json` is recognised by its extension. **Upgrade:** notebooks already indexed as raw JSON are re-read as notebooks when refreshed. (#123)
 - **Image OCR for JPEG, WebP, TIFF, and BMP (#120).** Extends the existing
   PNG OCR path (`image_ocr` extractor, optional `ocr` extra, placeholder
   degradation) to `image/jpeg` (`.jpg`/`.jpeg`), `image/webp`, `image/tiff`

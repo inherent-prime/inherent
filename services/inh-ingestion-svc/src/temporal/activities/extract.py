@@ -52,6 +52,7 @@ from inh_contracts.file_types import all_mime_types, get_spec_for_upload
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from src.temporal.activities.notebook import extract_notebook_text
 from src.temporal.lineage import track_event
 from src.temporal.models import ExtractTextInput, ExtractTextOutput
 
@@ -317,6 +318,7 @@ EXTRACTORS: dict[str, Callable[[bytes, str], str]] = {
     # missing faster-whisper → placeholder, same shape as OCR; #428: an
     # installed-but-failing ASR fails the document instead).
     "audio_asr": lambda content, filename: _extract_audio_text(content, filename),
+    "ipynb": lambda content, filename: extract_notebook_text(content),  # #123
 }
 
 

@@ -31,6 +31,7 @@ from inh_contracts.file_types import (
     mcp_mime_types,
     mime_type_for_extension,
     render_markdown_table,
+    resolve_upload_spec,
     sniff_content_type,
 )
 
@@ -74,7 +75,7 @@ class TestRegistryShape:
                 )
 
     def test_current_registered_formats_are_exactly_these(self):
-        """Pins the full registered format set (27 as of #120 + #128).
+        """Pins the full registered format set (28 as of #123).
 
         The eight pre-#117 formats migrated with no
         loss (acceptance criterion: 'All 8 current formats migrate to
@@ -108,6 +109,7 @@ class TestRegistryShape:
             "mp3",
             "wav",
             "m4a",
+            "ipynb",
         }
 
     def test_longtail_formats_present(self):
@@ -390,6 +392,8 @@ class TestLookups:
             "audio/x-wav",
             "audio/mp4",
             "audio/x-m4a",
+            # #123: Jupyter notebooks
+            "application/x-ipynb+json",
         ]
 
     def test_longtail_mime_types_present(self):
@@ -421,6 +425,7 @@ class TestLookups:
             "application/sql",
             "application/toml",
             "application/typescript",
+            "application/x-ipynb+json",
             "application/x-sh",
             "application/x-subrip",
             "application/xml",
@@ -451,6 +456,21 @@ class TestLookups:
             "text/xml",
             "text/yaml",
         )
+
+    def test_ipynb_extension_beats_a_plain_json_label(self):
+        """#123: a notebook is JSON, so clients label it application/json."""
+        for declared in ("application/json", "Application/JSON; charset=utf-8"):
+            resolution = resolve_upload_spec(declared, "Analysis.IPYNB")
+            assert resolution is not None
+            assert resolution.spec.key == "ipynb"
+            # Tells intake to store the notebook type instead of plain JSON.
+            assert resolution.via_generic_fallback
+
+    def test_narrowing_leaves_other_labels_and_files_alone(self):
+        assert resolve_upload_spec("application/json", "data.json").spec.key == "json"
+        assert resolve_upload_spec("application/json", "main.py").spec.key == "json"
+        assert resolve_upload_spec("application/json", "no-extension").spec.key == "json"
+        assert resolve_upload_spec("text/plain", "a.ipynb").spec.key == "txt"
 
     def test_json_is_rest_only(self):
         """JSON is textual but was never MCP-exposed pre-#117 -- the

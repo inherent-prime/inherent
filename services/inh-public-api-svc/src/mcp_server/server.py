@@ -113,6 +113,7 @@ from inh_contracts.events import CHUNKING_STRATEGIES
 from inh_contracts.file_types import (
     explicitly_unsupported_message_for_extension,
     explicitly_unsupported_message_for_mime,
+    get_narrower_spec,
     get_spec_for_extension,
     legacy_format_hint_for_mime,
     mcp_mime_types,
@@ -1599,6 +1600,12 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
         return [TextContent(type="text", text=f"Error: {rejection_message}")]
 
     content_type = declared_content_type or _default_upload_content_type(filename)
+    # A notebook declared as plain JSON is still a notebook (#123). Same rule
+    # REST applies in resolve_upload_spec; needed here because the check below
+    # would otherwise refuse application/json before intake sees it.
+    narrower_spec = get_narrower_spec(content_type, filename)
+    if narrower_spec is not None:
+        content_type = narrower_spec.mime_types[0]
 
     if content_type not in SUPPORTED_TEXT_MIME_TYPES:
         message = (
@@ -2327,7 +2334,8 @@ _TOOLS: dict[str, ToolDef] = {
                     "would turn every filename-based derivation into the same fixed "
                     "value regardless of the real extension. A value YOU declare "
                     "explicitly is always honored as-is and never re-derived from "
-                    "the filename.",
+                    "the filename, except application/json for an .ipynb file, "
+                    "which is stored as a notebook.",
                 },
                 "workspace_id": {
                     "type": "string",

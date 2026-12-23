@@ -270,8 +270,8 @@ fires for a content type outside `FILE_TYPE_REGISTRY`:
    - `tabular` (csv, xlsx) → row-based chunking. Never splits a row in half;
      every chunk carries the table's header row (and XLSX's `## Sheet: <name>`
      heading, when present).
-   - `structured` (json, pptx) → section-based chunking, split at the
-     extractor's own `## ` boundaries (PPTX slide headings). Falls back to
+   - `structured` (json, pptx, ipynb) → section-based chunking, split at the
+     extractor's own `## ` boundaries (PPTX slides, notebook cells). Falls back to
      size-based chunking when no such markers exist (JSON has none).
    - `prose` (txt, markdown, docx, eml, epub, rtf, odt, pdf, html) →
      unchanged sentence chunking, UNLESS the text opens with a `Key: value`

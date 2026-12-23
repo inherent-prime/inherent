@@ -253,6 +253,12 @@ class FileTypeSpec:
     # above.
     mime_type_by_extension: tuple[tuple[str, str], ...] | None = None
 
+    # Broader MIME types that are also a true label for this format but say
+    # less than its extension does (#123): a notebook IS JSON, so clients send
+    # `application/json` for `.ipynb`. When one of these is declared and the
+    # filename has this spec's extension, the extension wins.
+    broader_mime_types: tuple[str, ...] = ()
+
 
 # ---------------------------------------------------------------------------
 # The registry
@@ -806,6 +812,19 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         degradation="placeholder",
         max_size_bytes=AUDIO_MAX_SIZE_BYTES,
     ),
+    # -- #123: Jupyter notebooks -------------------------------------------
+    # JSON text, so MCP can carry it. "structured" because the extractor
+    # writes a "## Cell N" line per cell, which the chunker splits on.
+    FileTypeSpec(
+        key="ipynb",
+        mime_types=("application/x-ipynb+json",),
+        extensions=(".ipynb",),
+        magic=None,
+        surfaces=frozenset({"rest", "mcp"}),
+        extractor="ipynb",
+        chunking_hint="structured",
+        broader_mime_types=("application/json",),
+    ),
 )
 
 
@@ -989,13 +1008,25 @@ class UploadResolution:
     spec: FileTypeSpec
 
     # True only when `content_type` itself carried no real information (was
-    # generic/absent, see `GENERIC_CONTENT_TYPES`) and `spec` was recovered
-    # from `filename`'s extension instead (resolution order step 2 below).
+    # generic/absent, see `GENERIC_CONTENT_TYPES`), or was a broader label for
+    # the extension's own format (#123, see `get_narrower_spec`), and `spec`
+    # was recovered from `filename`'s extension instead.
     # False for a direct hit on `content_type` (step 1) -- including a
     # SPECIFIC MIME type that happens to also match a generic-looking
     # filename; only the CONTENT TYPE'S own genericness decides this, never
     # the filename's.
     via_generic_fallback: bool
+
+
+def get_narrower_spec(content_type: str, filename: str) -> FileTypeSpec | None:
+    """The spec named by `filename`'s extension, if `content_type` is only a
+    broader label for that same format (#123: `application/json` for a
+    `.ipynb`). None in every other case, including a plain `.json` file."""
+    if "." not in filename:
+        return None
+    spec = get_spec_for_extension(filename.rsplit(".", 1)[-1])
+    normalized = content_type.split(";", 1)[0].strip().lower()
+    return spec if spec is not None and normalized in spec.broader_mime_types else None
 
 
 def resolve_upload_spec(content_type: str, filename: str) -> UploadResolution | None:
@@ -1015,6 +1046,8 @@ def resolve_upload_spec(content_type: str, filename: str) -> UploadResolution | 
     MIME for storage).
 
     Resolution order:
+    0. `content_type` is a broader label for the extension's own format ->
+       the extension's spec (#123, see `get_narrower_spec`).
     1. `content_type` maps to a registered spec directly -> that spec wins,
        filename is never even inspected. The common case (a client sending
        an accurate, specific Content-Type) is unaffected by this function
@@ -1039,6 +1072,10 @@ def resolve_upload_spec(content_type: str, filename: str) -> UploadResolution | 
     a spec from `content_type` alone inside that function would fail for
     exactly the generic-content-type case this function exists to resolve.
     """
+    narrower_spec = get_narrower_spec(content_type, filename)
+    if narrower_spec is not None:
+        return UploadResolution(spec=narrower_spec, via_generic_fallback=True)
+
     spec = get_spec_for_mime(content_type)
     if spec is not None:
         return UploadResolution(spec=spec, via_generic_fallback=False)
@@ -1494,7 +1531,7 @@ def sniff_content_type(
     if (
         _is_text_family(spec)
         and spec.key != "eml"
-        and not _looks_like_text(content, is_json=spec.key == "json")
+        and not _looks_like_text(content, is_json=spec.key in ("json", "ipynb"))
     ):
         raise ContentTypeMismatchError(
             declared_mime,
