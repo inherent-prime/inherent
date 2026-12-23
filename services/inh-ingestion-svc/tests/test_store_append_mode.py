@@ -232,7 +232,7 @@ class TestAppendTrueGrowsInsteadOfReplacing:
 class TestGetDocumentChunkCount:
     @pytest.mark.asyncio
     async def test_returns_zero_for_unknown_document(self, db_service: DatabaseService):
-        assert await db_service.get_document_chunk_count("does-not-exist") == 0
+        assert await db_service.get_next_chunk_index("does-not-exist") == 0
 
     @pytest.mark.asyncio
     async def test_returns_stored_chunk_count(self, db_service: DatabaseService):
@@ -248,14 +248,14 @@ class TestGetDocumentChunkCount:
             document_type="conversation",
             external_id="conv_3",
         )
-        assert await db_service.get_document_chunk_count(document_id) == 3
+        assert await db_service.get_next_chunk_index(document_id) == 3
 
 
 class TestAppendRetryIdempotency:
     """Regression tests for the Temporal-retry non-idempotency bug: the
     append path used to IGNORE the `chunk_index` already stamped on each
     chunk (by `chunk_conversation`, which assigns a global, continuing index
-    via `get_document_chunk_count` BEFORE any chunk is produced) and instead
+    via `get_next_chunk_index` BEFORE any chunk is produced) and instead
     recomputed it from a live `MAX(chunk_index)` query. `store_in_postgresql`
     reads its chunks from staging keyed by `workflow_run_id`, which is
     STABLE across a Temporal activity retry (`retry_policy=RetryPolicy(

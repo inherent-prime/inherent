@@ -1,8 +1,10 @@
 """Shared identity derivation for conversation ingestion (#306, #443).
 
-A conversation has ONE identifier, used both as its Temporal workflow id and
-as its ``processed_documents.document_id``. ``conversation_trigger.py`` picks
-it and passes it to ``ConversationMemoryWorkflow``, so the two can't drift.
+The id is used as the conversation's Temporal workflow id and as its
+``processed_documents.document_id``. The two are equal, except for a
+conversation stored before #443: it keeps its legacy document id while later
+runs use the new workflow id. ``conversation_trigger.py`` picks both and passes
+the document id to ``ConversationMemoryWorkflow``.
 
 Two schemes exist:
 

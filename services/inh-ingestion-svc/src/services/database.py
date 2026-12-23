@@ -1312,7 +1312,7 @@ class DatabaseService:
                     # chunk_index` is used VERBATIM, never renumbered here --
                     # it is ALREADY the global, continuing index for this
                     # document, stamped once by chunk_conversation via
-                    # `get_document_chunk_count` (see that activity's module
+                    # `get_next_chunk_index` (see that activity's module
                     # docstring, "Chunk indexing (append mode)") before any
                     # chunk in this batch was produced. Recomputing it here
                     # from a live MAX(chunk_index) query used to be how this
@@ -1503,36 +1503,33 @@ class DatabaseService:
                 )
                 raise
 
-    async def get_document_chunk_count(self, document_id: str) -> int:
-        """Return the current `chunk_count` for `document_id`, or 0 if the
-        document has no row yet (#306).
+    async def get_next_chunk_index(self, document_id: str) -> int:
+        """The first free `chunk_index` for `document_id`; 0 if it has no chunks (#306).
 
-        Used by `chunk_conversation` to compute the GLOBAL, continuing
-        `chunk_index` offset for the next flush's chunks BEFORE any chunk is
-        produced -- see that activity's module docstring ("Chunk indexing
-        (append mode)") for why the read must happen there, once, rather than
-        being recomputed independently inside `store_in_postgresql`/
-        `store_in_weaviate` (which would race under `asyncio.gather`).
+        Used by `chunk_conversation` to number the next flush's chunks BEFORE
+        any chunk is produced -- see that activity's module docstring ("Chunk
+        indexing (append mode)") for why the read must happen there, once,
+        rather than inside `store_in_postgresql`/`store_in_weaviate` (which
+        would race under `asyncio.gather`).
 
-        Deliberately reads the denormalized `chunk_count` counter column
-        (already the source of truth `store_processed_document`'s `append`
-        path increments) rather than `SELECT MAX(chunk_index) FROM
-        document_chunks` -- one indexed point lookup instead of a per-call
-        table scan, and the two can never disagree because `append` is the
-        only writer of both.
+        Reads the highest index, NOT the `chunk_count` column. Deleting a chunk
+        lowers the count but leaves a gap, so the count can name an index that
+        is taken. The insert skips taken indexes, which silently lost the turn
+        (#444). `uq_document_chunks_doc_idx` makes this an index lookup.
         """
         if not self.engine:
             raise RuntimeError("Database not connected")
 
+        documents, chunks = self.processed_documents, self.document_chunks
         with self.get_session() as session:
-            row = session.execute(
-                select(self.processed_documents.c.chunk_count).where(
-                    self.processed_documents.c.document_id == document_id
+            highest = session.execute(
+                select(func.max(chunks.c.chunk_index))
+                .select_from(
+                    chunks.join(documents, chunks.c.processed_document_id == documents.c.id)
                 )
-            ).first()
-            if row is None or row[0] is None:
-                return 0
-            return int(row[0])
+                .where(documents.c.document_id == document_id)
+            ).scalar()
+            return 0 if highest is None else int(highest) + 1
 
     async def create_pending_document(
         self,

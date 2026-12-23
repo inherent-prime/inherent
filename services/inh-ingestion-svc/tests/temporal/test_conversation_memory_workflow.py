@@ -690,9 +690,9 @@ class TestDeadLetterOnFlushFailure:
         assert "redacted_turns" not in dl_call.original_message
         assert "raw_text_omitted_reason" in dl_call.original_message
         assert _POISON_TEXT not in str(dl_call.original_message)
-        # dedup_key is per-batch (this batch's first turn_id), not blank --
+        # dedup_key is per-batch (flush number and first turn_id), not blank --
         # see migration 021 / DatabaseService.add_dead_letter_job.
-        assert dl_call.dedup_key == "bad-1"
+        assert dl_call.dedup_key == "1:bad-1"
 
         # The finalize path (close) still ran and still saw the workflow as
         # having successfully created a document (from the good batch).
@@ -778,7 +778,7 @@ class TestDeadLetterOnFlushFailure:
         assert len(redacted) == 1
         assert redacted[0]["turn_id"] == "bad-2"
         assert redacted[0]["text"] == _POISON_TEXT
-        assert dl_call.dedup_key == "bad-2"
+        assert dl_call.dedup_key == "1:bad-2"
 
     @pytest.mark.asyncio
     async def test_dead_letter_write_failure_never_crashes_the_workflow(self):
@@ -939,6 +939,6 @@ class TestDeadLetterOnFlushFailure:
         assert first.workflow_run_id == second.workflow_run_id
         # But distinct dedup_keys, so neither write collided with the other.
         assert first.dedup_key != second.dedup_key
-        assert {first.dedup_key, second.dedup_key} == {"bad-4a", "bad-4b"}
+        assert {first.dedup_key, second.dedup_key} == {"1:bad-4a", "2:bad-4b"}
         assert first.original_message["turn_ids"] == ["bad-4a"]
         assert second.original_message["turn_ids"] == ["bad-4b"]

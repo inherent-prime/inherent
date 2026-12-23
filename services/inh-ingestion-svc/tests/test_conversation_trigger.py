@@ -178,16 +178,19 @@ class TestTriggerTurnAsync:
             await trigger.trigger_turn_async(_turn_message())
 
 
+NEW_ID = conversation_id("team", "a-notes")
+
+
 class TestConversationId:
     """#443: ids can't collide across workspaces, and old conversations keep theirs."""
 
-    async def _started_id(self, trigger: ConversationTurnTrigger) -> str:
+    async def _started_ids(self, trigger: ConversationTurnTrigger) -> tuple[str, str]:
+        """(workflow id, document id)"""
         await trigger.trigger_turn_async(_turn_message(workspace_id="team", external_id="a-notes"))
         args, kwargs = trigger._client.start_workflow.call_args
-        assert args[1].document_id == kwargs["id"], "workflow and document ids must match"
         signal = kwargs["start_signal_args"][0]
         assert (signal.workspace_id, signal.external_id) == ("team", "a-notes")
-        return kwargs["id"]
+        return kwargs["id"], args[1].document_id
 
     def test_pairs_that_shared_a_legacy_id_no_longer_do(self):
         assert legacy_conversation_id("team-a", "notes") == legacy_conversation_id(
@@ -200,19 +203,28 @@ class TestConversationId:
 
     @pytest.mark.asyncio
     async def test_new_conversation_gets_the_unambiguous_id(self):
-        assert await self._started_id(_ready_trigger()) == conversation_id("team", "a-notes")
+        assert await self._started_ids(_ready_trigger()) == (NEW_ID, NEW_ID)
 
     @pytest.mark.asyncio
-    async def test_stored_conversation_keeps_its_id(self):
+    async def test_stored_conversation_keeps_its_document_id(self):
         trigger = _ready_trigger(stored_id="conv-team-a-notes")
-        assert await self._started_id(trigger) == "conv-team-a-notes"
+        assert await self._started_ids(trigger) == (NEW_ID, "conv-team-a-notes")
+
+    @pytest.mark.asyncio
+    async def test_stored_conversation_never_signals_another_workspaces_workflow(self):
+        """team-a's workflow runs under the id our row has; it would reject our turn."""
+        trigger = _ready_trigger(
+            stored_id="conv-team-a-notes",
+            legacy_run={"status": WorkflowExecutionStatus.RUNNING, "external_id": "notes"},
+        )
+        assert await self._started_ids(trigger) == (NEW_ID, "conv-team-a-notes")
 
     @pytest.mark.asyncio
     async def test_own_running_legacy_workflow_is_reused_before_its_first_flush(self):
         trigger = _ready_trigger(
             legacy_run={"status": WorkflowExecutionStatus.RUNNING, "external_id": "a-notes"}
         )
-        assert await self._started_id(trigger) == "conv-team-a-notes"
+        assert await self._started_ids(trigger) == ("conv-team-a-notes", "conv-team-a-notes")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -224,7 +236,7 @@ class TestConversationId:
     )
     async def test_other_legacy_workflows_are_never_signalled(self, legacy_run):
         trigger = _ready_trigger(legacy_run=legacy_run)
-        assert await self._started_id(trigger) == conversation_id("team", "a-notes")
+        assert await self._started_ids(trigger) == (NEW_ID, NEW_ID)
 
     @pytest.mark.asyncio
     async def test_failed_legacy_lookup_leaves_the_message_for_redelivery(self):

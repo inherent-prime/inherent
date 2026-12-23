@@ -106,7 +106,7 @@ class ConversationTurnTrigger:
         if self._client is None:
             raise RuntimeError("Temporal client not initialized")
 
-        workflow_id = await self._resolve_conversation_id(
+        workflow_id, document_id = await self._resolve_conversation_ids(
             self._client, turn_message.workspace_id, turn_message.external_id
         )
 
@@ -133,7 +133,7 @@ class ConversationTurnTrigger:
                 flush_idle_seconds=self.settings.conversation_flush_idle_seconds,
                 continue_as_new_turns=self.settings.conversation_continue_as_new_turns,
                 idle_finalize_seconds=self.settings.conversation_idle_finalize_hours * 3600,
-                document_id=workflow_id,
+                document_id=document_id,
             ),
             id=workflow_id,
             task_queue=self.settings.temporal_task_queue,
@@ -163,29 +163,34 @@ class ConversationTurnTrigger:
 
         return workflow_id
 
-    async def _resolve_conversation_id(
+    async def _resolve_conversation_ids(
         self, client: Client, workspace_id: str, external_id: str
-    ) -> str:
-        """Pick the workflow/document id for a conversation (#443).
+    ) -> tuple[str, str]:
+        """Pick the workflow id and document id for a conversation (#443).
 
-        A conversation created before #443 keeps its legacy id, so nothing has
-        to be migrated. Everything else gets the unambiguous id. The legacy id
-        is used only when it provably belongs to THIS conversation:
+        Everything gets the unambiguous id, except what was created before
+        #443, so nothing has to be migrated:
 
-        1. a stored row for ``(workspace_id, external_id)`` names it, or
-        2. no row exists (not flushed yet, or deleted) but a legacy workflow is
-           still running for it. Starting a second workflow then would leave
-           two of them writing the same conversation.
+        * the document id stays the one its stored row already has;
+        * the workflow id stays the legacy one while such a workflow is still
+          running for THIS conversation, because a second workflow would leave
+          two of them writing it.
+
+        A running legacy workflow can also belong to another workspace whose
+        legacy id is the same string. It must never be signalled: it would
+        reject the turn, which would then be lost.
 
         Lookup failures propagate, so the message is redelivered rather than
         stored under a guessed id.
         """
+        new_id = conversation_id(workspace_id, external_id)
+        stored_id = None
         if self._db_service is not None:
             stored_id = await self._db_service.get_conversation_document_id(
                 workspace_id, external_id
             )
-            if stored_id is not None:
-                return stored_id
+        if stored_id == new_id:
+            return new_id, new_id
 
         legacy_id = legacy_conversation_id(workspace_id, external_id)
         handle = client.get_workflow_handle(legacy_id)
@@ -200,9 +205,9 @@ class ConversationTurnTrigger:
                 # workspaces, so the external id alone proves ownership.
                 status = await handle.query("get_status")
                 if status["external_id"] == external_id:
-                    return legacy_id
+                    return legacy_id, legacy_id
 
-        return conversation_id(workspace_id, external_id)
+        return new_id, stored_id or new_id
 
     def shutdown(self) -> None:
         self._client = None

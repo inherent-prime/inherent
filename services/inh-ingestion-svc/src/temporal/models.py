@@ -811,13 +811,13 @@ class ChunkConversationOutput:
 
     already_stored_turn_ids (#444): turns left out because an earlier run of
         this conversation stored them.
-    stored_turn_count: the conversation's turn count before this flush. None
+    turn_count: turns the conversation has stored, including this flush. None
         in histories recorded before this field existed.
     """
 
     chunk_count: int = 0
     already_stored_turn_ids: list[str] = field(default_factory=list)
-    stored_turn_count: int | None = None
+    turn_count: int | None = None
 
 
 # =============================================================================

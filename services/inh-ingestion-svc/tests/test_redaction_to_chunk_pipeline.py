@@ -55,7 +55,7 @@ def _settings(**overrides) -> Settings:
 
 def _mock_db(chunk_count: int = 0):
     db = MagicMock()
-    db.get_document_chunk_count = AsyncMock(return_value=chunk_count)
+    db.get_next_chunk_index = AsyncMock(return_value=chunk_count)
     db.get_stored_turns = AsyncMock(return_value=(0, set()))
     db.record_redaction_failure = AsyncMock(return_value=1)
     return db

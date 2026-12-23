@@ -146,7 +146,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 
 from temporalio import workflow
@@ -209,12 +209,14 @@ _SEEN_TURN_IDS_BOUND = 2000
 # Temporal patch ids. Histories recorded before each fix replay without the new
 # activity calls (see `_claim_run` and `add_turn`).
 _RUN_CLAIM_PATCH_ID = "conversation-run-claim-444"
+_SUPERSEDED_PATCH_ID = "conversation-superseded-dead-letter-444"
+_FLUSH_BATCH_PATCH_ID = "conversation-flush-batch-444"
 _DELETION_AWARE_DEDUP_PATCH_ID = "conversation-deletion-aware-dedup-445"
 
-# Most turn text one run hands to the next, in serialized bytes. Temporal
-# rejects a payload over 2 MB; above this limit the run flushes first and hands
-# over afterwards. Half the limit leaves room for ids and other fields.
-_MAX_CARRIED_BYTES = 1_000_000
+# Most turn data put in one Temporal payload, in serialized bytes: a flush batch,
+# or the turns one run hands to the next. Temporal rejects payloads over 2 MB;
+# half of that leaves room for redaction markers and other fields.
+_MAX_BATCH_BYTES = 1_000_000
 
 
 class ConversationRunSupersededError(Exception):
@@ -231,6 +233,12 @@ def stats_ledger_key(run_id: str, flush_seq: int) -> str:
     (retry stays idempotent) while differing between flushes.
     """
     return f"{run_id}:flush-{flush_seq}"
+
+
+def _payload_bytes(turn: _BufferedTurn | ConversationTurnSignal) -> int:
+    """Serialized size of a turn. json.dumps escapes like Temporal's converter
+    does, so an emoji counts as the 12 bytes it takes on the wire, not as 1."""
+    return len(json.dumps(asdict(turn)))
 
 
 def _stage_from_exception(exc: Exception) -> str:
@@ -522,12 +530,10 @@ class ConversationMemoryWorkflow:
                     continue
                 break
 
-            # json.dumps escapes like Temporal's payload converter does, so an
-            # emoji counts as the 12 bytes it takes on the wire, not as 1.
             if turns_since_continue >= continue_as_new_turns and (
-                sum(len(json.dumps(t.text)) for t in self._buffer)
-                + sum(len(json.dumps(t.text)) for t in self._resent_turns)
-                <= _MAX_CARRIED_BYTES
+                sum(_payload_bytes(t) for t in self._buffer)
+                + sum(_payload_bytes(t) for t in self._resent_turns)
+                <= _MAX_BATCH_BYTES
             ):
                 workflow.continue_as_new(
                     ConversationMemoryInput(
@@ -621,6 +627,27 @@ class ConversationMemoryWorkflow:
         )
         self._run_claimed = True
 
+    def _take_batch(self) -> list[_BufferedTurn]:
+        """Remove the turns for the next flush from the buffer, oldest first.
+
+        Normally that is all of them. The rest stay buffered only if together
+        they would exceed Temporal's payload limit.
+        """
+        size = 0
+        count = 0
+        for turn in self._buffer:
+            size += _payload_bytes(turn)
+            if count and size > _MAX_BATCH_BYTES:
+                break
+            count += 1
+        if count < len(self._buffer) and not workflow.patched(
+            f"{_FLUSH_BATCH_PATCH_ID}-{self._flush_seq}"
+        ):
+            count = len(self._buffer)
+        batch, self._buffer = self._buffer[:count], self._buffer[count:]
+        self._buffered_chars = sum(len(t.text) for t in self._buffer)
+        return batch
+
     async def _flush(self) -> int:
         """Run the redact -> chunk -> store(append=True) -> update_stats
         pipeline for the currently buffered turns. Returns the number of
@@ -632,15 +659,12 @@ class ConversationMemoryWorkflow:
         section for why swallowing the batch here, rather than propagating
         the failure and letting the workflow execution go terminally Failed,
         is what keeps this conversation able to serve later turns)."""
-        turns_to_flush = self._buffer
-        self._buffer = []
-        self._buffered_chars = 0
-
-        if not turns_to_flush:
+        if not self._buffer:
             return 0
 
         run_id = workflow.info().run_id
         self._flush_seq += 1
+        turns_to_flush = self._take_batch()
         stats_key = stats_ledger_key(run_id, self._flush_seq)
 
         # --- redact_turns: the ONLY step allowed to see raw turn text -----
@@ -722,6 +746,9 @@ class ConversationMemoryWorkflow:
                 ),
             )
 
+            if chunk_output.already_stored_turn_ids:
+                # So a run that only saw retries still finalizes as a success.
+                self._document_created = True
             if chunk_output.chunk_count == 0:
                 return len(turns_to_flush)
 
@@ -739,11 +766,12 @@ class ConversationMemoryWorkflow:
             flush_size_bytes = max(flush_text_length, 1)
 
             await self._claim_run()
-            # Count from what is stored, not from this run's memory: an earlier
-            # run may have stored turns, or a delete may have removed them.
-            if chunk_output.stored_turn_count is not None:
-                self._total_turns_flushed = chunk_output.stored_turn_count
-            self._total_turns_flushed += len(turns_to_flush) - len(already_stored)
+            # Based on what is stored, not on this run's memory: an earlier run
+            # may have stored turns, or a delete may have removed them.
+            if chunk_output.turn_count is not None:
+                self._total_turns_flushed = chunk_output.turn_count
+            else:
+                self._total_turns_flushed += len(turns_to_flush)
 
             store_input = StoreDocumentInput(
                 workflow_run_id=run_id,
@@ -793,10 +821,13 @@ class ConversationMemoryWorkflow:
             )
             pg_result, wv_result = await asyncio.gather(pg_task, wv_task)
 
-            # A superseded store returns normally without writing anything. For
-            # a run that claimed the row that means the turns were NOT stored,
-            # so dead-letter them instead of reporting success (#444).
-            if self._run_claimed and (pg_result.superseded or wv_result.superseded):
+            # A superseded store returns normally without writing anything, so
+            # the turns were NOT stored: dead-letter them instead of reporting
+            # success (#444). The patch covers a flush whose stores were already
+            # scheduled, without a claim, when the worker was upgraded.
+            if (pg_result.superseded or wv_result.superseded) and (
+                self._run_claimed or workflow.patched(f"{_SUPERSEDED_PATCH_ID}-{self._flush_seq}")
+            ):
                 raise ConversationRunSupersededError(
                     "store skipped: another workflow run owns this conversation's document"
                 )
@@ -908,11 +939,11 @@ class ConversationMemoryWorkflow:
         Reuses the SAME `dead_letter_jobs` mechanism `DocumentIngestionWorkflow`
         writes via `record_dead_letter` (`src/temporal/activities/
         dead_letter.py`) -- not a parallel table/activity. `dedup_key` is set
-        to this batch's first turn_id: stable across Temporal retrying THIS
+        to the flush number plus this batch's first turn_id: stable across Temporal retrying THIS
         `record_dead_letter` call (same input, same first turn_id -> same
         row, idempotent), but distinct from any OTHER flush of this same
-        long-lived run (different turns -> different first turn_id -> its
-        own row) -- see migration 021 / `DatabaseService.add_dead_letter_job`
+        long-lived run, even one that starts with the same turn, saved
+        again after a delete (its own row) -- see migration 021 / `DatabaseService.add_dead_letter_job`
         for why that distinction matters here specifically (a document
         ingestion run only ever dead-letters once; a conversation run can
         dead-letter many times).
@@ -975,7 +1006,8 @@ class ConversationMemoryWorkflow:
                     original_message=payload,
                     error_message=error_message,
                     error_type=f"conversation_flush_{stage}_failed",
-                    dedup_key=turns[0].turn_id,
+                    # Turn ids are caller-supplied, the column is VARCHAR(255).
+                    dedup_key=f"{self._flush_seq}:{turns[0].turn_id}"[:255],
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(

@@ -63,8 +63,10 @@ class _Backend:
         self.document_ids: set[str] = set()
         self.finalized = 0
         self.runs: set[str] = set()
+        self.completions: list[bool] = []
         self.claimable = True
         self._staged: dict[str, list[str]] = {}
+        self.largest_batch = 0
         # Tests hook these to act while the workflow is inside an activity.
         self.during_store = None
         self.during_finalize = None
@@ -85,13 +87,14 @@ class _Backend:
 
     @activity.defn(name="chunk_conversation")
     async def chunk(self, input: ChunkConversationInput) -> ChunkConversationOutput:
+        self.largest_batch = max(self.largest_batch, len(input.redacted_turns))
         turn_ids = [t.turn_id for t in input.redacted_turns]
         new = [t for t in turn_ids if t not in self.stored]
         self._staged[input.workflow_run_id] = new
         return ChunkConversationOutput(
             chunk_count=len(new),
             already_stored_turn_ids=[t for t in turn_ids if t in self.stored],
-            stored_turn_count=self.turn_count,
+            turn_count=self.turn_count + len(new),
         )
 
     @activity.defn(name="store_in_postgresql")
@@ -121,6 +124,7 @@ class _Backend:
     @activity.defn(name="publish_completion")
     async def finalize(self, input: PublishCompletionInput) -> None:
         self.finalized += 1
+        self.completions.append(input.success)
         if self.during_finalize is not None:
             hook, self.during_finalize = self.during_finalize, None
             await hook()
@@ -200,6 +204,16 @@ class TestRunClaim:
         assert backend.stored == ["t1", "t2"]
         assert backend.turn_count == 2
 
+    async def test_run_that_only_saw_a_retry_finalizes_as_a_success(self, env):
+        backend = _Backend()
+        async with _worker(env, backend):
+            for _ in range(2):
+                handle = await _start(env, "t1")
+                await handle.signal(ConversationMemoryWorkflow.close)
+                await handle.result()
+
+        assert backend.completions == [True, True]
+
     async def test_duplicate_that_beats_the_new_runs_first_task_is_not_stored_twice(self, env):
         """Signals sent with the start run before `run()` restores the seen ids."""
         backend = _Backend()
@@ -243,7 +257,7 @@ class TestRunClaim:
         assert backend.stored == ["t1", "t2"]
         assert len(backend.runs) == 2, "a waiting turn must not postpone the hand-over"
 
-    async def test_hand_over_waits_when_pending_turns_exceed_the_payload_limit(self, env):
+    async def test_turns_over_the_payload_limit_are_flushed_in_batches(self, env):
         """18 turns of 10k emoji are 180k characters but over 2 MB serialized."""
         backend = _Backend()
         async with _worker(env, backend):
@@ -259,7 +273,9 @@ class TestRunClaim:
             await _start(env, "t1", continue_as_new_turns=1)
             await backend.wait_for(lambda b: len(b.stored) == 19)
 
-        assert len(backend.runs) == 1, "all 19 turns belong to the first run"
+        assert backend.stored == ["t1", *(f"big{n}" for n in range(18))]
+        # A 10k-emoji turn is 120 KB, so at most 8 fit in a 1 MB batch.
+        assert backend.largest_batch <= 8
 
     async def test_resent_turn_waiting_at_the_hand_over_is_still_checked(self, env):
         """The conversation is deleted and t1 re-sent while t2's flush finishes."""
@@ -323,6 +339,18 @@ class TestDeletionAwareDedup:
             await handle.result()
 
         assert backend.stored == ["t1"]
+
+    async def test_same_turn_failing_twice_gets_two_dead_letter_rows(self, env):
+        backend = _Backend()
+        backend.row_exists, backend.owner, backend.claimable = True, "a-newer-run", False
+        async with _worker(env, backend):
+            handle = await _start(env, "t1")
+            for expected in (1, 2):
+                await backend.wait_for(lambda b, n=expected: len(b.dead_lettered) == n)
+                await handle.signal(ConversationMemoryWorkflow.add_turn, _turn(turn_id="t1"))
+
+        first, second = backend.dead_lettered[:2]
+        assert first.dedup_key != second.dedup_key
 
     async def test_redelivered_turn_is_still_dropped_without_a_delete(self, env):
         backend = _Backend()

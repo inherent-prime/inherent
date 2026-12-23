@@ -365,9 +365,9 @@ Conversations use the same fence, but one conversation spans several workflow
 runs (24 h idle finalize, `continue_as_new`). Each `ConversationMemoryWorkflow`
 run therefore calls `claim_conversation_run` before its first store (#444). That
 claim uses the same start-time ordering and never creates the row. A store that
-is still skipped as superseded is dead-lettered. The document id equals the
-workflow id: a hash of `(workspace_id, external_id)`, or the older
-`conv-<workspace>-<external_id>` for conversations created before #443
+is still skipped as superseded is dead-lettered. The workflow id and the
+document id are a hash of `(workspace_id, external_id)`. Conversations created
+before #443 keep their `conv-<workspace>-<external_id>` document id
 (`conversation_identity.py`).
 
 Three rounds of fixes for one root cause is itself a lesson recorded in

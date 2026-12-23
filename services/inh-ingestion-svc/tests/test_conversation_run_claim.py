@@ -83,7 +83,7 @@ async def test_new_run_can_append_only_after_claiming(db_service: DatabaseServic
 
     assert await _claim(db_service, doc, "run-2", NOW)
     assert await _store(db_service, doc, "run-2", index=1) is not None
-    assert await db_service.get_document_chunk_count(doc) == 2
+    assert await db_service.get_next_chunk_index(doc) == 2
 
 
 async def test_earlier_run_cannot_take_the_row_back(db_service: DatabaseService, doc: str):
@@ -153,11 +153,32 @@ async def test_chunking_leaves_out_turns_an_earlier_run_stored(
             workspace_id="test_ws_claim",
             redacted_turns=[
                 RedactedTurn(turn_id=t, text="hi", role="user", original_index=i)
-                for i, t in enumerate(("t0", "t1"))
+                for i, t in enumerate(("t0", "t1", "t1"))
             ],
         )
     )
 
-    assert (out.chunk_count, out.already_stored_turn_ids, out.stored_turn_count) == (1, ["t0"], 1)
+    assert (out.chunk_count, out.already_stored_turn_ids, out.turn_count) == (1, ["t0"], 2)
     (staged,) = staging.write_chunks.call_args.args[1]
     assert (staged["turn_id"], staged["chunk_index"]) == ("t1", 1)
+
+
+async def test_next_chunk_index_skips_the_gap_a_deleted_chunk_leaves(
+    db_service: DatabaseService, doc: str
+):
+    """chunk_count drops to 2 here, but index 2 is taken: a turn stored there vanished."""
+    from sqlalchemy import text
+
+    for index in range(3):
+        await _store(db_service, doc, "run-1", index=index)
+    with db_service.get_session() as session:
+        session.execute(
+            text("DELETE FROM document_chunks WHERE document_id = :d AND chunk_index = 0"),
+            {"d": doc},
+        )
+        session.execute(
+            text("UPDATE processed_documents SET chunk_count = 2 WHERE document_id = :d"),
+            {"d": doc},
+        )
+
+    assert await db_service.get_next_chunk_index(doc) == 3
