@@ -648,6 +648,13 @@ newer content (§3.2's exact hazard, from the other direction). The bulk
 document is known to be deleted (`expired`) or has a newer failure (`superseded`) or a
 newer success (`resolved`), so neither path can replay outdated content (#370).
 
+**Chunks of failed runs.** The two stores are written in parallel, so a run that
+fails on Weaviate has usually stored its PostgreSQL chunks already. Each chunk
+records its run (`document_chunks.workflow_run_id`; NULL = unknown). They are
+kept unless `FAILED_CHUNK_RETENTION_DAYS` is set; see
+[Failed-chunk retention](../reference/configuration.md#failed-chunk-retention-454)
+for what may be deleted (#454).
+
 **Staging and the 4MB limit.** Temporal's gRPC transport caps a single
 payload at 4MB — too small for extracted text or chunk arrays from a large
 document. `StagingService` (`services/inh-ingestion-svc/src/services/staging.py:1-6`)

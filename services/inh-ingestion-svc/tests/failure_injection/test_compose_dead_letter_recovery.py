@@ -683,3 +683,97 @@ def test_bulk_retry_recovers_every_document_of_an_outage() -> None:
     finally:
         # Never leave the shared stack with Weaviate down.
         _restore_weaviate(client)
+
+
+# Ages one document and runs a single retention pass inside the ingestion
+# container, against the stack's real PostgreSQL, Temporal and Weaviate. The
+# limit is 10 years: a pass covers the whole database, and on a developer's own
+# stack it must not reach any document but the one aged here. Prints the number
+# of stored chunks afterwards.
+_RETENTION_PASS = """
+import asyncio, sys
+from sqlalchemy import text
+from src.config.settings import Settings
+from src.temporal import shared_services
+from src.temporal.worker import _delete_expired_failed_chunks
+
+async def main(document_id):
+    settings = Settings(FAILED_CHUNK_RETENTION_DAYS=3650)
+    shared_services.initialize(settings)
+    db = shared_services.get_db_service()
+    with db.get_session() as session:
+        # Without this a trigger sets updated_at back to now.
+        session.execute(text("SET LOCAL session_replication_role = replica"))
+        session.execute(
+            text(
+                "UPDATE processed_documents SET updated_at = NOW() - INTERVAL '4000 days' "
+                "WHERE document_id = :d"
+            ),
+            {"d": document_id},
+        )
+    client = await shared_services.get_temporal_client()
+    await _delete_expired_failed_chunks(settings, client)
+    print("CHUNKS_LEFT", len(await db.get_document_chunks(document_id)))
+    shared_services.shutdown()
+
+asyncio.run(main(sys.argv[1]))
+"""
+
+
+def _chunks_left_after_retention(document_id: str) -> int:
+    result = _docker_compose(
+        "exec", "-T", "inh-ingestion-svc", "python", "-c", _RETENTION_PASS, document_id
+    )
+    assert result.returncode == 0, f"retention pass failed: {result.stderr}"
+    lines = [line for line in result.stdout.splitlines() if line.startswith("CHUNKS_LEFT")]
+    assert lines, f"retention pass printed no count: {result.stdout} {result.stderr}"
+    return int(lines[-1].split()[1])
+
+
+def test_retention_deletes_chunks_only_after_the_dead_letter_job_is_closed() -> None:
+    """#454: chunks of a failed run go; those of an indexed document stay.
+
+    While the dead-letter job is open the document may still be repaired, so its
+    chunks stay. After an operator abandons the job they are deleted. A document
+    that was indexed and then failed a refresh keeps its chunks.
+    """
+    client = _require_stack()
+    try:
+        filename = f"retention-refresh-{uuid.uuid4().hex}.md"
+        good_marker = f"GOOD-{uuid.uuid4().hex}"
+        indexed_id = _upload_bytes(client, f"Sentinel token {good_marker}.".encode(), filename)
+        _wait_document_processed(client, indexed_id, timeout=TIMEOUT)
+
+        stop = _docker_compose("stop", "weaviate")
+        assert stop.returncode == 0, f"docker compose stop weaviate failed: {stop.stderr}"
+        never_indexed_id = _upload_bytes(
+            client,
+            f"Sentinel token RETENTION-{uuid.uuid4().hex}.".encode(),
+            f"retention-{uuid.uuid4().hex}.md",
+        )
+        refreshed_id = _upload_bytes(client, f"Changed {uuid.uuid4().hex}.".encode(), filename)
+        assert refreshed_id == indexed_id
+        jobs = [
+            _wait_dead_lettered(client, document_id, timeout=TIMEOUT)["id"]
+            for document_id in (never_indexed_id, indexed_id)
+        ]
+
+        start = _docker_compose("start", "weaviate")
+        assert start.returncode == 0, f"docker compose start weaviate failed: {start.stderr}"
+        _wait_weaviate_healthy()
+
+        assert _chunks_left_after_retention(never_indexed_id) > 0
+
+        for job_id in jobs:
+            resp = client.post(
+                f"{INGESTION_API_URL}/dead-letter/{job_id}/abandon",
+                headers=INGESTION_HEADERS,
+                params={"workspace_id": WORKSPACE_ID},
+            )
+            assert resp.status_code == 200, f"abandon failed: {resp.status_code} {resp.text}"
+
+        assert _chunks_left_after_retention(never_indexed_id) == 0
+        assert _chunks_left_after_retention(indexed_id) > 0
+    finally:
+        # Never leave the shared stack with Weaviate down.
+        _restore_weaviate(client)

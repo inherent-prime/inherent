@@ -302,6 +302,9 @@ services:
       EMBEDDING_MODEL_ID: ${EMBEDDING_MODEL_ID:-BAAI/bge-small-en-v1.5}
       MONGODB_URI: mongodb://mongodb:27017
       MONGODB_DB_NAME: main
+      # Days until stored chunks of never-indexed failed documents are deleted
+      # (#454). 0 = never. Deleting cannot be undone.
+      FAILED_CHUNK_RETENTION_DAYS: ${FAILED_CHUNK_RETENTION_DAYS:-0}
       LOG_LEVEL: INFO
     depends_on:
       postgres-init:
