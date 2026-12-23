@@ -60,7 +60,8 @@ All notable changes to Inherent are documented here. The format follows
 - **Redis MQ poison-message drops are now counted.** `ingestion_mq_messages_dropped_total{stream}` increments when a message exceeds the max-delivery cap (#182).
 - **Ingestion business metrics now increment.** `ingestion_workflow_runs_total`, `ingestion_workflow_duration_seconds`, `ingestion_chunks_created_total` and `ingestion_documents_processed_total` are recorded by the completion activity in the worker process (#411).
 - **Search `include_context` `total_tokens` is no longer always 0.** Matched chunks are estimated from content (same formula as ingestion), since `token_count` is not a Weaviate property. (#410)
-- `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is now `0.8.0`, in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
+- `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is versioned in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
+- **A release can no longer report the wrong version.** `inh-ingestion-svc`, `inh-public-api-svc` and the CLI are now `0.9.0`, matching the released images, so `/health/ready`, `whoami` and the ingestion `/health` report the engine that runs. Publishing refuses a tag that does not match the package versions, their `uv.lock` files and the newest changelog release. The already published `0.9.0` images still report `0.6.0`; the next release fixes them. (#410)
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 
 ### Removed

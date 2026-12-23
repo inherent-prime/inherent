@@ -28,12 +28,15 @@ note. Use patch only for fixes.
   move together: they share ONE version, which every release bumps in all
   three `pyproject.toml` files (and `uv.lock`) even if one package did not
   change. `/health/ready` reports this version, so a stale one misleads
-  operators (#410). `tests/test_package_versions.py` enforces it.
+  operators (#410). `scripts/check_release.py versions` requires the three
+  versions, their `uv.lock` entries and the newest `CHANGELOG.md` release to be
+  equal. It runs in every CI run (`tests/test_package_versions.py`) and, with
+  the pushed tag, as the first job of `publish.yml`.
 - **Contracts** (`inh-contracts`) keeps its own independent SemVer, because it
   is the wire/schema contract that consumers pin: a breaking schema change is a
   major bump even when the services stay at `0.x`.
-- The git tag `vX.Y.Z` is repository-level (see
-  [Image tags vs. service versions](#image-tags-vs-service-versions)).
+- The git tag `vX.Y.Z` must equal the shared version (see
+  [Image tags and service versions](#image-tags-and-service-versions)).
 
 ## Release Checklist
 
@@ -41,9 +44,11 @@ note. Use patch only for fixes.
    `pyproject.toml` files (see [Versioning](#versioning)), then regenerate each
    `uv.lock` (`uv lock --project services/<svc>`) — the lock pins the version
    and the images build from it (#226). Bump `inh-contracts` only when its
-   schemas changed. This is about **package** versions; the published image tag is the repository-level
-   git tag and stays decoupled (see
-   [Image tags vs. service versions](#image-tags-vs-service-versions)).
+   schemas changed. Do this in the same change that cuts the changelog
+   (step 4); CI fails when only one of the two is done. Check before tagging:
+   ```bash
+   python3 scripts/check_release.py versions --tag vX.Y.Z
+   ```
 1. Confirm README and service docs match the shipped behavior.
 2. Run the offline release-acceptance suites in one shot:
    ```bash
@@ -94,14 +99,15 @@ republished — `docker-compose.release.yml` pulls them from their own public
 registries. Consumers run the stack with that file (see the README
 "Run from published images" section).
 
-### Image tags vs. service versions
+### Image tags and service versions
 
-The published **image tag is a repository-level release version** taken from the
-pushed git tag (`vX.Y.Z`). It is intentionally decoupled from the per-service
-`pyproject.toml` versions, because one release publishes **both** images under a
-single coordinated tag and `docker-compose.release.yml` selects them with one
-`INHERENT_VERSION`. The service `pyproject.toml` versions remain independent
-package versions and do not have to match the release tag.
+The published image tag comes from the pushed git tag. One release publishes
+**both** images under it, and `docker-compose.release.yml` selects them with one
+`INHERENT_VERSION`. `/health/ready`, `whoami` and the ingestion `/health` report
+the shared package version, so the two must be equal: `publish.yml` refuses a
+`vX.Y.Z` tag before building anything when they differ. A `vX.Y.Z-rcN` tag may
+carry the final version `X.Y.Z` (candidate and final are usually the same
+commit) or `X.Y.ZrcN`.
 
 ### Approval gate (required, one-time setup)
 

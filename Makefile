@@ -234,7 +234,7 @@ INHERENT_VERSION     ?= latest
 ##                 requires human approval — this target documents the flow.
 release-images:
 	@echo "Images are published by .github/workflows/publish.yml. To cut a release:"
-	@echo "  1. Bump versions in the services/*/pyproject.toml that changed, run"
+	@echo "  1. Bump the shared version in the ingestion, public-api and cli pyproject.toml, run"
 	@echo "     'uv lock --project services/<svc>' for each, and cut CHANGELOG.md."
 	@echo "     Full checklist: docs/maintainers/releasing.md"
 	@echo "  2. Push a release-candidate tag, then the final tag:"

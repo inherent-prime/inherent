@@ -27,12 +27,30 @@ permissions:
   packages: write
 
 jobs:
-  # The repository tag is release-level and intentionally decoupled from
-  # per-service pyproject.toml versions (docs/maintainers/releasing.md) — an
-  # image-only tag that doesn't bump the CLI is valid and must not block
-  # publishing inh-contracts. This job decides, once, whether *this* tag also
-  # carries a matching CLI release; build-cli/publish-cli skip the inherent
-  # leg (without failing) when it doesn't.
+  # A release whose packages carry another version makes /health/ready and
+  # whoami lie about the running engine (0.9.0 images reported 0.6.0, #410).
+  # Everything below needs this job, so a mismatched tag builds nothing.
+  check-versions:
+    name: check package versions match the tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # A branch dispatch has no tag to compare; the service, lockfile and
+      # changelog versions must still agree.
+      - name: Compare versions
+        run: |
+          args=()
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            args=(--tag "$GITHUB_REF_NAME")
+          fi
+          python3 scripts/check_release.py versions "${args[@]}"
+
+  # A final tag always matches the CLI version (check-versions above). A -rcN
+  # tag usually sits on the commit that already carries the final version, so
+  # the CLI wheel must not go out as that final version yet: this job decides,
+  # once, and build-cli/publish-cli skip the inherent leg when it doesn't match.
   check-cli-version:
     name: check inherent version matches tag
     runs-on: ubuntu-latest
@@ -56,14 +74,14 @@ jobs:
             echo "matches=true" >> "$GITHUB_OUTPUT"
           else
             echo "matches=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Tag $GITHUB_REF_NAME does not match inh-cli's pyproject version ($version) — this is an image-only release, so the inherent CLI wheel will not be built or published this run."
+            echo "::notice::Tag $GITHUB_REF_NAME does not match inh-cli's pyproject version ($version) — the inherent CLI wheel will not be built or published this run."
           fi
 
   # The CLI imports shared file-type contracts at runtime. Build both wheels so
   # a pip-installed CLI never depends on a checkout-only path source.
   build-cli:
     name: build ${{ matrix.package }} wheel
-    needs: check-cli-version
+    needs: [check-versions, check-cli-version]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -186,6 +204,7 @@ jobs:
   # populated here and reused by the publish stage for a fast second build.
   build:
     name: build ${{ matrix.image }}${{ matrix.suffix }}
+    needs: check-versions
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
