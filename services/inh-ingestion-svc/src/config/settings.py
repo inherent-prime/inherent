@@ -356,13 +356,13 @@ class Settings(BaseSettings):
     # Port for Prometheus metrics server (worker mode only; standalone uses /metrics route)
     metrics_port: int = Field(9090, alias="METRICS_PORT")
 
-    # =========================================================================
-    # Image OCR limits (#432) — only used when the `ocr` extra is installed
-    # =========================================================================
-
     # Delete the stored chunks of never-indexed failed documents after this many
     # days (#454). 0 = never. Deleting cannot be undone.
     failed_chunk_retention_days: int = Field(0, ge=0, alias="FAILED_CHUNK_RETENTION_DAYS")
+
+    # =========================================================================
+    # Image OCR limits (#432) — only used when the `ocr` extra is installed
+    # =========================================================================
 
     # Tesseract time limit for ONE page/frame. A page that hits it is skipped
     # and marked in the text; a document with no text left fails (#428).
