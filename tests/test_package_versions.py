@@ -85,7 +85,9 @@ def test_contracts_keep_their_own_version(tmp_path: Path) -> None:
 
 def test_publish_workflow_builds_nothing_before_the_version_check() -> None:
     text = (REPO_ROOT / ".github/workflows/publish.yml").read_text()
-    jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", text.split("\njobs:")[1]))
+    jobs = dict(
+        re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", text.split("\njobs:")[1])
+    )
     assert 'check_release.py versions "${args[@]}"' in jobs["check-versions"]
     assert '--tag "$GITHUB_REF_NAME"' in jobs["check-versions"]
     assert "needs: check-versions" in jobs["build"]
