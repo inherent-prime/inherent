@@ -1,0 +1,92 @@
+"""Live proof of bulk identity adoption (#408); needs only Weaviate.
+
+Reproduces the reported failure on a real collection from before the guard,
+adopts it, and shows the upload path then accepts it.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from inh_contracts.embedding.identity import (
+    EmbeddingIdentityAdoptionRequiredError,
+    decode_identity,
+)
+from inh_contracts.embedding.provider import EmbeddingIdentity
+from weaviate.classes.config import Configure, DataType, Property
+from weaviate.classes.tenants import Tenant
+
+from src.services.embedding_adoption import adopt_collection
+from src.services.weaviate import get_workspace_collection_name
+
+pytestmark = pytest.mark.compose
+
+CURRENT = EmbeddingIdentity(model_id="BAAI/bge-small-en-v1.5", dimension=384)
+
+
+@pytest.fixture(autouse=True)
+def cleanup_test_data():
+    """No database needed: override the package-level autouse fixture."""
+    yield
+
+
+@pytest.fixture
+def legacy(live_weaviate, monkeypatch):
+    """Factory: a pre-guard workspace with the old, smaller schema and one
+    tenant per given vector dimension."""
+    monkeypatch.setattr("src.services.embedder.get_active_embedding_identity", lambda: CURRENT)
+    names = []
+
+    def create(*dimensions: int) -> str:
+        workspace_id = f"adopt-{uuid.uuid4().hex[:8]}"
+        name = get_workspace_collection_name(workspace_id)
+        names.append(name)
+        collection = live_weaviate.client.collections.create(
+            name=name,
+            properties=[Property(name="content", data_type=DataType.TEXT)],
+            vectorizer_config=Configure.Vectorizer.none(),
+            multi_tenancy_config=Configure.multi_tenancy(enabled=True),
+        )
+        for i, dimension in enumerate(dimensions):
+            collection.tenants.create([Tenant(name=f"t{i}")])
+            collection.with_tenant(f"t{i}").data.insert({"content": "x"}, vector=[0.1] * dimension)
+        return workspace_id
+
+    yield create
+    for name in names:
+        live_weaviate.client.collections.delete(name)
+
+
+def _config(service, workspace_id):
+    return service.client.collections.get(get_workspace_collection_name(workspace_id)).config.get()
+
+
+async def test_adoption_makes_a_blocked_workspace_accept_uploads(live_weaviate, legacy) -> None:
+    workspace_id = legacy(384, 384)
+    name = get_workspace_collection_name(workspace_id)
+    with pytest.raises(EmbeddingIdentityAdoptionRequiredError):
+        await live_weaviate.ensure_workspace_collection(workspace_id)
+
+    assert adopt_collection(live_weaviate, name, CURRENT, apply=False).status == "adoptable"
+    assert decode_identity(_config(live_weaviate, workspace_id).description) is None
+
+    assert adopt_collection(live_weaviate, name, CURRENT, apply=True).status == "adopted"
+    config = _config(live_weaviate, workspace_id)
+    assert decode_identity(config.description) == CURRENT
+    assert {"document_id", "section_heading"} <= {p.name for p in config.properties}
+
+    assert adopt_collection(live_weaviate, name, CURRENT, apply=True).status == "ok"
+    assert await live_weaviate.ensure_workspace_collection(workspace_id) == name
+
+
+def test_one_tenant_with_another_dimension_blocks_adoption(live_weaviate, legacy) -> None:
+    workspace_id = legacy(384, 768)
+
+    result = adopt_collection(
+        live_weaviate, get_workspace_collection_name(workspace_id), CURRENT, apply=True
+    )
+
+    assert result.status == "refused"
+    assert "[768] in tenant t1" in result.detail
+    assert decode_identity(_config(live_weaviate, workspace_id).description) is None

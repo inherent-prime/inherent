@@ -296,6 +296,11 @@ async def run_worker(
     # Initialize shared connection pools for activities
     shared_services.initialize(settings)
 
+    # Connect to Weaviate now instead of on the first document, so its warning
+    # about unstamped collections shows at startup (#408). An unavailable
+    # Weaviate returns None here and is retried by the first activity.
+    await asyncio.to_thread(shared_services.get_weaviate_service)
+
     # Clean up stale staging rows on startup, then keep sweeping periodically
     # for the lifetime of this worker (#110 blocker 2) -- a startup-only
     # sweep is not sufficient once a terminated (superseded) workflow can

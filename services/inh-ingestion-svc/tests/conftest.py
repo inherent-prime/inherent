@@ -6,11 +6,14 @@ from collections.abc import Generator
 from datetime import UTC, datetime
 
 import pytest
+import weaviate
 from sqlalchemy import select, text
+from weaviate.classes.init import Auth
 
 from src.config.settings import Settings
 from src.models.document import DocumentChunk
 from src.services.database import DatabaseService
+from src.services.weaviate import WeaviateService
 from tests.compose_marker_gate import pytest_collection_modifyitems, pytest_configure
 
 __all__ = ["pytest_collection_modifyitems", "pytest_configure"]
@@ -60,6 +63,29 @@ def db_service(test_settings: Settings) -> Generator[DatabaseService, None, None
         service.ensure_schema()
     except Exception:
         pytest.skip("PostgreSQL not available")
+    yield service
+    service.disconnect()
+
+
+@pytest.fixture
+def live_weaviate(test_settings: Settings) -> Generator[WeaviateService, None, None]:
+    """A WeaviateService on a real Weaviate, for ``compose``-marked tests.
+
+    Defaults match docker-compose.yml's host ports; TEST_WEAVIATE_* points it at
+    any other instance. Connects directly because the service itself always
+    uses gRPC port 50051, which Compose publishes as 15051.
+    """
+    host = os.getenv("TEST_WEAVIATE_HOST", "127.0.0.1")
+    service = WeaviateService(test_settings)
+    service.client = weaviate.connect_to_custom(
+        http_host=host,
+        http_port=int(os.getenv("TEST_WEAVIATE_HTTP_PORT", "18080")),
+        http_secure=False,
+        grpc_host=host,
+        grpc_port=int(os.getenv("TEST_WEAVIATE_GRPC_PORT", "15051")),
+        grpc_secure=False,
+        auth_credentials=Auth.api_key(os.getenv("TEST_WEAVIATE_API_KEY", "local-dev-weaviate-key")),
+    )
     yield service
     service.disconnect()
 

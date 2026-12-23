@@ -18,6 +18,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Added
 
+- **Bulk adoption of collections created before the embedding-identity guard (#408).** Uploads into such a workspace fail with `EmbeddingIdentityAdoptionRequiredError`. `make adopt-embedding-identity ALL_WORKSPACES=1` (or `python -m src.services.embedding_adoption --all-workspaces` in the ingestion container) checks every tenant's vector dimension against the configured model and reports; `APPLY=1` / `--apply` stamps the matching collections and adds missing properties. Collections with another dimension or another model are refused and listed. Ingestion now logs `embedding_identity_unstamped_collections` at startup. **Upgrade:** if you see that warning, follow `docs/maintainers/embedding-identity-adoption-runbook.md`, then resubmit the dead-lettered documents. (#408)
 - **Image OCR for JPEG, WebP, TIFF, and BMP (#120).** Extends the existing
   PNG OCR path (`image_ocr` extractor, optional `ocr` extra, placeholder
   degradation) to `image/jpeg` (`.jpg`/`.jpeg`), `image/webp`, `image/tiff`

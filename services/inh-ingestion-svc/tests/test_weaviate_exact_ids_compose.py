@@ -1,25 +1,19 @@
 """Live proof of exact identifier matching (#223) against a real Weaviate.
 
-Needs only Weaviate. Defaults match docker-compose.yml's host ports; point
-TEST_WEAVIATE_* at any other instance.
+Needs only Weaviate; see the ``live_weaviate`` fixture in conftest.py.
 """
 
 from __future__ import annotations
 
-import os
 import uuid
 from collections import Counter
 
 import pytest
-import weaviate
 from weaviate.classes.config import Configure, Tokenization
-from weaviate.classes.init import Auth
 from weaviate.classes.query import Filter
 
-from src.config.settings import Settings
 from src.services import weaviate as weaviate_module
 from src.services.weaviate import (
-    WeaviateService,
     get_user_tenant_name,
     get_workspace_collection_name,
 )
@@ -39,22 +33,8 @@ def cleanup_test_data():
 
 
 @pytest.fixture
-def service():
-    service = WeaviateService(
-        Settings(DATABASE_URL="postgresql://x/y", WEAVIATE_URL="http://localhost:18080")
-    )
-    host = os.getenv("TEST_WEAVIATE_HOST", "127.0.0.1")
-    service.client = weaviate.connect_to_custom(
-        http_host=host,
-        http_port=int(os.getenv("TEST_WEAVIATE_HTTP_PORT", "18080")),
-        http_secure=False,
-        grpc_host=host,
-        grpc_port=int(os.getenv("TEST_WEAVIATE_GRPC_PORT", "15051")),
-        grpc_secure=False,
-        auth_credentials=Auth.api_key(os.getenv("TEST_WEAVIATE_API_KEY", "local-dev-weaviate-key")),
-    )
-    yield service
-    service.disconnect()
+def service(live_weaviate):
+    return live_weaviate
 
 
 @pytest.fixture(params=["before #223", "new"])

@@ -88,8 +88,12 @@ class WeaviateService:
         self._collection_cache: set[str] = set()
         self._tenant_cache: dict[str, set[str]] = {}  # collection -> set of tenants
 
-    def connect(self) -> None:
-        """Connect to Weaviate using v4 client."""
+    def connect(self, *, prepare: bool = True) -> None:
+        """Connect to Weaviate using v4 client.
+
+        ``prepare=False`` only opens the connection: no unstamped-collection
+        warning, and no creating or stamping of the legacy collection (#408).
+        """
         try:
             # Parse URL to get host and port
             url = self.settings.weaviate_url
@@ -139,13 +143,55 @@ class WeaviateService:
             if not self.client.is_ready():
                 raise RuntimeError("Weaviate client is not ready")
 
-            # Ensure legacy collection exists for backward compatibility
-            self._ensure_legacy_collection_exists()
+            if prepare:
+                # Before the legacy check: that one raises on an unstamped
+                # collection, and the operator needs this message then too.
+                self._warn_unstamped_collections()
+                # Ensure legacy collection exists for backward compatibility
+                self._ensure_legacy_collection_exists()
 
             logger.info("Connected to Weaviate", url=self.settings.weaviate_url)
         except Exception as e:
             logger.error("Failed to connect to Weaviate", error=str(e), exc_info=True)
             raise
+
+    def list_chunk_collections(self) -> list[str]:
+        """Every collection holding chunks: all workspaces plus the legacy one."""
+        return sorted(self._chunk_collection_descriptions())
+
+    def _chunk_collection_descriptions(self) -> dict[str, str | None]:
+        """Chunk collection name -> description, from one schema request."""
+        if not self.client:
+            raise RuntimeError("Weaviate not connected")
+        return {
+            name: config.description
+            for name, config in self.client.collections.list_all().items()
+            if name == DOCUMENT_CHUNKS_COLLECTION or name.startswith(WORKSPACE_COLLECTION_PREFIX)
+        }
+
+    def _warn_unstamped_collections(self) -> None:
+        """Log how many collections have no embedding identity (#408).
+
+        Uploads into them fail until an operator adopts them. Best-effort: a
+        failed check must not stop the service from connecting.
+        """
+        try:
+            unstamped = sorted(
+                name
+                for name, description in self._chunk_collection_descriptions().items()
+                if decode_identity(description) is None
+            )
+        except Exception as e:
+            logger.warning("Could not check collections for an embedding identity", error=str(e))
+            return
+        if unstamped:
+            logger.warning(
+                "embedding_identity_unstamped_collections",
+                count=len(unstamped),
+                examples=unstamped[:5],
+                action="uploads into non-empty ones fail; run "
+                "`python -m src.services.embedding_adoption --all-workspaces` to check and adopt",
+            )
 
     def _ensure_legacy_collection_exists(self) -> None:
         """Create the legacy DocumentChunk collection if it doesn't exist."""

@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help setup quickstart env install validate up dev down restart ps logs health doctor bootstrap seed dev-seed check test test-fast require-stack test-integration test-benchmark test-retrieval-eval release-check release-images release-up release-down lint format-check type-check security-check clean graphify-hooks graphify-refresh check-index-consistency reindex-orphaned-document
+.PHONY: help setup quickstart env install validate up dev down restart ps logs health doctor bootstrap seed dev-seed check test test-fast require-stack test-integration test-benchmark test-retrieval-eval release-check release-images release-up release-down lint format-check type-check security-check clean graphify-hooks graphify-refresh check-index-consistency reindex-orphaned-document adopt-embedding-identity
 
 COMPOSE              ?= docker compose
 PUBLIC_API_URL       ?= http://localhost:18000
@@ -310,3 +310,18 @@ reindex-orphaned-document:
 		exit 1; \
 	fi
 	@uv --project $(INGESTION_DIR) run python scripts/reindex_orphaned_document.py --document-id "$(DOCUMENT_ID)"
+
+## adopt-embedding-identity: Check Weaviate collections that have no embedding
+##                           identity and stamp them (#408). Runs in the
+##                           ingestion container. Reports only, unless APPLY=1.
+##                             make adopt-embedding-identity ALL_WORKSPACES=1
+##                             make adopt-embedding-identity WORKSPACE_ID=ws_abc123 APPLY=1
+##                           See docs/maintainers/embedding-identity-adoption-runbook.md.
+adopt-embedding-identity:
+	@if [ -z "$(ALL_WORKSPACES)$(WORKSPACE_ID)" ]; then \
+		echo "Usage: make adopt-embedding-identity WORKSPACE_ID=<id>  (or ALL_WORKSPACES=1) [APPLY=1]"; \
+		exit 1; \
+	fi
+	@$(COMPOSE) exec -T inh-ingestion-svc python -m src.services.embedding_adoption \
+		$(if $(ALL_WORKSPACES),--all-workspaces,--workspace-id "$(WORKSPACE_ID)") \
+		$(if $(APPLY),--apply)
