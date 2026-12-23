@@ -1123,6 +1123,29 @@ class WeaviateService:
             )
             raise
 
+    def count_document_chunks(self, workspace_id: str, document_id: str, user_id: str) -> int:
+        """Count one document's vectors. Raises if the count is not certain (#454)."""
+        if not self.client:
+            raise RuntimeError("Weaviate not connected")
+
+        collection_name = get_workspace_collection_name(workspace_id)
+        tenant_name = get_user_tenant_name(user_id)
+        if not self.client.collections.exists(collection_name):
+            return 0
+        collection = self.client.collections.get(collection_name)
+        if not collection.tenants.exists(tenant_name):
+            return 0
+        total = (
+            collection.with_tenant(tenant_name)
+            .aggregate.over_all(
+                filters=Filter.by_property("document_id").equal(document_id), total_count=True
+            )
+            .total_count
+        )
+        if total is None:
+            raise RuntimeError("Weaviate returned no count")
+        return int(total)
+
     async def delete_document_chunks_graceful(
         self,
         workspace_id: str,

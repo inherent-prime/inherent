@@ -4,7 +4,7 @@ import enum
 import hashlib
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import structlog
@@ -12,6 +12,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    ColumnElement,
     DateTime,
     Engine,
     Float,
@@ -23,10 +24,12 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
     case,
     create_engine,
     exists,
     func,
+    or_,
     select,
     text,
 )
@@ -373,6 +376,9 @@ class DatabaseService:
             # join (see weaviate.py's `reuse_count` property).
             Column("reuse_count", Integer, nullable=False, default=0),
             Column("last_reused_at", DateTime(timezone=True), nullable=True),
+            # The ingestion run that wrote this chunk (#454, migration 027).
+            # NULL = unknown: older chunks, and chunks added through the public API.
+            Column("workflow_run_id", String(255), nullable=True),
             UniqueConstraint(
                 "processed_document_id", "chunk_index", name="uq_document_chunks_doc_idx"
             ),
@@ -1392,6 +1398,7 @@ class DatabaseService:
                             # old chunks are deleted above and re-inserted with a
                             # fresh ingested_at, so a refresh resets staleness.
                             "ingested_at": now,
+                            "workflow_run_id": workflow_run_id,
                         }
                         for chunk in chunks
                     ]
@@ -1516,6 +1523,121 @@ class DatabaseService:
                     exc_info=True,
                 )
                 raise
+
+    def _failed_chunks_expired(self, retention_days: int) -> ColumnElement[bool]:
+        """Condition on processed_documents: its chunks may be deleted (#454).
+
+        Deleting cannot be undone, so every part must hold and any doubt keeps
+        the chunks:
+
+        * a file document that is 'failed' and was not changed for that long;
+        * it was never indexed: no run of it ever stored vectors, and no run that
+          wrote its chunks succeeded. After a failed refresh the stored chunks are
+          the only text left of a document that used to work, so they stay;
+        * every chunk has a known run and was not edited (an edit moves
+          ingested_at away from created_at). Chunks added by hand have no run;
+        * no dead-letter job is waiting: someone may still repair the document.
+
+        Conversations are excluded: they have no source file to rebuild from.
+        """
+        docs, chunks = self.processed_documents.c, self.document_chunks.c
+        events, jobs = self.ingestion_events.c, self.dead_letter_jobs.c
+        ledger = self.workspace_stats_ledger.c
+        return and_(
+            docs.status == DocumentStatus.FAILED.value,
+            docs.document_type == "file",
+            docs.updated_at < func.now() - timedelta(days=retention_days),
+            exists().where(chunks.processed_document_id == docs.id),
+            ~exists().where(
+                chunks.processed_document_id == docs.id,
+                or_(
+                    chunks.workflow_run_id.is_(None),
+                    chunks.ingested_at.is_distinct_from(chunks.created_at),
+                    exists().where(ledger.workflow_run_id == chunks.workflow_run_id),
+                ),
+            ),
+            ~exists().where(
+                events.document_id == docs.document_id,
+                events.event_type == "stored_weaviate",
+                events.status == "succeeded",
+            ),
+            ~exists().where(
+                jobs.document_id == docs.document_id,
+                jobs.status.in_(self.DEAD_LETTER_UNRESOLVED_STATUSES),
+            ),
+        )
+
+    async def list_expired_failed_chunk_documents(self, retention_days: int) -> list[dict]:
+        """Documents whose failed chunks are old enough to delete (#454)."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        docs = self.processed_documents.c
+        with self.get_session() as session:
+            rows = session.execute(
+                select(docs.document_id, docs.workspace_id, docs.user_id)
+                .where(self._failed_chunks_expired(retention_days))
+                .order_by(docs.id)
+            ).fetchall()
+        return [dict(row._mapping) for row in rows]
+
+    async def delete_expired_failed_chunks(self, document_id: str, retention_days: int) -> int:
+        """Delete one document's failed chunks if that is still allowed (#454).
+
+        Locks the document and its chunks, then checks the condition again: a
+        refresh, edit or reindex may have started since the document was listed.
+        NOWAIT, so this never blocks or deadlocks a user's write; if a row is in
+        use it raises and nothing is deleted.
+
+        Returns:
+            Number of chunks deleted.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        docs, chunks = self.processed_documents, self.document_chunks
+        with self.get_session() as session:
+            doc_pk = session.execute(
+                select(docs.c.id)
+                .where(docs.c.document_id == document_id)
+                .with_for_update(nowait=True)
+            ).scalar_one_or_none()
+            if doc_pk is None:
+                return 0
+            session.execute(
+                select(chunks.c.id)
+                .where(chunks.c.processed_document_id == doc_pk)
+                .with_for_update(nowait=True)
+            ).fetchall()
+            allowed = session.execute(
+                select(docs.c.id).where(
+                    docs.c.id == doc_pk, self._failed_chunks_expired(retention_days)
+                )
+            ).first()
+            if allowed is None:
+                return 0
+
+            result = session.execute(
+                chunks.delete().where(chunks.c.processed_document_id == doc_pk)
+            )
+            # The workspace counters never included a failed run, so only the
+            # document's own count changes.
+            session.execute(docs.update().where(docs.c.id == doc_pk).values(chunk_count=0))
+            deleted = int(result.rowcount or 0)  # type: ignore[attr-defined]
+        logger.info("Deleted chunks of a failed run", document_id=document_id, chunks=deleted)
+        return deleted
+
+    async def touch_document(self, document_id: str) -> None:
+        """Mark a document as recently used, so retention keeps its chunks (#454)."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            session.execute(
+                self.processed_documents.update()
+                .where(self.processed_documents.c.document_id == document_id)
+                .values(updated_at=datetime.now(UTC))
+            )
 
     async def get_document_chunk_count(self, document_id: str) -> int:
         """Return the current `chunk_count` for `document_id`, or 0 if the
