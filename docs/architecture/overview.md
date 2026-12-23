@@ -660,7 +660,11 @@ Each workflow run gets its own staging rows, cleaned up in the workflow's
 doesn't run workflow code), a periodic 15-minute sweep
 (`_periodic_staging_cleanup`) is the actual safety net for a superseded
 run's orphaned staging rows, not the one-time startup sweep the #110 PR
-originally, and incorrectly, cited as sufficient
+originally, and incorrectly, cited as sufficient. The sweep asks Temporal
+whether each run older than 1 hour is over and never deletes rows of an open
+run (#370): no age limit works, because store attempts take up to 2 hours each
+and an activity can wait in a queue without limit. If Temporal is unreachable
+nothing is deleted; runs Temporal no longer knows are swept after 7 days
 ([`docs/developer/learnings.md` #110](../developer/learnings.md#110-a-fixed-workflow-id-turns-a-routine-race-into-a-10-minute-stall-and-terminating-a-workflow-doesnt-stop-its-work-2026-08-06)).
 
 **Compensating writes are themselves fallible — CLAUDE.md's governing rule.**

@@ -11,10 +11,11 @@ Supports dual-namespace operation:
 import asyncio
 import contextlib
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from temporalio.client import Client
+from temporalio.client import Client, WorkflowExecutionStatus
 from temporalio.worker import Worker
 
 from src.config.settings import Settings
@@ -166,8 +167,30 @@ _AUDIT_WORKFLOWS = [
 ]
 
 
-async def _cleanup_stale_staging(settings: Settings) -> None:
-    """Delete staging rows older than 1 hour. Safety net for crashed workflows.
+# Younger runs are not checked, to save Temporal calls: a run that ends normally
+# deletes its own staging rows long before this.
+_STAGING_MIN_AGE = timedelta(hours=1)
+
+# When Temporal no longer knows a run at all (its history passed the namespace
+# retention, or Temporal was reset), delete its rows only after this long.
+_STAGING_UNKNOWN_RUN_AGE = timedelta(days=7)
+
+
+async def _staging_run_has_ended(client: Client, run_id: str, created_at: datetime) -> bool:
+    """Ask Temporal whether the run that wrote these staging rows is over."""
+    async for execution in client.list_workflows(f'RunId = "{run_id}"'):
+        return execution.status not in (None, WorkflowExecutionStatus.RUNNING)
+    return created_at < datetime.now(UTC) - _STAGING_UNKNOWN_RUN_AGE
+
+
+async def _cleanup_stale_staging(settings: Settings, client: Client) -> None:
+    """Delete staging rows left behind by runs that ended without their cleanup.
+
+    Asks Temporal instead of using an age limit (#370). No age proves that a run
+    is over: one Weaviate store attempt may take 2 hours and there are 5, audio
+    extraction may take 3 x 1 hour, and an activity can wait on a busy task queue
+    without any limit. Deleting the rows of an open run makes its next activity
+    retry fail. If Temporal cannot be reached, nothing is deleted.
 
     Called once at worker startup (below) AND repeatedly by
     _periodic_staging_cleanup -- see that function's docstring for why a
@@ -179,14 +202,18 @@ async def _cleanup_stale_staging(settings: Settings) -> None:
         staging = StagingService(settings)
         staging.connect()
         try:
-            deleted = staging.cleanup_stale(max_age_hours=1)
+            deleted = 0
+            for run_id, created_at in staging.list_old_runs(_STAGING_MIN_AGE):
+                if await _staging_run_has_ended(client, run_id, created_at):
+                    staging.cleanup(run_id)
+                    deleted += 1
             if deleted > 0:
-                logger.info("Cleaned stale staging rows", deleted=deleted)
+                logger.info("Cleaned stale staging rows", runs=deleted)
         finally:
             staging.disconnect()
     except Exception as e:
-        # Non-fatal — table may not exist yet on first run
-        logger.debug("Staging cleanup skipped", error=str(e))
+        # Non-fatal: the next pass tries again.
+        logger.warning("Staging cleanup skipped", error=str(e))
 
 
 # How often the periodic staging sweep (below) runs, in addition to the
@@ -208,7 +235,9 @@ _STAGING_SWEEP_INTERVAL_SECONDS = 900  # 15 minutes
 
 
 async def _periodic_staging_cleanup(
-    settings: Settings, interval_seconds: int = _STAGING_SWEEP_INTERVAL_SECONDS
+    settings: Settings,
+    client: Client,
+    interval_seconds: float = _STAGING_SWEEP_INTERVAL_SECONDS,
 ) -> None:
     """Run _cleanup_stale_staging on a fixed interval until cancelled.
 
@@ -218,7 +247,7 @@ async def _periodic_staging_cleanup(
     """
     while True:
         await asyncio.sleep(interval_seconds)
-        await _cleanup_stale_staging(settings)
+        await _cleanup_stale_staging(settings, client)
 
 
 # Often enough for an alert on the backlog; both queries only read rows that are
@@ -337,15 +366,16 @@ async def run_worker(
     # Initialize shared connection pools for activities
     shared_services.initialize(settings)
 
+    client = await create_temporal_client(settings)
+
     # Clean up stale staging rows on startup, then keep sweeping periodically
     # for the lifetime of this worker (#110 blocker 2) -- a startup-only
     # sweep is not sufficient once a terminated (superseded) workflow can
     # orphan staging rows during normal operation, not only on a crash.
-    await _cleanup_stale_staging(settings)
-    staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(settings))
+    await _cleanup_stale_staging(settings, client)
+    staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(settings, client))
     dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
-    client = await create_temporal_client(settings)
     # Registered so the cancel_inflight_ingestion purge activity (inherent#395)
     # can cancel a sibling workflow without opening a second gRPC channel.
     shared_services.set_temporal_client(client)
@@ -482,16 +512,19 @@ class TemporalWorkerManager:
         # Initialize shared connection pools for activities
         shared_services.initialize(self.settings)
 
+        self._client = await create_temporal_client(self.settings)
+
         # Clean up stale staging rows on startup, then keep sweeping
         # periodically for as long as this manager runs (#110 blocker 2) --
         # see _periodic_staging_cleanup's docstring for why a startup-only
         # sweep no longer bounds the leak once TERMINATE_EXISTING can
         # supersede (and thus orphan the staging of) a workflow run.
-        await _cleanup_stale_staging(self.settings)
-        self._staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(self.settings))
+        await _cleanup_stale_staging(self.settings, self._client)
+        self._staging_sweep_task = asyncio.create_task(
+            _periodic_staging_cleanup(self.settings, self._client)
+        )
         self._dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
-        self._client = await create_temporal_client(self.settings)
         self._audit_client = await create_audit_temporal_client(self.settings)
         shared_services.set_temporal_client(self._client)
 

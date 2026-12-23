@@ -50,14 +50,16 @@ class TestPeriodicStagingCleanup:
         settings = MagicMock()
         calls = 0
 
-        async def fake_cleanup(_settings):
+        async def fake_cleanup(_settings, _client):
             nonlocal calls
             calls += 1
 
         # A tiny interval so the test runs fast; real production uses
         # _STAGING_SWEEP_INTERVAL_SECONDS (15 minutes).
         with patch("src.temporal.worker._cleanup_stale_staging", side_effect=fake_cleanup):
-            task = asyncio.create_task(_periodic_staging_cleanup(settings, interval_seconds=0.01))
+            task = asyncio.create_task(
+                _periodic_staging_cleanup(settings, MagicMock(), interval_seconds=0.01)
+            )
             # Give the loop enough wall-clock time for several sweeps.
             await asyncio.sleep(0.06)
             task.cancel()
@@ -79,12 +81,14 @@ class TestPeriodicStagingCleanup:
         settings = MagicMock()
         calls = 0
 
-        async def fake_cleanup(_settings):
+        async def fake_cleanup(_settings, _client):
             nonlocal calls
             calls += 1
 
         with patch("src.temporal.worker._cleanup_stale_staging", side_effect=fake_cleanup):
-            task = asyncio.create_task(_periodic_staging_cleanup(settings, interval_seconds=10))
+            task = asyncio.create_task(
+                _periodic_staging_cleanup(settings, MagicMock(), interval_seconds=10)
+            )
             await asyncio.sleep(0)  # let the task start and hit its first sleep
             assert calls == 0
             task.cancel()

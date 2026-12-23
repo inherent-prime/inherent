@@ -66,6 +66,7 @@ All notable changes to Inherent are documented here. The format follows
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 - **Retrying a dead-letter job no longer replays outdated content or corrupts its state.** A job whose document was deleted, repaired or has a newer failure is closed instead of replayed (`409`). A failed conversation flush or an invalid message now returns `409`; before, the retry reported success, left the job `retrying` forever and recorded a duplicate. A retry that fails again keeps its `retry_count` on the new job and closes the old one as `superseded`. A retried document keeps its uploader and source link. (#370)
 - **Outdated dead-letter jobs no longer stay `pending` forever.** Every 60 seconds the ingestion worker closes jobs whose document was deleted (`expired`), later ingested successfully (`resolved`) or failed again (`superseded`), including jobs from older versions. Jobs are kept, only their status changes. **Upgrade:** expect the pending count to drop after the first start; review closed jobs with `GET /dead-letter?workspace_id=...&status=expired`. (#370)
+- **Long ingestions no longer lose their intermediate data after 1 hour.** The cleanup of old staging rows also deleted rows of runs that were still open, so a later retry failed with `No chunks found in staging` and the document was marked `failed`. The cleanup now asks Temporal whether a run is over and never touches open runs. (#370)
 
 ### Removed
 
