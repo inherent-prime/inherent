@@ -448,6 +448,9 @@ class TemporalWorkerManager:
         # Initialize shared connection pools for activities
         shared_services.initialize(self.settings)
 
+        # Same as run_worker: show the unstamped-collections warning now (#408).
+        await asyncio.to_thread(shared_services.get_weaviate_service)
+
         # Clean up stale staging rows on startup, then keep sweeping
         # periodically for as long as this manager runs (#110 blocker 2) --
         # see _periodic_staging_cleanup's docstring for why a startup-only
