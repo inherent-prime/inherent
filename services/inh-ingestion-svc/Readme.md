@@ -113,7 +113,9 @@ Dead-letter status lifecycle: `pending` -> `retrying` (via retry) -> `resolved` 
 re-triggered workflow run completes successfully, or back to `pending` if the retry call itself
 failed, or `abandoned` via the abandon route. A retry whose run fails again gets a new `pending`
 row that keeps the `retry_count`; the old row becomes `superseded`. A job whose document was
-deleted becomes `expired`. `resolved` has no dedicated endpoint -- it is
+deleted becomes `expired`. The worker checks for such outdated jobs every 60 seconds and also
+marks a job `resolved` if a later run succeeded but could not record it. It never closes
+conversation jobs or invalid messages; use the abandon route for those. Rows are never deleted. `resolved` has no dedicated endpoint -- it is
 written best-effort by `DocumentIngestionWorkflow`'s success path
 (`resolve_dead_letter_jobs` activity -> `DatabaseService.resolve_dead_letter_jobs_for_document`),
 keyed on `document_id`, and only advances rows still in `pending` or `retrying` (#249, #287).

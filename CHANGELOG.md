@@ -65,6 +65,7 @@ All notable changes to Inherent are documented here. The format follows
 - `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is now `0.8.0`, in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 - **Retrying a dead-letter job no longer replays outdated content or corrupts its state.** A job whose document was deleted, repaired or has a newer failure is closed instead of replayed (`409`). A failed conversation flush or an invalid message now returns `409`; before, the retry reported success, left the job `retrying` forever and recorded a duplicate. A retry that fails again keeps its `retry_count` on the new job and closes the old one as `superseded`. A retried document keeps its uploader and source link. (#370)
+- **Outdated dead-letter jobs no longer stay `pending` forever.** Every 60 seconds the ingestion worker closes jobs whose document was deleted (`expired`), later ingested successfully (`resolved`) or failed again (`superseded`), including jobs from older versions. Jobs are kept, only their status changes. **Upgrade:** expect the pending count to drop after the first start; review closed jobs with `GET /dead-letter?workspace_id=...&status=expired`. (#370)
 
 ### Removed
 

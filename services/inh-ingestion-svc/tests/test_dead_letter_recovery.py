@@ -420,6 +420,16 @@ class TestMaintenance:
         await self._run_once(db_service)
         assert value("pending", "document") == documents + 1
 
+    async def test_outdated_rows_are_closed_before_counting(self, db_service):
+        doc = _doc_id()
+        job = await _fail(db_service, doc)
+        await db_service.delete_document(doc, WS)
+
+        await self._run_once(db_service)
+
+        assert (await _job(db_service, job))["status"] == "expired"
+        assert await db_service.get_dead_letter_jobs(WS) == []
+
     async def test_database_error_does_not_stop_the_loop(self):
         from src.temporal.worker import _periodic_dead_letter_maintenance
 

@@ -227,7 +227,7 @@ _DEAD_LETTER_INTERVAL_SECONDS = 60
 
 
 async def _maintain_dead_letters() -> None:
-    """Refresh the dead-letter backlog gauge (#370).
+    """Close outdated dead-letter rows, then refresh the backlog gauge (#370).
 
     Never raises: on an error the gauge keeps its last value until the next pass.
     """
@@ -236,6 +236,7 @@ async def _maintain_dead_letters() -> None:
 
     try:
         db_service = get_db_service()
+        await db_service.reconcile_dead_letter_jobs()
         counts = await db_service.count_unresolved_dead_letter_jobs()
         for (status, kind), total in counts.items():
             DEAD_LETTER_JOBS.labels(status=status, kind=kind).set(total)

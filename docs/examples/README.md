@@ -1016,7 +1016,8 @@ document is processed again) or `pending` again (the retry attempt itself failed
 see below) or `abandoned` (an operator gave up on it via `POST .../abandon`). Two more states
 close a job that is no longer an open failure (#370): `superseded` (a newer job for the same
 document holds the current failure; it keeps the `retry_count`) and `expired` (the document was
-deleted). `resolved` is set
+deleted). The worker closes such jobs every 60 seconds; list them with `status=superseded` or
+`status=expired`. `resolved` is set
 automatically — there is no endpoint for it. It is written best-effort by the document-ingestion
 workflow's success path, keyed on the job's `document_id`: a successful ingestion resolves every
 one of that document's rows in either unresolved status — `retrying` (#249) **and** `pending`
