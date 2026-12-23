@@ -282,6 +282,25 @@ jobs:
             exit 1
           fi
 
+      # #264: the Compose lanes turn rate limiting off because their benchmarks
+      # exceed the limit. This starts the real API process with tiny limits
+      # against real Valkey and the Postgres service above, and takes about
+      # 10 s. The test skips when its URLs are unset, so skips fail the step.
+      - name: Live rate-limit E2E (skips forbidden)
+        if: ${{ matrix.service == 'inh-public-api-svc' }}
+        env:
+          RATE_LIMIT_E2E_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/knowledge_base
+          RATE_LIMIT_E2E_REDIS_URL: redis://localhost:6379
+        run: |
+          set -o pipefail
+          docker run -d --name rate-limit-valkey -p 127.0.0.1:6379:6379 valkey/valkey:8-alpine
+          timeout 30 bash -c 'until docker exec rate-limit-valkey valkey-cli ping; do sleep 1; done'
+          uv run pytest tests/integration/test_rate_limit_live.py --no-cov -rs | tee pytest.log
+          if grep -q '^SKIPPED' pytest.log; then
+            echo "::error::Rate-limit E2E skipped. CI must run it against real services (#264)."
+            exit 1
+          fi
+
       # Risk-based per-core-module coverage floors (#38). The Test step above
       # writes a .coverage file (pyproject addopts adds --cov); here we re-read
       # it and enforce a floor for each high-risk core module. POLICY: each
