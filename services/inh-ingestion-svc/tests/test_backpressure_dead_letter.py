@@ -187,7 +187,7 @@ def test_concurrency_limit_falls_back_to_max_workers():
 
 
 def test_reconstruct_original_message_round_trips_through_trigger_mapping():
-    """A dead-letter retry must keep chunking_strategy and correlation_id (#198, #411)."""
+    """A retry must keep chunking_strategy (#198), correlation_id (#411), uploader and source link (#370)."""
     from src.models.document import DocumentUploadMessage
     from src.temporal.trigger import TemporalWorkflowTrigger
 
@@ -207,6 +207,8 @@ def test_reconstruct_original_message_round_trips_through_trigger_mapping():
         timestamp="2026-06-21T00:00:00+00:00",
         chunking_strategy="tokens",
         correlation_id="req-1",
+        uploaded_by="uploader-1",
+        source_url="https://drive.example.com/file/1",
     )
     trigger = TemporalWorkflowTrigger.__new__(TemporalWorkflowTrigger)
     trigger.settings = MagicMock(workspace_vertical_packs={})
@@ -215,3 +217,5 @@ def test_reconstruct_original_message_round_trips_through_trigger_mapping():
     replay = DocumentUploadMessage(**msg)
     assert replay.chunking_strategy == "tokens"
     assert replay.correlation_id == "req-1"
+    assert replay.uploaded_by == "uploader-1"
+    assert replay.source_url == "https://drive.example.com/file/1"

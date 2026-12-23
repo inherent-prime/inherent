@@ -52,6 +52,15 @@ async def record_dead_letter(input: RecordDeadLetterInput) -> bool:
         error_type=input.error_type,
         dedup_key=input.dedup_key,
     )
+    # If this run was itself a retry, its old row is now superseded by this one.
+    # The failure is already recorded, so an error here must not fail the activity;
+    # the periodic sweep closes the old row later.
+    try:
+        await db_service.reconcile_dead_letter_jobs(document_id=input.document_id)
+    except Exception as e:
+        logger.warning(
+            "Could not close older dead-letter rows", document_id=input.document_id, error=str(e)
+        )
 
     logger.info(
         "Recorded dead-letter job",

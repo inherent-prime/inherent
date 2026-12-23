@@ -236,10 +236,29 @@ class TestRetryGuardMatchesResolveScope:
         mock_settings.temporal_task_queue = "document-ingestion"
         mock_settings.log_level = "INFO"
 
-        job = {"id": 7, "document_id": "doc-287", "workspace_id": "ws-1", "status": status}
+        job = {
+            "id": 7,
+            "document_id": "doc-287",
+            "workspace_id": "ws-1",
+            "status": status,
+            "original_message": {
+                "event_type": "document.uploaded",
+                "document_id": "doc-287",
+                "workspace_id": "ws-1",
+                "user_id": "user-1",
+                "filename": "a.txt",
+                "original_filename": "a.txt",
+                "content_type": "text/plain",
+                "size_bytes": 1,
+                "storage_backend": "local",
+                "storage_path": "ws-1/a.txt",
+                "timestamp": "2026-01-01T00:00:00Z",
+            },
+        }
 
         mock_db = MagicMock()
         mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
+        mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
         mock_db.update_dead_letter_status = AsyncMock(return_value=True)
 
         with (

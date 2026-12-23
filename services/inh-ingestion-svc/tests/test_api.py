@@ -665,12 +665,14 @@ class TestDeadLetterRetrySupersedePolicy:
             mock_db.get_dead_letter_job = AsyncMock(
                 return_value={
                     "id": 1,
+                    "document_id": "doc_001",
                     "status": "pending",
                     "workspace_id": "ws_001",
                     "original_message": _DEAD_LETTER_ORIGINAL_MESSAGE,
                 }
             )
-            mock_db.increment_dead_letter_retry = AsyncMock()
+            mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
+            mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
             mock_db.update_dead_letter_status = AsyncMock()
             mock_get_db.return_value = mock_db
 
@@ -714,12 +716,14 @@ class TestDeadLetterRetrySupersedePolicy:
                 mock_db.get_dead_letter_job = AsyncMock(
                     return_value={
                         "id": 1,
+                        "document_id": "doc_001",
                         "status": "pending",
                         "workspace_id": "ws_001",
                         "original_message": _DEAD_LETTER_ORIGINAL_MESSAGE,
                     }
                 )
-                mock_db.increment_dead_letter_retry = AsyncMock()
+                mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
+                mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
                 mock_db.update_dead_letter_status = AsyncMock()
                 mock_get_db.return_value = mock_db
 
@@ -729,7 +733,9 @@ class TestDeadLetterRetrySupersedePolicy:
                 )
 
             assert resp.status_code == 500
-            mock_db.update_dead_letter_status.assert_awaited_once_with(1, "pending")
+            mock_db.update_dead_letter_status.assert_awaited_once_with(
+                1, "pending", expected_status="retrying"
+            )
 
             # The actual Temporal call must NOT have asked to supersede.
             from temporalio.common import WorkflowIDConflictPolicy

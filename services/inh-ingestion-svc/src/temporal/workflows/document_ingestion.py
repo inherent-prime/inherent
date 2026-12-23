@@ -236,6 +236,10 @@ class DocumentIngestionWorkflow:
             # the producer trace id (#411), or it silently changes behaviour.
             "chunking_strategy": input.chunking_strategy,
             "correlation_id": input.correlation_id,
+            # Same for the uploader and the source link: without them a retried
+            # document lost both (#370).
+            "uploaded_by": input.uploaded_by,
+            "source_url": input.source_url,
         }
 
     async def _record_dead_letter_best_effort(

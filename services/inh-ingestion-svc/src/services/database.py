@@ -120,7 +120,12 @@ class DatabaseService:
     #                  resolving it would erase that decision.
     #   'resolved'  -- already terminal; re-writing it would churn
     #                  ``resolved_at`` to the wrong (later) timestamp.
+    #   'superseded', 'expired' -- see reconcile_dead_letter_jobs (#370).
     DEAD_LETTER_UNRESOLVED_STATUSES = ("pending", "retrying")
+
+    # error_type prefix of rows written by ConversationMemoryWorkflow. They hold
+    # a batch of turns, not an upload event, so they cannot be replayed (#370).
+    CONVERSATION_ERROR_TYPE_PREFIX = "conversation_flush_"
 
     def __init__(self, settings: Settings):
         """Initialize database service."""
@@ -2587,6 +2592,21 @@ class DatabaseService:
         if not self.engine:
             raise RuntimeError("Database not connected")
 
+        # A failed retry is a new run, so it gets a new row. Carry the count over,
+        # or a document that fails every retry always reads retry_count=0 (#370).
+        retry_count: Any = 0
+        if not error_type.startswith(self.CONVERSATION_ERROR_TYPE_PREFIX):
+            previous = self.dead_letter_jobs.alias("previous")
+            retry_count = (
+                select(func.coalesce(func.max(previous.c.retry_count), 0))
+                .where(
+                    previous.c.document_id == document_id,
+                    previous.c.workspace_id == workspace_id,
+                    previous.c.status == "retrying",
+                )
+                .scalar_subquery()
+            )
+
         with self.get_session() as session:
             now = datetime.now(UTC)
             # Upsert-do-nothing on (document_id, workflow_run_id, dedup_key):
@@ -2608,7 +2628,7 @@ class DatabaseService:
                     error_message=error_message,
                     error_type=error_type,
                     dedup_key=dedup_key,
-                    retry_count=0,
+                    retry_count=retry_count,
                     status="pending",
                     created_at=now,
                     updated_at=now,
@@ -2645,8 +2665,9 @@ class DatabaseService:
         workspace_id: str,
         status: str | None = "pending",
         limit: int = 50,
+        before_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Get dead-letter jobs, always scoped to a workspace.
+        """Get dead-letter jobs, newest first, always scoped to a workspace.
 
         Args:
             workspace_id: REQUIRED workspace scope. This method's only
@@ -2675,6 +2696,7 @@ class DatabaseService:
                 the workspace the caller already proved it owns. Default
                 ``'pending'``.
             limit: Maximum results to return.
+            before_id: Only jobs with a smaller id (page cursor, #370).
 
         Returns:
             List of dead-letter job records, all belonging to workspace_id.
@@ -2700,9 +2722,12 @@ class DatabaseService:
 
             if status:
                 query = query.where(self.dead_letter_jobs.c.status == status)
+            if before_id is not None:
+                query = query.where(self.dead_letter_jobs.c.id < before_id)
 
+            # By id, not created_at: before_id must match the sort order.
             results = session.execute(
-                query.order_by(self.dead_letter_jobs.c.created_at.desc()).limit(limit)
+                query.order_by(self.dead_letter_jobs.c.id.desc()).limit(limit)
             ).fetchall()
 
             return [dict(row._mapping) for row in results]
@@ -2733,6 +2758,7 @@ class DatabaseService:
         job_id: int,
         status: str,
         resolved_at: datetime | None = None,
+        expected_status: str | None = None,
     ) -> bool:
         """Update the status of a dead-letter job.
 
@@ -2740,6 +2766,7 @@ class DatabaseService:
             job_id: The dead-letter job identifier
             status: New status ('pending', 'retrying', 'resolved', 'abandoned')
             resolved_at: Optional resolution timestamp
+            expected_status: When set, update only a row still in this status
 
         Returns:
             True if updated
@@ -2755,10 +2782,11 @@ class DatabaseService:
             if resolved_at is not None:
                 values["resolved_at"] = resolved_at
 
+            conditions = [self.dead_letter_jobs.c.id == job_id]
+            if expected_status is not None:
+                conditions.append(self.dead_letter_jobs.c.status == expected_status)
             result = session.execute(
-                self.dead_letter_jobs.update()
-                .where(self.dead_letter_jobs.c.id == job_id)
-                .values(**values)
+                self.dead_letter_jobs.update().where(*conditions).values(**values)
             )
             return bool(result.rowcount > 0)  # type: ignore[return-value]
 
@@ -2828,14 +2856,104 @@ class DatabaseService:
             )
             return int(result.rowcount)  # type: ignore[return-value]
 
-    async def increment_dead_letter_retry(self, job_id: int) -> bool:
-        """Increment the retry count and set status to 'retrying'.
+    async def reconcile_dead_letter_jobs(self, document_id: str | None = None) -> dict[str, int]:
+        """Close unresolved rows that no longer describe an open failure (#370).
+
+        * ``resolved``: a later run of the document succeeded, but its
+          best-effort resolve did not land. Proof is the stats ledger, written
+          only after both stores succeeded; ``status='processed'`` is not
+          enough, because it is set before the vectors are written.
+        * ``expired``: the document row is gone, so the document was deleted.
+          Rows without a run id are left alone: such a message was rejected
+          before any document row was created for it.
+        * ``superseded``: a newer unresolved row exists for the same document.
+          That one carries the current failure and payload.
+
+        Conversation rows are never closed here: a conversation whose first
+        flush failed has no document row either, and each row holds different
+        turns. Rows are kept in the table, only their status changes.
+
+        Args:
+            document_id: Limit to one document; None covers every workspace
+                (maintenance only: it returns counts, never rows).
+
+        Returns:
+            Number of rows moved to each status.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            rows = session.execute(
+                text(
+                    """
+                    WITH candidates AS (
+                        SELECT d.id,
+                            CASE
+                                WHEN p.id IS NULL AND d.workflow_run_id IS NOT NULL
+                                    THEN 'expired'
+                                WHEN p.status = 'processed'
+                                    AND p.workspace_id = d.workspace_id
+                                    AND p.active_run_id IS DISTINCT FROM d.workflow_run_id
+                                    AND EXISTS (
+                                        SELECT 1 FROM workspace_stats_ledger l
+                                        WHERE l.workflow_run_id = p.active_run_id
+                                          AND l.applied_at > d.created_at
+                                    ) THEN 'resolved'
+                                WHEN d.workflow_run_id IS NOT NULL
+                                    AND EXISTS (
+                                        SELECT 1 FROM dead_letter_jobs n
+                                        WHERE n.document_id = d.document_id
+                                          AND n.workspace_id = d.workspace_id
+                                          AND n.id > d.id
+                                          AND n.workflow_run_id IS NOT NULL
+                                          AND n.status IN ('pending', 'retrying')
+                                          AND NOT starts_with(n.error_type, :conversation)
+                                    ) THEN 'superseded'
+                            END AS new_status
+                        FROM dead_letter_jobs d
+                        LEFT JOIN processed_documents p ON p.document_id = d.document_id
+                        WHERE d.status IN ('pending', 'retrying')
+                          AND NOT starts_with(d.error_type, :conversation)
+                          AND (CAST(:document_id AS TEXT) IS NULL
+                               OR d.document_id = :document_id)
+                        FOR UPDATE OF d SKIP LOCKED
+                    )
+                    UPDATE dead_letter_jobs j
+                    SET status = c.new_status, resolved_at = NOW(), updated_at = NOW()
+                    FROM candidates c
+                    WHERE j.id = c.id AND c.new_status IS NOT NULL
+                    RETURNING j.id, j.document_id, j.status
+                    """
+                ),
+                {
+                    "document_id": document_id,
+                    "conversation": self.CONVERSATION_ERROR_TYPE_PREFIX,
+                },
+            ).fetchall()
+
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row.status] = counts.get(row.status, 0) + 1
+            logger.info(
+                "Closed outdated dead-letter job",
+                job_id=row.id,
+                document_id=row.document_id,
+                status=row.status,
+            )
+        return counts
+
+    async def increment_dead_letter_retry(self, job_id: int, *, expected_status: str) -> bool:
+        """Claim a job for retry: count the attempt and set it to 'retrying'.
 
         Args:
             job_id: The dead-letter job identifier
+            expected_status: The status the caller read. If the row has changed
+                since, nothing is written, so two concurrent retries cannot both
+                claim it and a resolved row is never reopened.
 
         Returns:
-            True if updated
+            True if claimed
         """
         if not self.engine:
             raise RuntimeError("Database not connected")
@@ -2848,10 +2966,10 @@ class DatabaseService:
                     SET retry_count = retry_count + 1,
                         status = 'retrying',
                         updated_at = NOW()
-                    WHERE id = :job_id
+                    WHERE id = :job_id AND status = :expected_status
                 """
                 ),
-                {"job_id": job_id},
+                {"job_id": job_id, "expected_status": expected_status},
             )
             return bool(result.rowcount > 0)  # type: ignore[return-value]
 

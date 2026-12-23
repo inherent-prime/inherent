@@ -642,7 +642,11 @@ it. That retry path passes `supersede_running=False`
 default — because a dead-letter replay is a payload that already failed
 once, possibly superseded since by a corrected upload; superseding a
 healthy newer run with a stale replayed one would silently discard the
-newer content (§3.2's exact hazard, from the other direction).
+newer content (§3.2's exact hazard, from the other direction). The bulk
+`POST /dead-letter/retry` uses the same function
+(`src/services/dead_letter_replay.py`), which first closes the row if its
+document was deleted (`expired`) or has a newer failure (`superseded`) or a
+newer success (`resolved`), so neither path can replay outdated content (#370).
 
 **Staging and the 4MB limit.** Temporal's gRPC transport caps a single
 payload at 4MB — too small for extracted text or chunk arrays from a large
