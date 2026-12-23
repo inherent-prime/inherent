@@ -21,8 +21,10 @@ from tests.evals.eval_gate import (
     format_regressions,
     load_doc_keys,
     load_metrics,
+    load_qrels_answer_count,
     load_qrels_query_count,
     main,
+    metric_tolerances,
     min_detectable_delta,
     ratchet_baseline,
 )
@@ -328,6 +330,27 @@ def test_load_qrels_query_count_dedupes_multi_line_queries(tmp_path):
         )
     )
     assert load_qrels_query_count(path) == 1
+
+
+def test_answer_metric_tolerance_comes_from_the_answer_query_count(tmp_path):
+    """``answer@5`` averages over fewer queries, so one miss is a bigger step (#199)."""
+    path = tmp_path / "qrels.jsonl"
+    path.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {"query_id": "q1", "document_id": "d1", "relevance": 3, "answer": "x"},
+                {"query_id": "q1", "document_id": "d2", "relevance": 2, "answer": "x"},
+                {"query_id": "q2", "document_id": "d1", "relevance": 3},
+            ]
+        )
+    )
+    assert load_qrels_answer_count(path) == 1
+    assert load_qrels_answer_count(tmp_path / "nope.jsonl") == 0
+
+    baseline = {"semantic": {"recall@5": 0.9, "answer@5": 0.9}}
+    tolerances = metric_tolerances(baseline, num_queries=100, num_answer_queries=20)
+    assert tolerances == {"recall@5": pytest.approx(0.02), "answer@5": pytest.approx(0.05)}
 
 
 def test_load_qrels_query_count_missing_file_returns_zero(tmp_path):

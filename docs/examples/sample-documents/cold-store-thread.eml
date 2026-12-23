@@ -1,0 +1,50 @@
+From: Mira Solberg <mira.solberg@example.com>
+To: Anneke Visser <anneke.visser@example.com>, Priya Raman <priya.raman@example.com>
+Cc: Oskar Lind <oskar.lind@example.com>
+Date: Thu, 12 Mar 2026 16:42:00 +0100
+Subject: Re: Cold store 3 temperature alarm
+Message-ID: <cold-store-3-4@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+Hi both,
+
+I went through the logger data for cold store 3 this afternoon. The alarm at
+02:17 on Tuesday was real. The air temperature climbed from minus 21 to minus
+9 degrees over fifty minutes and then recovered on its own. The door contact
+never opened, so nobody left the door ajar. The compressor current drops to
+zero for the same fifty minutes, which points at the compressor and not at
+the sensor.
+
+The root cause is a failed defrost relay. It stuck in the defrost position and
+held the compressor off until it cooled down and released. I have swapped it
+for the spare from the workshop shelf. I propose we also replace the matching
+relay in cold store 1, because both units came from the same delivery and have
+the same running hours.
+
+Priya, about the samples: the racks closest to the evaporator stayed below
+minus 15 for the whole event. The two racks next to the door did not. Those
+are racks 7 and 8, and they hold the enzyme aliquots from the February batch.
+I would treat them as suspect until you have run an activity test.
+
+Oskar, the cost is small. The relay is 38 euro and I spent two hours on it. No
+insurance claim is needed unless the February aliquots have to be remade.
+
+Next steps from my side: I will add a second alarm that calls the duty phone
+when the compressor has been off for more than fifteen minutes. The current
+alarm only looks at air temperature, and that is why we heard about it forty
+minutes late.
+
+Mira
+
+On Thu, 12 Mar 2026 at 09:05, Priya Raman wrote:
+> Anneke, please do not move anything out of cold store 3 yet. If the racks
+> did warm up I need to know which ones before we pool the aliquots. Can
+> somebody confirm whether the temperature reading was the sensor or the air?
+
+On Wed, 11 Mar 2026 at 17:30, Anneke Visser wrote:
+> The night guard reported a high temperature alarm on cold store 3 at 02:57
+> on Tuesday. By the time he reached the building the display was back to
+> normal, so he reset it and wrote it in the log book. Mira, could you check
+> the unit when you are back from Bergen?
