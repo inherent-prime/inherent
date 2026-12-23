@@ -339,10 +339,13 @@ class TestDeleteActivitiesIdempotent:
         assert (first, second) == (True, False)
 
     @pytest.mark.asyncio
-    async def test_purge_weaviate_collection_no_weaviate_service_is_safe(self):
-        with patch("src.temporal.shared_services.get_weaviate_service", return_value=None):
-            result = await purge_weaviate_collection(_input())
-        assert result is False
+    async def test_unavailable_weaviate_fails_the_delete(self):
+        """#450: "could not delete" must not look like "nothing to delete"."""
+        with (
+            patch("src.temporal.shared_services.get_weaviate_service", return_value=None),
+            pytest.raises(RuntimeError, match="Weaviate is unavailable"),
+        ):
+            await purge_weaviate_collection(_input())
 
     @patch("src.config.settings.get_settings", return_value=MagicMock())
     @patch("src.services.audit_mongo_writer.delete_workspace_audit_logs")
@@ -397,7 +400,7 @@ class TestVerifyPurgeDetectsResidue:
         assert report["weaviate_collection_objects"] == 7
         assert report["audit_logs"] == 2
         # Not all zero -- a caller computing `verified` from this must see False.
-        assert not all(v <= 0 for v in report.values())
+        assert not all(v == 0 for v in report.values())
 
     @patch("src.config.settings.get_settings", return_value=MagicMock())
     @patch("src.services.audit_mongo_writer.count_workspace_audit_logs")
@@ -421,7 +424,7 @@ class TestVerifyPurgeDetectsResidue:
 
         report = await verify_purge(_input(retain_audit_logs=False))
 
-        assert all(v <= 0 for v in report.values())
+        assert all(v == 0 for v in report.values())
 
     @patch("src.services.audit_mongo_writer.count_workspace_audit_logs")
     @patch("src.temporal.shared_services.get_weaviate_service")
@@ -442,6 +445,43 @@ class TestVerifyPurgeDetectsResidue:
 
         assert "audit_logs" not in report
         mock_count_audit.assert_not_called()
+
+
+class TestVerifyPurgeNeverGuesses:
+    """#450: a store that cannot be checked fails the verification."""
+
+    async def _verify(self, *, pg=None, weaviate=None, mongo=None, no_weaviate=False):
+        db = MagicMock(count_workspace_residue=AsyncMock(return_value={}, side_effect=pg))
+        wv = MagicMock()
+        wv.workspace_collection_object_count = MagicMock(return_value=0, side_effect=weaviate)
+        with (
+            patch("src.temporal.shared_services.get_db_service", return_value=db),
+            patch(
+                "src.temporal.shared_services.get_weaviate_service",
+                return_value=None if no_weaviate else wv,
+            ),
+            patch("src.config.settings.get_settings", return_value=MagicMock()),
+            patch(
+                "src.services.audit_mongo_writer.count_workspace_audit_logs",
+                AsyncMock(return_value=0, side_effect=mongo),
+            ),
+        ):
+            return await verify_purge(_input())
+
+    @pytest.mark.asyncio
+    async def test_everything_reachable(self):
+        assert await self._verify() == {"weaviate_collection_objects": 0, "audit_logs": 0}
+
+    @pytest.mark.parametrize("store", ["pg", "weaviate", "mongo"])
+    @pytest.mark.asyncio
+    async def test_unreachable_store_raises(self, store):
+        with pytest.raises(ConnectionError):
+            await self._verify(**{store: ConnectionError("down")})
+
+    @pytest.mark.asyncio
+    async def test_no_weaviate_client_raises(self):
+        with pytest.raises(RuntimeError, match="Weaviate is unavailable"):
+            await self._verify(no_weaviate=True)
 
 
 # =========================================================================
@@ -491,12 +531,14 @@ class TestRecordPurgeReceipt:
 
     @patch("src.temporal.shared_services.get_db_service")
     @pytest.mark.asyncio
-    async def test_verified_false_when_residue_remains(self, mock_get_db):
+    @pytest.mark.parametrize("left", [1, -1])
+    async def test_verified_false_when_residue_remains(self, mock_get_db, left):
+        """-1 was once used for "could not count" and passed as verified (#450)."""
         mock_db = MagicMock()
         mock_db.record_purge_receipt = AsyncMock(return_value=None)
         mock_get_db.return_value = mock_db
 
-        await record_purge_receipt(_input(), "purge-ws_purge_1", {"a": 1}, {"a": 1})
+        await record_purge_receipt(_input(), "purge-ws_purge_1", {"a": 1}, {"a": left})
 
         _, kwargs = mock_db.record_purge_receipt.call_args
         assert kwargs["verified"] is False

@@ -16,13 +16,17 @@ Operator-triggered, idempotent. Steps run in a fixed order that matters:
    `retain_audit_logs` opted out -- see PurgeWorkspaceInput's docstring for
    why the default is to purge).
 4. Revoke (not delete) API keys scoped to the workspace.
-5. `mark_workspace_purged` -- terminal state.
-6. `verify_purge` -- count residue per store. This IS the proof-of-purge
-   report the issue asks for.
-7. `record_purge_receipt` -- durable, content-free record of the whole run.
+5. `verify_purge` -- count residue per store. This IS the proof-of-purge
+   report the issue asks for. A store that cannot be checked fails the
+   purge; it is never counted as empty.
+6. `record_purge_receipt` -- durable, content-free record of the whole run.
+7. `mark_workspace_purged` -- terminal state, only when nothing is left.
 8. `publish_workspace_purged` -- tell downstream mirrors to drop the workspace
-   (#450). Best-effort: the data is already gone, so a failed publish must not
-   fail the purge.
+   (#450), only when nothing is left. Best-effort: the data is already gone,
+   so a failed publish must not fail the purge.
+
+If a step runs out of retries the workflow fails and the workspace stays
+`purging`, which still refuses new writes. Running the purge again finishes it.
 
 Every activity is independently idempotent (see purge.py's module
 docstring), so if this workflow is re-run for the same workspace after a
@@ -108,24 +112,22 @@ class PurgeWorkspaceWorkflow:
             retry_policy=_DEFAULT_RETRY,
         )
 
-        # 5. Terminal state.
-        await workflow.execute_activity(
-            "mark_workspace_purged",
-            input,
-            start_to_close_timeout=timedelta(seconds=30),
-            retry_policy=_DEFAULT_RETRY,
-        )
+        # `patched`: purges started before #450 marked the workspace purged
+        # before verifying and announced nothing. They must replay that way.
+        verifies_first = workflow.patched("verify-before-purged-450")
+        if not verifies_first:
+            await self._mark_purged(input)
 
-        # 6. Verify: this is the proof-of-purge report.
+        # 5. Verify: this is the proof-of-purge report.
         counts_after = await workflow.execute_activity(
             "verify_purge",
             input,
             start_to_close_timeout=timedelta(seconds=60),
             retry_policy=_DEFAULT_RETRY,
         )
-        verified = all(count <= 0 for count in counts_after.values())
+        verified = all(count == 0 for count in counts_after.values())
 
-        # 7. Durable, content-free receipt.
+        # 6. Durable, content-free receipt.
         await workflow.execute_activity(
             "record_purge_receipt",
             args=[input, purge_workflow_id, counts_before, counts_after],
@@ -133,9 +135,10 @@ class PurgeWorkspaceWorkflow:
             retry_policy=_DEFAULT_RETRY,
         )
 
-        # 8. Announce it (#450). `patched`: purges started before this step
-        # existed must replay without it.
-        if workflow.patched("publish-workspace-purged-450"):
+        # 7 and 8. Only a verified purge is finished. Otherwise the workspace
+        # stays `purging`, still refusing writes, until the purge is run again.
+        if verifies_first and verified:
+            await self._mark_purged(input)
             try:
                 await workflow.execute_activity(
                     "publish_workspace_purged",
@@ -165,4 +168,12 @@ class PurgeWorkspaceWorkflow:
             # would skip) -- not "found rows to delete", which would read
             # False for an already-empty workspace re-run.
             audit_logs_purged=not input.retain_audit_logs,
+        )
+
+    async def _mark_purged(self, input: PurgeWorkspaceInput) -> None:
+        await workflow.execute_activity(
+            "mark_workspace_purged",
+            input,
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=_DEFAULT_RETRY,
         )

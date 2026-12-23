@@ -223,12 +223,14 @@ class PurgeWorkspaceReportResponse(BaseModel):
 
     ``residue``/``verified``/``receipt`` are only populated once the purge
     workflow has completed -- while it is still running, ``status`` is
-    ``"purging"`` and those fields are ``None``.
+    ``"purging"`` and those fields are ``None``. ``"failed"`` means it stopped
+    without finishing (for example a store was unreachable): the workspace still
+    refuses writes, and POSTing the purge again finishes it.
     """
 
     purge_workflow_id: str
     workspace_id: str
-    status: Literal["purging", "completed", "not_found"]
+    status: Literal["purging", "completed", "failed", "not_found"]
     residue: dict[str, int] | None = None
     verified: bool | None = None
     receipt: dict[str, object] | None = None
@@ -1170,6 +1172,17 @@ def create_app(settings: Settings) -> FastAPI:
                 purge_workflow_id=purge_workflow_id,
                 workspace_id=workspace_id,
                 status="not_found",
+            )
+
+        if description.status is not None and description.status.name not in (
+            "RUNNING",
+            "CONTINUED_AS_NEW",
+            "COMPLETED",
+        ):
+            return PurgeWorkspaceReportResponse(
+                purge_workflow_id=purge_workflow_id,
+                workspace_id=workspace_id,
+                status="failed",
             )
 
         if description.status is None or description.status.name != "COMPLETED":

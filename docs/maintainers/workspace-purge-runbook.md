@@ -21,9 +21,12 @@ touched and hands back a report proving zero residue.
 | MongoDB | `audit_logs` referencing the workspace | **purged by default** — see "Audit log retention" below |
 | API keys | every active key scoped to the workspace | **revoked, not deleted** — see "Why revoke, not delete" below |
 
-Nothing to purge today for: per-workspace object storage (this codebase has
-none — `StorageService` only fetches from a caller-supplied source URL, it
-holds nothing durable of its own to delete) and Redis/Valkey (the message
+**Not purged: the original uploaded files.** public-api stores every upload in
+the S3 bucket under `<workspace_id>/`. The purge neither deletes nor counts
+them, and `verified` does not cover them. Delete that prefix yourself, for
+example `aws s3 rm --recursive s3://<bucket>/<workspace_id>/`.
+
+Nothing to purge for Redis/Valkey (the message
 queue is a transient, topic-scoped stream with no per-workspace keys).
 `ingestion_staging` is keyed by `workflow_run_id`, not `workspace_id`, and
 already self-cleans on workflow completion; cancelling in-flight ingestion
@@ -42,11 +45,13 @@ already self-cleans on workflow completion; cancelling in-flight ingestion
    were still buffered are discarded.
 3. **Delete, store by store** (the table above).
 4. **Revoke API keys.**
-5. **Mark the workspace `purged`** (terminal state).
-6. **Verify**: count what's left, per store. This is the proof-of-purge
-   report.
-7. **Record a durable receipt** (see below).
-8. **Publish `workspace.purged`** (see "Telling other systems").
+5. **Verify**: count what's left, per store. This is the proof-of-purge
+   report. A store that cannot be checked fails the purge; it is never
+   counted as empty.
+6. **Record a durable receipt** (see below).
+7. **Mark the workspace `purged`** (terminal state), only when nothing is left.
+8. **Publish `workspace.purged`**, only when nothing is left (see "Telling
+   other systems").
 
 Every step is idempotent — re-running the whole purge after a partial
 failure just deletes zero rows for the steps that already ran.
@@ -63,6 +68,7 @@ curl -X POST "$INGESTION_URL/admin/workspaces/<workspace_id>/purge" \
 curl "$INGESTION_URL/admin/workspaces/<workspace_id>/purge/purge-<workspace_id>" \
   -H "X-API-Key: $INGESTION_API_KEY"
 # => {"status": "purging", ...}                          (while running)
+# => {"status": "failed", ...}                           (stopped; run it again)
 # => {"status": "completed", "residue": {...}, "verified": true, "receipt": {...}}
 ```
 
@@ -95,6 +101,19 @@ Run the purge again to publish the event again.
 - Temporal keeps the history of closed workflows, which includes conversation
   turns as they were sent, until the namespace retention period ends. The
   purge does not delete it, and `verified` does not cover it.
+
+## When a store is unreachable
+
+If PostgreSQL, Weaviate or MongoDB cannot be reached, the step is tried 3
+times and then the purge fails: `GET .../purge/<purge_workflow_id>` returns
+`"status": "failed"`. No receipt is written and no event is sent. The workspace
+stays `purging`, so it still refuses new documents. Bring the store back and
+run the purge again (the same `POST`); it finishes what is left.
+
+Weaviate and PostgreSQL are required by every deployment, so there is no way
+to skip them. A deployment that runs without MongoDB has no audit logs:
+pass `"retain_audit_logs": true`. The purge then does not contact MongoDB, the
+report has no `audit_logs` entry, and the receipt records the choice.
 
 ## Audit log retention
 

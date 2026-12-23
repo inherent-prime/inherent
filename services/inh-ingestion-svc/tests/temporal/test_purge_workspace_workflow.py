@@ -1,4 +1,5 @@
-"""The purge announces itself once, and never fails because of it (#450).
+"""A purge finishes only when every store was checked and is empty, and then
+announces itself once (#450).
 
 `fixtures/purge_history_pre_450.json` is the history of a purge recorded with
 the code from before the publish step existed.
@@ -11,7 +12,7 @@ from typing import Any
 
 import pytest
 from temporalio import activity
-from temporalio.client import WorkflowHistory
+from temporalio.client import WorkflowFailureError, WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
@@ -29,7 +30,15 @@ def cleanup_test_data():
 
 
 class _Backend:
-    def __init__(self, publish_failures: int = 0) -> None:
+    def __init__(
+        self,
+        publish_failures: int = 0,
+        fail_step: tuple[str, int] | None = None,
+        left: int = 0,
+    ) -> None:
+        # (activity, n): that activity fails from its n-th call on.
+        self._fail_step = fail_step
+        self._left = left
         self.calls: list[str] = []
         self.published: list[tuple[str, str]] = []
         self._publish_failures = publish_failures
@@ -37,6 +46,9 @@ class _Backend:
     def _step(self, name: str, result: Any = None):
         async def step(input: PurgeWorkspaceInput) -> Any:
             self.calls.append(name)
+            if self._fail_step and name == self._fail_step[0]:
+                if self.calls.count(name) >= self._fail_step[1]:
+                    raise ConnectionError("store down")
             return result
 
         return activity.defn(name=name)(step)
@@ -59,7 +71,7 @@ class _Backend:
         return [
             self._step("mark_workspace_purging"),
             self._step("mark_workspace_purged"),
-            self._step("verify_purge", {"processed_documents": 0}),
+            self._step("verify_purge", {"processed_documents": self._left}),
             self._step("cancel_inflight_ingestion", 1),
             self._step("purge_postgres_documents", 2),
             self._step("purge_postgres_side_tables", {}),
@@ -98,7 +110,12 @@ class TestWorkspacePurgedEvent:
 
         assert result.verified is True
         assert [ws for ws, _ in backend.published] == ["ws1"]
-        assert backend.calls[-2:] == ["record_purge_receipt", "publish_workspace_purged"]
+        assert backend.calls[-4:] == [
+            "verify_purge",
+            "record_purge_receipt",
+            "mark_workspace_purged",
+            "publish_workspace_purged",
+        ]
 
     async def test_a_retry_sends_the_same_event(self):
         backend = _Backend(publish_failures=2)
@@ -115,6 +132,33 @@ class TestWorkspacePurgedEvent:
 
         assert result.verified is True
         assert len(backend.published) == 5
+
+    @pytest.mark.parametrize(
+        "fail_step",
+        [
+            ("purge_weaviate_collection", 1),
+            ("purge_audit_logs", 1),
+            ("purge_postgres_side_tables", 1),
+            ("verify_purge", 2),  # the first call only counts what is there
+        ],
+    )
+    async def test_unreachable_store_leaves_the_workspace_purging(self, fail_step):
+        backend = _Backend(fail_step=fail_step)
+
+        with pytest.raises(WorkflowFailureError):
+            await _purge(backend)
+
+        assert "mark_workspace_purging" in backend.calls
+        for step in ("record_purge_receipt", "mark_workspace_purged", "publish_workspace_purged"):
+            assert step not in backend.calls
+
+    async def test_leftover_data_is_reported_but_not_announced(self):
+        backend = _Backend(left=3)
+
+        result = await _purge(backend)
+
+        assert result.verified is False
+        assert backend.calls[-1] == "record_purge_receipt"
 
     async def test_purge_started_before_the_upgrade_replays(self):
         history = WorkflowHistory.from_json("purge-ws1", HISTORY.read_text())

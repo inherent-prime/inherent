@@ -617,7 +617,9 @@ class WeaviateService:
             workspace_id: The workspace identifier
 
         Returns:
-            True if deleted successfully
+            True if deleted, False if Weaviate says there is no such collection.
+            Any other outcome raises: a caller must never take "could not
+            delete" for "nothing to delete" (#450).
         """
         if not self.client:
             raise RuntimeError("Weaviate not connected")
@@ -643,35 +645,35 @@ class WeaviateService:
                 collection=collection_name,
                 error=str(e),
             )
-            return False
+            raise
 
     def workspace_collection_object_count(self, workspace_id: str) -> int:
         """Residue count for the purge verification report (inherent#395).
 
-        `delete_workspace_collection` removes the WHOLE collection, so the
-        only two states after a purge are "collection gone" (0) or
-        "collection still exists" (residue -- report every object still in
-        it, not just 1, so an operator can see the real remaining size).
+        0 only when Weaviate says the collection does not exist. An existing
+        collection counts at least 1, even when empty, because a finished
+        purge removes the collection itself. Raises when Weaviate cannot
+        answer, so an unknown count is never reported as "nothing left" (#450).
+
+        Objects are counted per tenant, as Weaviate requires. It cannot count
+        a deactivated tenant, so that one counts as 1.
         """
         if not self.client:
             raise RuntimeError("Weaviate not connected")
 
         collection_name = get_workspace_collection_name(workspace_id)
-        try:
-            if not self.client.collections.exists(collection_name):
-                return 0
-            collection = self.client.collections.get(collection_name)
-            agg = collection.aggregate.over_all(total_count=True)
-            return int(agg.total_count or 0)
-        except Exception as e:
-            logger.error(
-                "Failed to count workspace collection residue",
-                collection=collection_name,
-                error=str(e),
-            )
-            # Fail closed: an unknown count must never be reported as the
-            # all-zero "verified" state the receipt treats as proof of purge.
-            return -1
+        if not self.client.collections.exists(collection_name):
+            return 0
+
+        collection = self.client.collections.get(collection_name)
+        total = 0
+        for name, tenant in collection.tenants.get().items():
+            if tenant.activity_status == TenantActivityStatus.ACTIVE:
+                result = collection.with_tenant(name).aggregate.over_all(total_count=True)
+                total += int(result.total_count or 0)
+            else:
+                total += 1
+        return max(total, 1)
 
     # =========================================================================
     # Multi-Tenant Storage Methods

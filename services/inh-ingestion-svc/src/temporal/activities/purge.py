@@ -17,10 +17,11 @@ Store coverage (see the workflow module docstring for ordering):
     `retain_audit_logs`).
   - API keys: revoked, not deleted (see `revoke_api_keys`'s docstring).
 
+NOT covered: the original files that inh-public-api-svc uploads to object
+storage under ``<workspace_id>/``. Nothing here deletes or counts them.
+
 Explicitly OUT of scope, and why (see also CHANGELOG/docs): there is no
-per-workspace object-storage bucket or Redis/Valkey state to purge in this
-codebase today -- `StorageService` only fetches from caller-supplied source
-URLs (nothing durable to delete), the ingestion_staging table is keyed by
+per-workspace Redis/Valkey state to purge, the ingestion_staging table is keyed by
 `workflow_run_id`/self-cleaning on workflow completion (not workspace_id),
 and the Redis/Valkey message queue is a transient, topic-scoped stream with
 no per-workspace keys. `cancel_inflight_ingestion` still covers the "stop
@@ -31,6 +32,8 @@ processed_documents/chunks for this workspace.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import structlog
 from inh_contracts.events import CONTRACT_VERSION, WorkspacePurgedMessage
 from temporalio import activity
@@ -38,6 +41,9 @@ from temporalio.client import Client, WorkflowExecutionStatus
 from temporalio.service import RPCError, RPCStatusCode
 
 from src.temporal.models import ConversationMemoryInput, PurgeWorkspaceInput
+
+if TYPE_CHECKING:
+    from src.services.weaviate import WeaviateService
 
 logger = structlog.get_logger(__name__)
 
@@ -221,14 +227,24 @@ async def revoke_workspace_api_keys(input: PurgeWorkspaceInput) -> int:
     return revoked_count
 
 
+def _require_weaviate() -> WeaviateService:
+    """The Weaviate service, or an error that Temporal retries (#450).
+
+    Weaviate is a required store, so "not available" is always an outage. The
+    purge must not carry on as if the workspace had no vectors.
+    """
+    from src.temporal.shared_services import get_weaviate_service
+
+    weaviate: WeaviateService | None = get_weaviate_service()
+    if weaviate is None:
+        raise RuntimeError("Weaviate is unavailable; cannot purge or verify its data")
+    return weaviate
+
+
 @activity.defn
 async def purge_weaviate_collection(input: PurgeWorkspaceInput) -> bool:
     """Delete the workspace's whole Weaviate collection (idempotent -- checks existence first)."""
-    from src.temporal.shared_services import get_weaviate_service
-
-    weaviate = get_weaviate_service()
-    if weaviate is None:
-        return False
+    weaviate = _require_weaviate()
     deleted_collection: bool = await weaviate.delete_workspace_collection(input.workspace_id)
     return deleted_collection
 
@@ -263,19 +279,20 @@ async def purge_audit_logs(input: PurgeWorkspaceInput) -> int:
 async def verify_purge(input: PurgeWorkspaceInput) -> dict[str, int]:
     """Count remaining rows/objects per store. All zeros (retained-audit rows aside) means the purge is proven.
 
+    A store that cannot be checked raises; it is never counted as 0 (#450).
+
     Runs LAST, after every delete activity above, so its counts are the
     real post-purge residue -- this dict IS the verification report the
     issue asks for (`{store: remaining_count}`).
     """
     from src.config.settings import get_settings
-    from src.temporal.shared_services import get_db_service, get_weaviate_service
+    from src.temporal.shared_services import get_db_service
 
     db = get_db_service()
     residue: dict[str, int] = await db.count_workspace_residue(input.workspace_id)
 
-    weaviate = get_weaviate_service()
-    residue["weaviate_collection_objects"] = (
-        weaviate.workspace_collection_object_count(input.workspace_id) if weaviate else 0
+    residue["weaviate_collection_objects"] = _require_weaviate().workspace_collection_object_count(
+        input.workspace_id
     )
 
     if input.retain_audit_logs:
@@ -307,7 +324,7 @@ async def record_purge_receipt(
     from src.temporal.shared_services import get_db_service
 
     db = get_db_service()
-    verified = all(count <= 0 for count in counts_after.values())
+    verified = all(count == 0 for count in counts_after.values())
     await db.record_purge_receipt(
         purge_workflow_id=purge_workflow_id,
         workspace_id=input.workspace_id,
