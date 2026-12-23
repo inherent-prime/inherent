@@ -192,6 +192,8 @@ class QualityVerdict(BaseModel):
         * ``"insufficient_evidence"`` — too little/no evidence to answer well.
         * ``"low_confidence"``       — there is evidence but it ranks weakly.
     - ``reason_code`` — machine-readable reason (e.g. ``"no_results"``,
+                        ``"no_relevant_results"`` (results were returned but none
+                        is about the query, #407),
                         ``"top_score_below_threshold"``, ``"low_result_count"``,
                         ``"ok"``).
     - ``confidence``  — coarse [0, 1] confidence proxy derived from the top score.

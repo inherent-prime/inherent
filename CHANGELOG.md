@@ -45,6 +45,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Changed
 
+- **`quality_verdict` reports when nothing returned is relevant (#407).** With the default embedding model, a semantic search whose results all score below a measured floor (`0.78`) now gets `insufficient_evidence` with the new `reason_code` `no_relevant_results`; it was `sufficient`. The results themselves are unchanged. Other embedding models and `hybrid`/`keyword` searches make no such claim. MCP `search_documents`, `search_memory` and vertical-pack search tools now return `quality_verdict` too. See `docs/reference/search-ranking.md`. (#407)
 - **Audio uploads have their own 50 MiB cap.** mp3, wav and m4a set `max_size_bytes` (`AUDIO_MAX_SIZE_BYTES` in `inh-contracts`) instead of inheriting the global cap, so raising the global cap no longer admits longer recordings. The effective limit is unchanged; `docs/reference/file-types.md` ("Size limits") lists what 50 MiB holds per encoding. (#431)
 - `inherent up` streams Compose download and startup progress to stderr during detached startup; the readiness banner stays on stdout, and the Compose output no longer echoes the API key. (#426)
 

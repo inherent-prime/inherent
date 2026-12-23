@@ -285,6 +285,8 @@ def _build_fallback_request(
                               the better signal for this query.
     - insufficient_evidence → broaden the query: drop ``min_score`` to 0 and
                               widen ``limit`` so more candidates can surface.
+                              Not for ``no_relevant_results``: the best match is
+                              already known, a wider search only adds worse ones.
 
     Returns the modified request, or ``None`` when no meaningful fallback applies
     (e.g. low_confidence already in keyword mode, or a broaden that changes
@@ -295,6 +297,9 @@ def _build_fallback_request(
         if request.search_mode == "keyword":
             return None  # already keyword; a keyword retry would be identical
         return request.model_copy(update={"search_mode": "keyword"})
+
+    if verdict.reason_code == "no_relevant_results":
+        return None
 
     if verdict.verdict == "insufficient_evidence":
         broadened_limit = min(max(request.limit * 2, request.limit), 100)

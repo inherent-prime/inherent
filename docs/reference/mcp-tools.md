@@ -487,6 +487,12 @@ reintroduced through the schema). Omit the field; do not pass
   Pass a non-null `event_id` to `report_feedback` to close the loop; see
   [ADR 0003](../adr/0003-traffic-mined-retrieval-evals.md) for the flywheel
   this feeds.
+- `search_documents`, `search_memory` and the vertical-pack search tools return
+  `quality_verdict` (#407), the same object as REST. When its `reason_code` is
+  `no_relevant_results`, nothing returned is about the query: treat it as "not
+  found" instead of citing the results. See
+  [Search ranking](search-ranking.md#when-nothing-is-relevant). MCP never runs
+  REST's fallback retry.
 - **Capture is opt-in at the shared retrieval call site, not implicit for
   every caller of it (#241 review).** `search_documents` / `search_memory`
   request capture explicitly; `get_citations` shares the identical retrieval
@@ -499,8 +505,8 @@ reintroduced through the schema). Omit the field; do not pass
   single bounded fallback retry before capturing (`quality_verdict` populated,
   and the captured results/latency are the fallback's when one ran, see
   `docs/developer/search-sequence.md`); MCP's `search_documents` /
-  `search_memory` call `SearchService.search` directly, with no quality gate
-  on that path at all. The two transports therefore capture different
+  `search_memory` capture before they compute the verdict they return, and
+  never run a fallback. The two transports therefore capture different
   *inputs* for the same query even though they write through the identical
   `capture_search_event` helper and record field list. Segmenting eval
   analytics by `quality_verdict` must account for this — every `mcp` row will

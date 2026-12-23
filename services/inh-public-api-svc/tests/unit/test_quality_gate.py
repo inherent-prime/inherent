@@ -8,6 +8,7 @@ retrieve callable so we can assert it fires exactly once and never loops.
 from __future__ import annotations
 
 import pytest
+from inh_contracts.embedding import EmbeddingIdentity
 
 from src.api.v1.search import _apply_quality_gate_and_fallback, _build_fallback_request
 from src.models.search import QualityVerdict, SearchRequest, SearchResponse, SearchResult
@@ -205,3 +206,74 @@ async def test_fallback_failure_is_swallowed():
     await _apply_quality_gate_and_fallback(response, request, fake_retrieve)
     assert response.performed_fallback is False
     assert response.total_results == 1
+
+
+# --- relevance floor (#407) ------------------------------------------------
+
+
+def _semantic(similarity: float, chunk_id: str = "c", score: float | None = None) -> SearchResult:
+    result = _result(similarity if score is None else score, chunk_id)
+    return result.model_copy(update={"vector_similarity": similarity, "score_source": "vector"})
+
+
+@pytest.fixture
+def embedding_model(monkeypatch):
+    """Pretend the service embeds with the given model."""
+
+    def _use(model_id: str) -> None:
+        monkeypatch.setattr(
+            "src.services.embedder.get_active_embedding_identity",
+            lambda: EmbeddingIdentity(model_id=model_id, dimension=384),
+        )
+
+    _use("BAAI/bge-small-en-v1.5")
+    return _use
+
+
+def test_all_results_below_the_floor_is_no_relevant_results(embedding_model):
+    # What an unrelated query really scores: high in absolute terms.
+    verdict = evaluate([_semantic(0.77, "a"), _semantic(0.75, "b")], SearchRequest(query="q"))
+    assert verdict.verdict == "insufficient_evidence"
+    assert verdict.reason_code == "no_relevant_results"
+
+
+def test_one_result_at_the_floor_is_enough(embedding_model):
+    verdict = evaluate([_semantic(0.78, "a"), _semantic(0.7, "b")], SearchRequest(query="q"))
+    assert verdict.reason_code == "ok"
+
+
+def test_floor_uses_raw_similarity_not_the_boosted_score(embedding_model):
+    results = [_semantic(0.75, "a", score=0.99), _semantic(0.74, "b", score=0.9)]
+    assert evaluate(results, SearchRequest(query="q")).reason_code == "no_relevant_results"
+
+
+def test_no_relevance_claim_for_an_unmeasured_model(embedding_model):
+    embedding_model("some/other-model")
+    verdict = evaluate([_semantic(0.6, "a"), _semantic(0.55, "b")], SearchRequest(query="q"))
+    assert verdict.reason_code == "ok"
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "keyword"])
+def test_no_relevance_claim_for_hybrid_or_keyword(embedding_model, mode):
+    # Even if a raw similarity is present, the floor was not measured there.
+    request = SearchRequest(query="q", search_mode=mode)
+    assert evaluate([_semantic(0.7, "a"), _semantic(0.6, "b")], request).reason_code == "ok"
+
+
+async def test_no_relevant_results_keeps_the_results_and_runs_no_fallback(embedding_model):
+    results = [_semantic(0.77, "a"), _semantic(0.75, "b")]
+    response = SearchResponse(
+        results=results,
+        query="q",
+        total_results=2,
+        processing_time_ms=1.0,
+        search_mode="semantic",
+    )
+
+    async def retrieve(_request):
+        raise AssertionError("a wider search cannot find a better best match")
+
+    await _apply_quality_gate_and_fallback(response, SearchRequest(query="q"), retrieve)
+    assert response.results == results
+    assert response.performed_fallback is False
+    assert response.quality_verdict.reason_code == "no_relevant_results"

@@ -222,6 +222,8 @@ class TestProfileToolHandler:
         assert item["tags"] == {"section_type": "pricing"}
         assert item["source_url"] == "https://drive.example/doc-1"
         assert item["score"] == 0.91
+        # One result only: the same verdict REST gives (#407).
+        assert structured["quality_verdict"]["reason_code"] == "low_result_count"
 
         # The filter argument was actually forwarded to the search request.
         called_request = search_service.search.await_args.args[2]

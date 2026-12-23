@@ -129,6 +129,11 @@ HEADERS = {"X-API-Key": API_KEY, "X-Workspace-Id": WORKSPACE_ID}
 MIN_MEAN_RECALL_AT_5 = float(os.environ.get("RETRIEVAL_MIN_RECALL5", "0.15"))
 
 
+# Share of off-topic queries the semantic verdict must recognise (#407). Loose on
+# purpose: 0.75 was measured, and one query is worth 0.0625.
+MIN_OFF_TOPIC_CAUGHT = 0.5
+
+
 @pytest.fixture(scope="module")
 def client() -> httpx.Client:
     with httpx.Client(timeout=30) as c:
@@ -260,11 +265,16 @@ def test_ranking_regression_against_golden_corpus(client, golden_corpus):
     # just dilute the signal on every mode equally, not catch a regression.
     summary: dict[str, dict[str, float]] = {}
     by_category: dict[str, dict[str, dict[str, list[float]]]] = {}
+    # Queries the API said it has nothing relevant for, per mode (#407).
+    said_nothing_relevant: dict[str, set[str]] = {}
     for mode in ("semantic", "hybrid", "keyword"):
+        said_nothing_relevant[mode] = set()
         recalls, mrrs, ndcgs, answered = [], [], [], []
         for qid, query in queries.items():
             body = _search(client, query, mode, limit=5)
             ranked = _ranked_names(body)
+            if body["quality_verdict"]["reason_code"] == "no_relevant_results":
+                said_nothing_relevant[mode].add(qid)
             if qid in golden_corpus["answer"]:
                 expected = golden_corpus["answer"][qid]
                 answered.append(any(expected in res["content"] for res in body["results"]))
@@ -304,6 +314,21 @@ def test_ranking_regression_against_golden_corpus(client, golden_corpus):
         for mode, cats in by_category.items()
     }
     print(f"[retrieval-eval] by category: {json.dumps(category_summary, indent=2)}")
+
+    # False-positive side (#407): off-topic queries should be reported as having
+    # nothing relevant, and a query with a judged-relevant document never may.
+    off_topic = golden_corpus["off_topic"]
+    for mode, flagged in said_nothing_relevant.items():
+        print(
+            f"[retrieval-eval] {mode}: 'no_relevant_results' on "
+            f"{len(flagged & off_topic)}/{len(off_topic)} off-topic queries, "
+            f"{len(flagged & set(relevant))}/{len(relevant)} answerable ones"
+        )
+        assert not flagged & set(relevant), f"{mode}: relevant results reported as irrelevant"
+    caught = len(said_nothing_relevant["semantic"] & off_topic) / len(off_topic)
+    assert (
+        caught >= MIN_OFF_TOPIC_CAUGHT
+    ), f"only {caught:.0%} of off-topic queries were reported as having nothing relevant"
 
     # Persist metrics + print a baseline diff, then hard-gate on regressions
     # (#37 -> hard gate): any per-mode metric that drops more than its

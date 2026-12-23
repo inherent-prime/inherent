@@ -159,6 +159,7 @@ from src.services.eval_capture import capture_enabled, capture_search_event, pur
 from src.services.eval_feedback import EventNotFoundError, submit_feedback
 from src.services.eval_scorecard import build_scorecard
 from src.services.lineage import build_lineage
+from src.services.quality_gate import evaluate as evaluate_quality
 from src.services.search import (
     SearchService,
     TagFilterError,
@@ -732,12 +733,17 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
 
     query = arguments.get("query", "")
     note = _coverage_note(workspace_ids)
+    # Same verdict REST returns (#407), but no fallback retry runs here.
+    verdict = evaluate_quality(
+        [result for _, result in tagged], build_search_request(arguments)
+    ).model_dump()
     if not tagged:
         return _structured(
             f"No results found for: {query}{note}",
             {
                 "query": query,
                 "results": [],
+                "quality_verdict": verdict,
                 "workspaces_searched": workspace_ids,
                 "event_id": event_id,
             },
@@ -773,6 +779,7 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
         {
             "query": query,
             "results": structured_results,
+            "quality_verdict": verdict,
             "workspaces_searched": workspace_ids,
             "event_id": event_id,
         },

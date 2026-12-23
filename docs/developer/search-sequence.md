@@ -72,7 +72,7 @@ sequenceDiagram
     opt verdict ≠ sufficient and a fallback applies
         alt low_confidence (and mode ≠ keyword)
             EP->>SS: retry with search_mode="keyword" (keyword_retry)
-        else insufficient_evidence
+        else insufficient_evidence (except no_relevant_results: no retry)
             EP->>SS: retry with min_score=0, limit×2 capped at 100 (broadened_query)
         end
         EP->>QG: re-evaluate retry results (final verdict — never loops)
@@ -203,7 +203,7 @@ sequenceDiagram
         end
     end
     T->>T: sort by (-score, chunk_id, document_id), truncate to limit (#28)
-    T-->>A: markdown summary + structured JSON<br/>{workspace_id, chunk_id, document_id, document_name, content, score,<br/>score_source, is_stale, source_uri, source_url, content_hash} plus<br/>{query, results, workspaces_searched, event_id} at the top level
+    T-->>A: markdown summary + structured JSON<br/>{workspace_id, chunk_id, document_id, document_name, content, score,<br/>score_source, is_stale, source_uri, source_url, content_hash} plus<br/>{query, results, quality_verdict, workspaces_searched, event_id} at the top level
     Note over T: event_id is null for a multi-workspace search,<br/>disabled capture, or a failed write — same contract as REST
 ```
 
@@ -223,10 +223,11 @@ sequenceDiagram
   fan-out only over `get_user_workspace_ids` — a fallback retry can never widen
   workspace scope.
 - **MCP vs REST**: MCP searches workspaces sequentially (no semaphore/gather)
-  and has no quality gate/fallback and no context-window expansion — those are
-  REST-endpoint features layered above `SearchService`. Eval capture is the
-  exception: both transports share it (below). Because MCP never runs the
-  quality gate, **every `transport='mcp'` captured row has `quality_verdict =
+  and has no fallback retry and no context-window expansion — those are
+  REST-endpoint features layered above `SearchService`. It returns the same
+  `quality_verdict` (#407). Eval capture is the
+  exception: both transports share it (below). Because MCP captures before it
+  computes the verdict, **every `transport='mcp'` captured row has `quality_verdict =
   NULL`** and never reflects a fallback substitution — REST's `quality_verdict`
   is populated by the gate that runs before its own capture. Record *shape*
   cannot drift between the transports (both write through the identical
