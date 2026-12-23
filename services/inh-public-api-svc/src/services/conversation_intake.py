@@ -34,10 +34,12 @@ from src.utils import get_logger
 
 logger = get_logger(__name__)
 
-# ``processed_documents.document_id`` is VARCHAR(100) and a conversation's id
-# is derived as ``conv-<workspace_id>-<external_id>`` (inh-ingestion-svc's
-# ``conversation_document_id``). Anything longer is accepted here but fails at
-# storage time, long after the caller was told it succeeded (#308).
+# ``processed_documents.document_id`` is VARCHAR(100). Conversations created
+# before #443 are stored as ``conv-<workspace_id>-<external_id>``, and an
+# ingestion worker that is not upgraded yet still derives that id. Anything
+# longer would be accepted here but fail at storage time, long after the caller
+# was told it succeeded (#308). New ids are hashed (inh-ingestion-svc's
+# ``conversation_identity.py``) and always fit.
 DOCUMENT_ID_MAX_LENGTH = 100
 
 

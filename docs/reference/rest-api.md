@@ -100,7 +100,7 @@ chat/agent transcripts instead.
 
 | Method | Path | Permission | Purpose |
 | --- | --- | --- | --- |
-| POST | `/v1/conversations/{external_id}/turns` | `write` | Append one or more turns. Body: `{"turns": [{"turn_id", "role": "user"\|"assistant", "text", "ts", "client"}, ...]}`. `202` with `accepted` count. Publishes asynchronously — processing happens in the background, same as document upload. A duplicate `turn_id` (client retry, MQ redelivery) is a no-op |
+| POST | `/v1/conversations/{external_id}/turns` | `write` | Append one or more turns. Body: `{"turns": [{"turn_id", "role": "user"\|"assistant", "text", "ts", "client"}, ...]}`. `202` with `accepted` count. Publishes asynchronously — processing happens in the background, same as document upload. A duplicate `turn_id` (client retry, MQ redelivery) is a no-op, unless the conversation was deleted since: then the turn is stored again |
 | GET | `/v1/conversations/{external_id}` | `read` | Turn count, chunk count, `last_flushed_at`, `status`. `404` if not found |
 | DELETE | `/v1/conversations/{external_id}` | `write` | Delete the conversation + vectors + chunks. `204`; `404` if already gone |
 

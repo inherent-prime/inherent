@@ -688,6 +688,41 @@ class ConversationTurnSignal:
     ts: str
     user_id: str
     client: str | None = None
+    # The conversation this turn was addressed to (#443). The workflow rejects
+    # a turn meant for a different one. None = sent by a pre-#443 trigger.
+    workspace_id: str | None = None
+    external_id: str | None = None
+
+
+@dataclass
+class ClaimConversationRunInput:
+    """Input for the claim_conversation_run activity (#444)."""
+
+    document_id: str
+    workspace_id: str
+    workflow_run_id: str
+    workflow_start_time: datetime
+
+
+@dataclass
+class ClaimConversationRunOutput:
+    """Output of the claim_conversation_run activity (#444).
+
+    claimed: False if there is no row yet or a later-started run owns it.
+    turn_count: turns stored by earlier runs, so this run continues the count
+        instead of restarting it at zero.
+    """
+
+    claimed: bool
+    turn_count: int = 0
+
+
+@dataclass
+class ConversationStoredInput:
+    """Input for the conversation_is_stored activity (#445)."""
+
+    document_id: str
+    workspace_id: str
 
 
 @dataclass
@@ -728,6 +763,14 @@ class ConversationMemoryInput:
     flush_idle_seconds: int = 90
     continue_as_new_turns: int = 500
     idle_finalize_seconds: int = 24 * 3600
+    # Chosen by `conversation_trigger.py` (#443). None = the run was started
+    # before #443, so its document uses the legacy id.
+    document_id: str | None = None
+    # Turns the previous run had accepted but not stored yet (#444).
+    # `resent_turns` still need the was-it-deleted check (#445). Pre-redaction
+    # text, like the `add_turn` payloads already in this workflow's history.
+    pending_turns: list[ConversationTurnSignal] = field(default_factory=list)
+    resent_turns: list[ConversationTurnSignal] = field(default_factory=list)
 
 
 @dataclass

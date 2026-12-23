@@ -36,8 +36,11 @@ from temporalio.worker import Worker
 from src.temporal.models import (
     ChunkConversationInput,
     ChunkConversationOutput,
+    ClaimConversationRunInput,
+    ClaimConversationRunOutput,
     CleanupStagingInput,
     ConversationMemoryInput,
+    ConversationStoredInput,
     ConversationTurnSignal,
     EnsureTenantInput,
     EnsureTenantOutput,
@@ -250,6 +253,18 @@ async def mock_cleanup_staging(input: CleanupStagingInput) -> None:
     return None
 
 
+@activity.defn(name="claim_conversation_run")
+async def mock_claim_conversation_run(
+    input: ClaimConversationRunInput,
+) -> ClaimConversationRunOutput:
+    return ClaimConversationRunOutput(claimed=True)
+
+
+@activity.defn(name="conversation_is_stored")
+async def mock_conversation_is_stored(input: ConversationStoredInput) -> bool:
+    return True
+
+
 class _RecordingPublishCompletion:
     def __init__(self) -> None:
         self.calls: list[PublishCompletionInput] = []
@@ -271,6 +286,8 @@ def _activities(
         store.store_in_weaviate,
         stats.__call__ if stats is not None else mock_update_workspace_stats,
         mock_cleanup_staging,
+        mock_claim_conversation_run,
+        mock_conversation_is_stored,
         publisher.__call__,
     ]
 
@@ -616,6 +633,8 @@ class TestDeadLetterOnFlushFailure:
                     store.store_in_weaviate,
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
+                    mock_claim_conversation_run,
+                    mock_conversation_is_stored,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -707,6 +726,8 @@ class TestDeadLetterOnFlushFailure:
                     store.store_in_weaviate,
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
+                    mock_claim_conversation_run,
+                    mock_conversation_is_stored,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -788,6 +809,8 @@ class TestDeadLetterOnFlushFailure:
                     store.store_in_weaviate,
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
+                    mock_claim_conversation_run,
+                    mock_conversation_is_stored,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -871,6 +894,8 @@ class TestDeadLetterOnFlushFailure:
                     store.store_in_weaviate,
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
+                    mock_claim_conversation_run,
+                    mock_conversation_is_stored,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],

@@ -1,35 +1,40 @@
-"""Shared identity derivation for conversation ingestion (#306).
+"""Shared identity derivation for conversation ingestion (#306, #443).
 
-Both `conversation_trigger.py` (which starts/signals the Temporal workflow)
-and `ConversationMemoryWorkflow` itself (which persists a `processed_documents`
-row) need the SAME deterministic identifiers for a given
-`(workspace_id, external_id)` pair. Deriving them in one place means the two
-can never drift apart -- a drift here would mean the workflow that receives a
-signal isn't the workflow whose document row the trigger expects it to write.
+A conversation has ONE identifier, used both as its Temporal workflow id and
+as its ``processed_documents.document_id``. ``conversation_trigger.py`` picks
+it and passes it to ``ConversationMemoryWorkflow``, so the two can't drift.
+
+Two schemes exist:
+
+* ``conversation_id`` -- used for every new conversation. A hash over an
+  unambiguous encoding of ``(workspace_id, external_id)``.
+* ``legacy_conversation_id`` -- the original ``conv-<workspace>-<external>``.
+  It is ambiguous: workspace ``team-a`` + ``notes`` and workspace ``team`` +
+  ``a-notes`` give the same string, so one workspace could append to another's
+  conversation (#443). It is kept ONLY so conversations created before #443
+  keep their id; the trigger must confirm ownership before using it.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 
-def conversation_workflow_id(workspace_id: str, external_id: str) -> str:
-    """The Temporal workflow id for a conversation (#306 issue's own scheme).
+# Can't be mistaken for a legacy id: those always start with "conv-".
+_CONVERSATION_ID_PREFIX = "convh-"
 
-    Idempotent by construction: `signal_with_start` against this id is what
-    makes the first turn start the workflow and every later turn a signal to
-    the SAME run (mod `continue_as_new`, which preserves the workflow id).
+
+def conversation_id(workspace_id: str, external_id: str) -> str:
+    """The workflow id and document id of a conversation.
+
+    JSON-encoding the pair keeps the boundary between the two parts, so
+    different pairs never hash the same input. The result has a fixed length
+    (70) that fits ``processed_documents.document_id`` (VARCHAR(100)).
     """
+    identity = json.dumps([workspace_id, external_id])
+    return f"{_CONVERSATION_ID_PREFIX}{hashlib.sha256(identity.encode('utf-8')).hexdigest()}"
+
+
+def legacy_conversation_id(workspace_id: str, external_id: str) -> str:
+    """The pre-#443 id. Ambiguous -- see the module docstring before using it."""
     return f"conv-{workspace_id}-{external_id}"
-
-
-def conversation_document_id(workspace_id: str, external_id: str) -> str:
-    """The `processed_documents.document_id` for a conversation (#306).
-
-    Deliberately the SAME string as `conversation_workflow_id` -- there is no
-    reason to mint a second identifier when this one is already deterministic
-    and unique per `(workspace_id, external_id)` (migration 020's
-    `document_id` column is a plain global-uniqueness UNIQUE, not scoped to
-    workspace, so baking `workspace_id` into the string itself -- not just
-    `external_id` alone -- is what keeps two different workspaces' identically
-    named conversations from colliding).
-    """
-    return conversation_workflow_id(workspace_id, external_id)

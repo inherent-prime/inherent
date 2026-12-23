@@ -1651,6 +1651,67 @@ class DatabaseService:
 
             return created
 
+    async def claim_document_run(
+        self,
+        document_id: str,
+        workspace_id: str,
+        workflow_run_id: str,
+        workflow_start_time: datetime,
+    ) -> dict[str, Any] | None:
+        """Move an EXISTING document row's fencing token to this run (#444).
+
+        Same start-time ordering as the claim in ``create_pending_document``,
+        but never inserts: a conversation's row must be created by its first
+        store, which is how workspace stats learn that a document was added
+        (#364).
+
+        Returns:
+            The row's metadata ({} if unset) once this run owns it, or None if
+            there is no such row or a later-started run owns it.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        table = self.processed_documents
+        with self.get_session() as session:
+            row = session.execute(
+                table.update()
+                .where(
+                    table.c.document_id == document_id,
+                    table.c.workspace_id == workspace_id,
+                    table.c.active_run_claimed_at.is_(None)
+                    | (table.c.active_run_claimed_at <= workflow_start_time),
+                )
+                .values(
+                    active_run_id=workflow_run_id,
+                    active_run_claimed_at=workflow_start_time,
+                )
+                .returning(table.c.metadata)
+            ).first()
+        return None if row is None else dict(row[0] or {})
+
+    async def get_conversation_document_id(self, workspace_id: str, external_id: str) -> str | None:
+        """The document id a workspace's conversation is stored under (#443).
+
+        Looked up by owner, never derived, so a conversation created under the
+        ambiguous pre-#443 id is only ever returned to its own workspace.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        table = self.processed_documents
+        with self.get_session() as session:
+            row = session.execute(
+                table.select()
+                .with_only_columns(table.c.document_id)
+                .where(
+                    table.c.workspace_id == workspace_id,
+                    table.c.external_id == external_id,
+                    table.c.document_type == "conversation",
+                )
+            ).first()
+        return str(row[0]) if row is not None else None
+
     async def is_active_run(self, document_id: str, workflow_run_id: str) -> bool:
         """Check the fencing token before a non-transactional write (#110).
 

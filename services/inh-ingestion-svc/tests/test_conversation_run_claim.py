@@ -1,0 +1,115 @@
+"""Real-SQL tests for the conversation row claim and lookup (#443-#445)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+
+from src.models.document import DocumentChunk, DocumentUploadMessage
+from src.services.database import DatabaseService
+from src.temporal.conversation_identity import legacy_conversation_id
+
+pytestmark = pytest.mark.asyncio
+
+NOW = datetime(2026, 12, 24, tzinfo=UTC)
+
+
+@pytest.fixture
+def doc() -> str:
+    """A document id no other test has stored under."""
+    return f"test_doc_claim_{uuid4().hex}"
+
+
+async def _store(
+    db: DatabaseService,
+    document_id: str,
+    run_id: str,
+    *,
+    index: int = 0,
+    workspace_id: str = "test_ws_claim",
+    external_id: str | None = None,
+) -> int | None:
+    external_id = external_id or document_id  # unique per workspace
+    return await db.store_processed_document(
+        message=DocumentUploadMessage(
+            event_type="document.uploaded",
+            document_id=document_id,
+            workspace_id=workspace_id,
+            user_id="user",
+            filename=document_id,
+            original_filename=external_id,
+            content_type="application/x-conversation",
+            size_bytes=5,
+            storage_backend="local",
+            storage_path=f"conversation://{workspace_id}/{external_id}",
+            timestamp=NOW.isoformat(),
+        ),
+        chunks=[
+            DocumentChunk(
+                document_id=document_id,
+                content="hello",
+                chunk_index=index,
+                start_char=0,
+                end_char=5,
+            )
+        ],
+        text_length=5,
+        processing_time_ms=1,
+        workflow_run_id=run_id,
+        append=True,
+        document_type="conversation",
+        external_id=external_id,
+        metadata={"turn_count": index + 1},
+    )
+
+
+async def _claim(
+    db: DatabaseService, document_id: str, run_id: str, start: datetime, workspace="test_ws_claim"
+):
+    return await db.claim_document_run(
+        document_id=document_id,
+        workspace_id=workspace,
+        workflow_run_id=run_id,
+        workflow_start_time=start,
+    )
+
+
+async def test_new_run_can_append_only_after_claiming(db_service: DatabaseService, doc: str):
+    assert await _store(db_service, doc, "run-1") is not None
+    assert await _store(db_service, doc, "run-2", index=1) is None, "the #444 failure"
+
+    assert await _claim(db_service, doc, "run-2", NOW) == {"turn_count": 1}
+    assert await _store(db_service, doc, "run-2", index=1) is not None
+    assert await db_service.get_document_chunk_count(doc) == 2
+
+
+async def test_earlier_run_cannot_take_the_row_back(db_service: DatabaseService, doc: str):
+    await _store(db_service, doc, "run-1")
+    assert await _claim(db_service, doc, "run-2", NOW) is not None
+    assert await _claim(db_service, doc, "run-1", NOW - timedelta(hours=1)) is None
+    assert await _store(db_service, doc, "run-1", index=1) is None
+
+
+async def test_claim_never_creates_a_row_or_crosses_workspaces(
+    db_service: DatabaseService, doc: str
+):
+    assert await _claim(db_service, doc, "run-1", NOW) is None
+    assert await db_service.get_document_status(doc) is None
+
+    await _store(db_service, doc, "run-1")
+    assert await _claim(db_service, doc, "run-2", NOW, workspace="test_ws_other") is None
+
+
+async def test_lookup_returns_a_conversation_only_to_its_owner(
+    db_service: DatabaseService, doc: str
+):
+    """Two owners whose legacy ids are the same string (#443)."""
+    suffix = uuid4().hex
+    owner, other = (f"test_ws{suffix}-a", "notes"), (f"test_ws{suffix}", "a-notes")
+    assert legacy_conversation_id(*owner) == legacy_conversation_id(*other)
+    await _store(db_service, doc, "run-1", workspace_id=owner[0], external_id=owner[1])
+
+    assert await db_service.get_conversation_document_id(*owner) == doc
+    assert await db_service.get_conversation_document_id(*other) is None

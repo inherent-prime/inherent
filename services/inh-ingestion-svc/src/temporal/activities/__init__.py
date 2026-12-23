@@ -13,6 +13,10 @@ from src.temporal.activities.chunk_edit import (
 from src.temporal.activities.cleanup import cleanup_staging
 from src.temporal.activities.completion import publish_completion
 from src.temporal.activities.conversation_chunk import chunk_conversation
+from src.temporal.activities.conversation_run import (
+    claim_conversation_run,
+    conversation_is_stored,
+)
 from src.temporal.activities.dead_letter import record_dead_letter, resolve_dead_letter_jobs
 from src.temporal.activities.extract import extract_text
 from src.temporal.activities.fetch import fetch_document
@@ -56,6 +60,8 @@ __all__ = [
     # Conversation ingestion activities (#306, #307)
     "redact_turns",
     "chunk_conversation",
+    "claim_conversation_run",
+    "conversation_is_stored",
     # Vertical pack tagging (inherent#390)
     "tag_chunks",
     # Workspace purge (inherent#395)

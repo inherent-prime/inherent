@@ -22,7 +22,9 @@ from src.temporal.activities import (
     cancel_inflight_ingestion,
     chunk_conversation,
     chunk_text,
+    claim_conversation_run,
     cleanup_staging,
+    conversation_is_stored,
     create_pending_document,
     ensure_tenant_ready,
     extract_text,
@@ -128,9 +130,11 @@ _ALL_ACTIVITIES: list[Callable[..., Any]] = [
     record_dead_letter,
     resolve_dead_letter_jobs,
     publish_completion,
-    # Conversation ingestion (#306, #307)
+    # Conversation ingestion (#306, #307, #444, #445)
     redact_turns,
     chunk_conversation,
+    claim_conversation_run,
+    conversation_is_stored,
     # Vertical pack tagging (inherent#390)
     tag_chunks,
     # Workspace purge (inherent#395)
