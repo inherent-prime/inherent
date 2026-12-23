@@ -639,6 +639,8 @@ class DocumentIngestionWorkflow:
                 # Source link (inherent#391): carried through to the store
                 # activities unchanged.
                 source_url=input.source_url,
+                # None for a run whose extract_text result predates this field.
+                metadata=extract_output.metadata,
             )
 
             # Execute PostgreSQL and Weaviate storage in parallel

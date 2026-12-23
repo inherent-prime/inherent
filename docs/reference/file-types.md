@@ -131,6 +131,19 @@ motivating case, but neither change is contract-specific: any DOCX using
 built-in heading styles, automatic numbering, or tables, and any PDF with
 numbered or lettered lines, benefits the same way.
 
+## Email attachments (#191)
+
+`.eml` attachments are not extracted. The indexed text ends with their count
+(`[2 attachment(s) not extracted]`); the names are in the document's
+`metadata`, returned by `GET /v1/documents/{id}` and MCP `get_document`:
+
+```json
+{"attachments": {"count": 2, "names": ["invoice.pdf", "notes.txt"]}}
+```
+
+The sender chooses these names, so treat them as untrusted text. At most 100
+names of 255 characters are kept; `count` is always the full number.
+
 ## Jupyter notebooks (#123)
 
 `.ipynb` files (nbformat 4, and the older nbformat 2/3 `worksheets` layout)

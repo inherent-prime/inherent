@@ -23,8 +23,10 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    case,
     create_engine,
     func,
+    literal,
     select,
     text,
 )
@@ -1075,11 +1077,12 @@ class DatabaseService:
             external_id: Caller-supplied conversation identifier GET/DELETE
                 /v1/conversations/{external_id} resolve against. None for
                 ordinary file documents.
-            metadata: Optional document-level metadata (JSONB) to persist
-                verbatim, e.g. ConversationMemoryWorkflow's
-                {"turn_count": ..., "last_flushed_at": ...}. None (default)
-                leaves the column untouched on update, and NULL on insert --
-                no existing caller passes this, so behavior is unchanged.
+            metadata: Optional document-level metadata (JSONB), e.g.
+                ConversationMemoryWorkflow's {"turn_count": ...,
+                "last_flushed_at": ...} or an email's attachment names (#191).
+                On update its top-level keys are merged over the stored ones,
+                so keys written by anyone else survive. None (default) leaves
+                the column untouched on update.
             result_info (#364): optional out-parameter. When given, this call
                 sets its `row_was_inserted` to whether the upsert below
                 actually INSERTed a brand-new `processed_documents` row
@@ -1204,7 +1207,14 @@ class DatabaseService:
                     update_set["text_length"] = text_length
                     update_set["size_bytes"] = message.size_bytes
                 if metadata is not None:
-                    update_set["metadata"] = metadata
+                    # Merge, do not replace: other writers' keys must survive
+                    # (#191). A stored value that is not an object (SQL or JSON
+                    # null) cannot be merged into, so it counts as empty.
+                    stored = self.processed_documents.c.metadata
+                    update_set["metadata"] = case(
+                        (func.jsonb_typeof(stored) == "object", stored),
+                        else_=literal({}, JSONB),
+                    ).op("||")(literal(metadata, JSONB))
 
                 stmt = stmt.on_conflict_do_update(  # type: ignore[assignment]
                     index_elements=["document_id"],

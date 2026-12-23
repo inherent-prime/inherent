@@ -231,6 +231,11 @@ class ExtractTextOutput:
     """
 
     text_length: int
+    # Facts about the file that are not its content (#191), e.g. an email's
+    # attachment names. Merged into processed_documents.metadata. Optional, so
+    # results recorded before this field existed still load. Keep it small: it
+    # is stored in the workflow history.
+    metadata: dict | None = None
 
 
 @dataclass
@@ -388,12 +393,12 @@ class StoreDocumentInput:
     # /v1/conversations/{external_id}/turns) that GET/DELETE resolve back to
     # this row. None for ordinary file documents.
     external_id: str | None = None
-    # Optional document-level metadata to persist verbatim into
-    # processed_documents.metadata (JSONB) -- used by ConversationMemoryWorkflow
-    # to record {"turn_count": ..., "last_flushed_at": ...} for
-    # GET /v1/conversations/{external_id}. None (default) leaves the column
-    # untouched on both insert and update, so a caller that never passes it
-    # (every existing caller) sees no behavior change.
+    # Optional document-level metadata, merged key by key into
+    # processed_documents.metadata (JSONB). ConversationMemoryWorkflow records
+    # {"turn_count": ..., "last_flushed_at": ...} for
+    # GET /v1/conversations/{external_id}; DocumentIngestionWorkflow passes on
+    # what the extractor returned (#191). None (default) leaves the column
+    # untouched on both insert and update.
     metadata: dict | None = None
 
 

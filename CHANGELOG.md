@@ -7,6 +7,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Security
 
+- **Email attachment names are no longer searchable text.** The sender chooses them, so a crafted name could be retrieved as if the email said it. `.eml` text now holds only the attachment count; the names are in the document's `metadata.attachments` (REST `GET /v1/documents/{id}`, MCP `get_document`). **Upgrade:** refresh already indexed `.eml` documents to remove old names from the index; a search for an attachment's file name no longer finds the email. (#191)
 - **Compose no longer publishes internal services on all interfaces.** Temporal and its UI (no authentication), TEI, ingestion and metrics, and in the dev stack the datastores, now bind `127.0.0.1`; only the public API (`18000`) stays reachable off-host. **Upgrade:** remote access to the others now needs an SSH tunnel.
 - **A former workspace owner is no longer re-admitted by upload history.** The PostgreSQL fallback now applies only to workspaces with no Mongo record. **Upgrade:** a workspace whose Mongo record does not name the user as owner or member is no longer accessible to them.
 - **Workspace-scoped keys get `403` from `/v1/admin/*`.**
