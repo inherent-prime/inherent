@@ -351,6 +351,34 @@ def _wait_dead_lettered(client: httpx.Client, document_id: str, timeout: int) ->
     )
 
 
+def _restore_weaviate(client: httpx.Client) -> None:
+    """Bring Weaviate back after a test, failing loudly if that is not possible.
+
+    A failure here (TimeoutExpired/OSError/CalledProcessError) must hit the "fix
+    manually" path instead of passing silently, and the client must always be
+    closed even if the health wait raises.
+    """
+    try:
+        try:
+            restore = _docker_compose("start", "weaviate")
+            if restore.returncode != 0:
+                pytest.fail(
+                    f"CLEANUP FAILED: 'docker compose start weaviate' returned "
+                    f"{restore.returncode}: {restore.stderr}. Stack may be left "
+                    f"with weaviate down -- fix manually before running further "
+                    f"tests."
+                )
+        except (subprocess.TimeoutExpired, OSError, subprocess.CalledProcessError) as exc:
+            pytest.fail(
+                f"CLEANUP FAILED: 'docker compose start weaviate' raised "
+                f"{exc!r}. Stack may be left with weaviate down -- fix manually "
+                f"before running further tests: docker compose start weaviate"
+            )
+        _wait_weaviate_healthy()
+    finally:
+        client.close()
+
+
 def test_dependency_outage_dead_letters_then_recovers() -> None:
     """Weaviate outage -> upload dead-letters -> recovery -> retry -> searchable.
 
@@ -454,30 +482,8 @@ def test_dependency_outage_dead_letters_then_recovers() -> None:
         )
     finally:
         # Unconditional: never leave the shared stack with Weaviate down --
-        # Tasks 8-12 still need it healthy. Cleanup must be airtight, not
-        # best-effort: a subprocess failure here (TimeoutExpired/OSError/
-        # CalledProcessError) must still hit the loud "fix manually" path
-        # instead of propagating past it silently, and the client must
-        # always be closed even if the health-wait itself raises.
-        try:
-            try:
-                restore = _docker_compose("start", "weaviate")
-                if restore.returncode != 0:
-                    pytest.fail(
-                        f"CLEANUP FAILED: 'docker compose start weaviate' returned "
-                        f"{restore.returncode}: {restore.stderr}. Stack may be left "
-                        f"with weaviate down -- fix manually before running further "
-                        f"tests."
-                    )
-            except (subprocess.TimeoutExpired, OSError, subprocess.CalledProcessError) as exc:
-                pytest.fail(
-                    f"CLEANUP FAILED: 'docker compose start weaviate' raised "
-                    f"{exc!r}. Stack may be left with weaviate down -- fix manually "
-                    f"before running further tests: docker compose start weaviate"
-                )
-            _wait_weaviate_healthy()
-        finally:
-            client.close()
+        # Tasks 8-12 still need it healthy.
+        _restore_weaviate(client)
 
 
 def test_pending_dead_letter_row_resolves_when_document_is_repaired_by_reupload() -> None:
@@ -601,24 +607,79 @@ def test_pending_dead_letter_row_resolves_when_document_is_repaired_by_reupload(
         assert _document_status(client, document_id)["status"] == "processed"
         _wait_searchable(client, document_id, fixed_marker, timeout=TIMEOUT)
     finally:
-        # Same airtight cleanup contract as the test above: never leave the
-        # shared stack with Weaviate down, and always close the client.
-        try:
-            try:
-                restore = _docker_compose("start", "weaviate")
-                if restore.returncode != 0:
-                    pytest.fail(
-                        f"CLEANUP FAILED: 'docker compose start weaviate' returned "
-                        f"{restore.returncode}: {restore.stderr}. Stack may be left "
-                        f"with weaviate down -- fix manually before running further "
-                        f"tests."
-                    )
-            except (subprocess.TimeoutExpired, OSError, subprocess.CalledProcessError) as exc:
-                pytest.fail(
-                    f"CLEANUP FAILED: 'docker compose start weaviate' raised "
-                    f"{exc!r}. Stack may be left with weaviate down -- fix manually "
-                    f"before running further tests: docker compose start weaviate"
+        # Never leave the shared stack with Weaviate down.
+        _restore_weaviate(client)
+
+
+def test_bulk_retry_recovers_every_document_of_an_outage() -> None:
+    """#370: one bulk retry brings back all documents that failed in an outage.
+
+    Two documents fail while Weaviate is down. ``POST /dead-letter/retry`` must
+    start both, and each must become processed and searchable with its job
+    resolved. The endpoint retries every pending job of the workspace, so jobs
+    left by other tests may be in the response too; only our two are checked.
+    """
+    client = _require_stack()
+    try:
+        stop = _docker_compose("stop", "weaviate")
+        assert stop.returncode == 0, f"docker compose stop weaviate failed: {stop.stderr}"
+
+        markers: dict[str, str] = {}
+        for _ in range(2):
+            marker = f"BULK-{uuid.uuid4().hex}"
+            document_id = _upload_bytes(
+                client,
+                f"# Bulk retry probe\nSentinel token {marker}.".encode(),
+                f"dead-letter-bulk-{uuid.uuid4().hex}.md",
+            )
+            markers[document_id] = marker
+        job_ids = {
+            document_id: _wait_dead_lettered(client, document_id, timeout=TIMEOUT)["id"]
+            for document_id in markers
+        }
+
+        start = _docker_compose("start", "weaviate")
+        assert start.returncode == 0, f"docker compose start weaviate failed: {start.stderr}"
+        _wait_weaviate_healthy()
+
+        # Follow the cursor to the end. limit=1 makes sure more than one page is used.
+        results: dict[int, dict] = {}
+        params: dict[str, str | int] = {"workspace_id": WORKSPACE_ID, "limit": 1}
+        while True:
+            resp = client.post(
+                f"{INGESTION_API_URL}/dead-letter/retry", headers=INGESTION_HEADERS, params=params
+            )
+            assert resp.status_code == 200, f"bulk retry failed: {resp.status_code} {resp.text}"
+            body = resp.json()
+            results.update({r["job_id"]: r for r in body["results"]})
+            if body["next_before_id"] is None:
+                break
+            params["before_id"] = body["next_before_id"]
+
+        for document_id, job_id in job_ids.items():
+            assert results[job_id]["outcome"] == "retried", results[job_id]
+            assert results[job_id]["document_id"] == document_id
+
+        for document_id, marker in markers.items():
+            _wait_document_processed(client, document_id, timeout=TIMEOUT)
+            _wait_searchable(client, document_id, marker, timeout=TIMEOUT)
+
+        # The resolve is written at the end of the run, so allow a short delay.
+        for job_id in job_ids.values():
+            deadline = time.monotonic() + 30
+            job: dict = {}
+            while time.monotonic() < deadline:
+                resp = client.get(
+                    f"{INGESTION_API_URL}/dead-letter/{job_id}",
+                    headers=INGESTION_HEADERS,
+                    params={"workspace_id": WORKSPACE_ID},
                 )
-            _wait_weaviate_healthy()
-        finally:
-            client.close()
+                assert resp.status_code == 200, f"job {job_id}: {resp.status_code} {resp.text}"
+                job = resp.json()
+                if job["status"] == "resolved":
+                    break
+                time.sleep(POLL_INTERVAL)
+            assert (job["status"], job["retry_count"]) == ("resolved", 1)
+    finally:
+        # Never leave the shared stack with Weaviate down.
+        _restore_weaviate(client)
