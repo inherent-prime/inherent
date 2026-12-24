@@ -32,7 +32,7 @@ import re
 import threading
 import time
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from typing import Any, NamedTuple
@@ -1732,7 +1732,7 @@ _MAX_ATTACHMENT_NAMES = 100
 _MAX_ATTACHMENT_NAME_CHARS = 255
 
 
-def _eml_attachment_label(part: email.message.EmailMessage) -> str:
+def _eml_attachment_label(part: email.message.MIMEPart) -> str:
     """A human-readable label for an EML attachment part, used only to name
     what was elided -- never its content (#124).
 
@@ -1746,9 +1746,8 @@ def _eml_attachment_label(part: email.message.EmailMessage) -> str:
         # A forwarded/embedded email with no explicit filename -- label it
         # with its own Subject so it's still identifiable. Deliberately does
         # NOT look any deeper than this one header: #124 scopes nested
-        # message/rfc822 parts to "first level only", and `iter_attachments`
-        # below already only walks the OUTER message's immediate children,
-        # so this function never gets asked about a grandchild part.
+        # message/rfc822 parts to "first level only", and `_eml_attachments`
+        # never opens one, so this function is not asked about its parts.
         try:
             nested = part.get_payload(0)
             # get_payload(0) is typed to possibly return a raw `str` (the
@@ -1759,6 +1758,31 @@ def _eml_attachment_label(part: email.message.EmailMessage) -> str:
             subject = None
         return f"(embedded message: {subject})" if subject else "(embedded message)"
     return "(unnamed attachment)"
+
+
+def _eml_attachments(
+    part: email.message.MIMEPart, body: Any, in_alternative: bool = False
+) -> Iterator[email.message.MIMEPart]:
+    """Every part whose content is left out of the text, at any MIME depth.
+
+    Mail clients nest attachments (Apple Mail puts them inside the HTML
+    alternative), which ``iter_attachments`` does not look into. Skipped: other
+    versions of the body, and images the HTML body shows inline. A forwarded
+    message counts as one attachment and is not opened.
+    """
+    in_related = part.get_content_subtype() == "related"
+    in_alternative = in_alternative or part.get_content_subtype() == "alternative"
+    for child in part.iter_parts():
+        if child.get_content_maintype() == "multipart":
+            yield from _eml_attachments(child, body, in_alternative)
+        elif child is body:
+            continue
+        elif not child.is_attachment() and (
+            in_related or (in_alternative and child.get_content_maintype() == "text")
+        ):
+            continue
+        else:
+            yield child
 
 
 def _clean_attachment_name(name: str) -> str:
@@ -1789,10 +1813,9 @@ def _extract_eml_text(content: bytes, filename: str) -> ExtractedDocument:
        the sender and can read like a statement, so in the text it could be
        retrieved as something the email said (#191). The key is written even
        for zero attachments, so re-ingesting replaces an older list. Nested
-       message/rfc822 parts are inspected one level only: `iter_attachments`
-       walks the OUTER message's immediate children only, so an email
-       forwarded as an attachment is listed by name but never recursed into
-       for its own body/attachments.
+       message/rfc822 parts are not opened: an email forwarded as an
+       attachment is listed by name but never recursed into for its own
+       body/attachments (see `_eml_attachments`).
 
     Raises nothing on its own for a missing body or missing headers -- an
     email with truly no headers, body, or attachments extracts to an empty
@@ -1822,7 +1845,7 @@ def _extract_eml_text(content: bytes, filename: str) -> ExtractedDocument:
             body_text = raw_body
 
     attachments = (
-        [_eml_attachment_label(part) for part in msg.iter_attachments()]
+        [_eml_attachment_label(part) for part in _eml_attachments(msg, body_part)]
         if msg.is_multipart()
         else []
     )

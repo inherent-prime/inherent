@@ -528,6 +528,10 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         surfaces=frozenset({"rest"}),
         extractor="eml",
         chunking_hint="prose",
+        # An email is text, so clients (and the MCP fallback) label it
+        # text/plain. Read that way, its raw MIME source would be indexed,
+        # attachment names and encoded attachments included (#191).
+        broader_mime_types=("text/plain",),
     ),
     FileTypeSpec(
         key="epub",
@@ -1042,7 +1046,7 @@ class UploadResolution:
 def get_narrower_spec(content_type: str, filename: str) -> FileTypeSpec | None:
     """The spec named by `filename`'s extension, if `content_type` is only a
     broader label for that same format (#123: `application/json` for a
-    `.ipynb`). None in every other case, including a plain `.json` file."""
+    `.ipynb`; #191: `text/plain` for a `.eml`). None in every other case."""
     if "." not in filename:
         return None
     spec = get_spec_for_extension(filename.rsplit(".", 1)[-1])

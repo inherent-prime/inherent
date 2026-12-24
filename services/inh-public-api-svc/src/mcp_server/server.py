@@ -1608,9 +1608,10 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
         return [TextContent(type="text", text=f"Error: {rejection_message}")]
 
     content_type = declared_content_type or _default_upload_content_type(filename)
-    # A notebook declared as plain JSON is still a notebook (#123). Same rule
-    # REST applies in resolve_upload_spec; needed here because the check below
-    # would otherwise refuse application/json before intake sees it.
+    # A notebook declared as plain JSON is still a notebook (#123), and an email
+    # declared as plain text is still an email, which only REST accepts (#191).
+    # Same rule REST applies in resolve_upload_spec; applied here so the check
+    # below judges the real type.
     narrower_spec = get_narrower_spec(content_type, filename)
     if narrower_spec is not None:
         content_type = narrower_spec.mime_types[0]
@@ -2343,7 +2344,8 @@ _TOOLS: dict[str, ToolDef] = {
                     "value regardless of the real extension. A value YOU declare "
                     "explicitly is always honored as-is and never re-derived from "
                     "the filename, except application/json for an .ipynb file, "
-                    "which is stored as a notebook.",
+                    "which is stored as a notebook, and text/plain for an .eml "
+                    "file, which is refused (email is REST-only).",
                 },
                 "workspace_id": {
                     "type": "string",

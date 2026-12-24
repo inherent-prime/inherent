@@ -438,8 +438,9 @@ own MIME type, not a fixed first entry (#197: a `.go` upload with
 `content_type` omitted resolves to `text/x-go`, not `text/x-python`).
 
 If you DO declare `content_type` explicitly, it is always honored exactly as
-given and never re-derived from the filename (one exception:
-`application/json` for an `.ipynb` file is stored as a notebook, #123) — so an explicit
+given and never re-derived from the filename — except `application/json` for an
+`.ipynb` file, stored as a notebook (#123), and `text/plain` for an `.eml` file,
+refused because email is REST-only (#191) — so an explicit
 `content_type` that disagrees with the extension (e.g. declaring
 `text/markdown` for a `.go` file) is accepted as declared, not silently
 corrected. This is why the tool schema carries no `default` for

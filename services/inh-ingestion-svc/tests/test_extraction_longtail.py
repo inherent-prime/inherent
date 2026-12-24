@@ -27,6 +27,7 @@ from src.temporal.activities.extract import (
     _extract_epub_text,
     _extract_odt_text,
     _extract_rtf_text,
+    _resolve_extractor,
 )
 
 
@@ -214,6 +215,81 @@ class TestEmlAttachmentNames:
         result = _extract_eml_text(bytes(outer), "mail.eml")
         assert "Forwarded claim" not in result.text
         assert result.metadata["attachments"]["names"] == ["(embedded message: Forwarded claim)"]
+
+    @staticmethod
+    def _pdf(name: str, disposition: str = "attachment") -> EmailMessage:
+        part = EmailMessage()
+        part.set_content(
+            b"%PDF", maintype="application", subtype="pdf", filename=name, disposition=disposition
+        )
+        return part
+
+    @staticmethod
+    def _multipart(subtype: str, *parts: EmailMessage) -> EmailMessage:
+        part = EmailMessage()
+        part["Content-Type"] = f"multipart/{subtype}"
+        for child in parts:
+            part.attach(child)
+        return part
+
+    @staticmethod
+    def _text(content: str, subtype: str = "plain") -> EmailMessage:
+        part = EmailMessage()
+        part.set_content(content, subtype=subtype)
+        return part
+
+    def test_attachments_nested_in_other_parts_are_counted(self):
+        mail = self._multipart(
+            "mixed",
+            self._text("See attached."),
+            self._multipart("mixed", self._pdf("ONE.pdf"), self._pdf("TWO.pdf")),
+            self._pdf("THREE.pdf"),
+        )
+        result = _extract_eml_text(bytes(mail), "m.eml")
+        assert result.metadata["attachments"] == {
+            "count": 3,
+            "names": ["ONE.pdf", "TWO.pdf", "THREE.pdf"],
+        }
+
+    def test_apple_mail_layout_counts_the_file_and_not_the_html_body(self):
+        mail = self._multipart(
+            "alternative",
+            self._text("See attached."),
+            self._multipart(
+                "mixed",
+                self._text("<p>See attached.</p>", "html"),
+                self._pdf("ONE.pdf", "inline"),
+                self._text("<p>Bye</p>", "html"),
+            ),
+        )
+        result = _extract_eml_text(bytes(mail), "m.eml")
+        assert result.metadata["attachments"] == {"count": 1, "names": ["ONE.pdf"]}
+
+    def test_images_shown_inside_the_html_body_are_not_attachments(self):
+        logo = EmailMessage()
+        logo.set_content(
+            b"x",
+            maintype="image",
+            subtype="png",
+            cid="<logo>",
+            filename="logo.png",
+            disposition="inline",
+        )
+        related = self._multipart("related", self._text("<p>Hi</p>", "html"), logo)
+        mail = self._multipart(
+            "mixed", self._multipart("alternative", self._text("Hi"), related), self._pdf("A.pdf")
+        )
+        result = _extract_eml_text(bytes(mail), "m.eml")
+        assert result.metadata["attachments"] == {"count": 1, "names": ["A.pdf"]}
+        html_only = _extract_eml_text(bytes(related), "m.eml")
+        assert html_only.metadata["attachments"]["count"] == 0
+        assert "Hi" in html_only.text
+
+    def test_email_labelled_plain_text_is_still_read_as_an_email(self):
+        """Covers documents stored with the old label when they are refreshed."""
+        extractor = _resolve_extractor("text/plain", "mail.eml")
+        result = extractor(_eml_with_attachments("claim.pdf"), "mail.eml")
+        assert "claim.pdf" not in result.text
 
     def test_no_attachments_is_recorded_so_a_reingest_clears_old_names(self):
         result = _extract_eml_text(_build_plain_eml(), "mail.eml")

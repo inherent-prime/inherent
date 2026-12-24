@@ -1825,6 +1825,24 @@ class TestUploadNotebookParity:
         assert "Error" in mcp_text
 
 
+class TestUploadEmailAsPlainText:
+    """#191: an `.eml` labelled text/plain must not be indexed as raw MIME
+    source, which holds the attachment names and the encoded attachments."""
+
+    @pytest.mark.parametrize("content_type", [None, "text/plain"])
+    async def test_rest_reads_it_as_email_and_mcp_refuses_it(self, content_type):
+        rest, mcp_text, dbs, mqs = await _upload_on_both_surfaces(
+            "mail.eml", "From: a@example.com\nSubject: Hi\n\nBody", content_type
+        )
+        assert rest.status_code == 201
+        assert rest.json()["mime_type"] == "message/rfc822"
+        assert mqs[0].publish.await_args.args[1]["content_type"] == "message/rfc822"
+
+        assert mcp_text.startswith("Error:")
+        assert "POST /v1/documents" in mcp_text
+        dbs[1].create_or_reset_pending_document.assert_not_awaited()
+
+
 class TestRefreshKeepsMetadata:
     """#191: refresh re-reads the same file, so stored metadata must survive."""
 

@@ -142,7 +142,14 @@ numbered or lettered lines, benefits the same way.
 ```
 
 The sender chooses these names, so treat them as untrusted text. At most 100
-names of 255 characters are kept; `count` is always the full number.
+names of 255 characters are kept; `count` is the full number. Attachments are
+counted at any nesting depth; a forwarded email counts as one, and images shown
+inside an HTML body are not counted.
+
+An `.eml` declared `text/plain` is still read as an email on REST. MCP refuses
+`.eml` files, because it can only carry text. An email saved under another
+extension, or declared as another text type, is indexed as given, attachment
+names included.
 
 ## Jupyter notebooks (#123)
 
@@ -204,9 +211,10 @@ with `._` (macOS metadata) or `~$` (Office lock files). Nothing is stored. The
 list is fixed; there are no per-workspace rules.
 
 **Stored `content_type` label (#211).** A validated upload's `content_type`
-is normally stored exactly as the client declared it. One exception is an
+is normally stored exactly as the client declared it. Exceptions are an
 `.ipynb` file declared `application/json` (see
-[Jupyter notebooks](#jupyter-notebooks-123)). The other is a
+[Jupyter notebooks](#jupyter-notebooks-123)), an `.eml` file declared
+`text/plain` (see [Email attachments](#email-attachments-191)), and a
 GENERIC or absent declared type (`application/octet-stream`, or no header at
 all) that only validated because the filename extension resolved it via the
 fallback above: that carries no real information from the client, so the

@@ -467,6 +467,14 @@ class TestLookups:
             # Tells intake to store the notebook type instead of plain JSON.
             assert resolution.via_generic_fallback
 
+    def test_eml_extension_beats_a_plain_text_label(self):
+        """#191: read as text, the raw MIME source would be indexed."""
+        resolution = resolve_upload_spec("text/plain; charset=utf-8", "mail.eml")
+        assert resolution is not None
+        assert resolution.spec.key == "eml"
+        assert resolution.via_generic_fallback
+        assert resolve_upload_spec("text/plain", "notes.txt").spec.key == "txt"
+
     def test_narrowing_leaves_other_labels_and_files_alone(self):
         assert resolve_upload_spec("application/json", "data.json").spec.key == "json"
         assert resolve_upload_spec("application/json", "main.py").spec.key == "json"
