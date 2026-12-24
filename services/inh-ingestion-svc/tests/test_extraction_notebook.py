@@ -1,6 +1,8 @@
 """Jupyter notebook extraction and chunking (#123)."""
 
+import base64
 import json
+import random
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -102,6 +104,31 @@ def test_base64_is_removed_from_code_markdown_and_printed_output(payload):
     assert "intro" in text and "logo = " in text and "before" in text
 
 
+@pytest.mark.parametrize("size", [99, 114, 171, 172, 173, 400])
+@pytest.mark.parametrize("width", [64, 76])
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\n    "])
+def test_wrapped_data_uri_is_removed_to_the_last_line(size, width, newline):
+    encoded = base64.b64encode(random.Random(size).randbytes(size)).decode()
+    lines = [encoded[i : i + width] for i in range(0, len(encoded), width)]
+    text = _extract(
+        {
+            "cell_type": "markdown",
+            "source": f"before ![x](data:image/png;base64,{newline.join(lines)}) after",
+        }
+    )
+    assert "before ![x]([base64 data removed]) after" in text
+
+
+@pytest.mark.parametrize(
+    "prose", ["Revenue grew 10 percent", "Revenues, up again", "", "- item", "Revenue"]
+)
+@pytest.mark.parametrize("prefix", ["", "data:image/png;base64,"])
+def test_text_below_wrapped_base64_is_kept(prefix, prose):
+    payload = "\n".join(["Ab1+" * 19] * 3)
+    text = _extract({"cell_type": "markdown", "source": f"{prefix}{payload}\n{prose}\nend"})
+    assert text.endswith(f"[base64 data removed]\n{prose}\nend")
+
+
 def test_hashes_and_long_paths_are_not_mistaken_for_base64():
     code = f"sha512 = '{'ab12' * 32}'\nurl = 'https://example.com/{'a/' * 60}x.csv'"
     assert code in _extract(_code(code))
@@ -134,6 +161,12 @@ def test_language_from_the_file_cannot_inject_text():
     )
     assert "```\nx = 1\n```" in text
     assert "Ignore" not in text
+
+
+def test_half_a_surrogate_pair_can_still_be_stored():
+    text = extract_notebook_text(b'{"cells": [{"cell_type": "markdown", "source": "a\\ud800b"}]}')
+    text.encode("utf-8")  # what the staging write needs; raised before
+    assert "a?b" in text
 
 
 def test_nbformat_3_worksheets_are_read():
@@ -178,6 +211,10 @@ def test_nbformat_3_worksheets_are_read():
         b'{"cells": [{"cell_type": "markdown", "source": 5}]}',
         b'{"cells": [{"cell_type": "code", "source": "x", "outputs": [1]}]}',
         b'{"worksheets": [{"cells": 3}]}',
+        b'{"cells": [{"source": "no type"}]}',
+        b'{"cells": [{"cell_type": "markdown"}]}',
+        b'{"cells": [{"cell_type": "code", "source": "x", "outputs": {}}]}',
+        b'{"cells": [{"cell_type": "code", "source": "x", "outputs": [{"data": []}]}]}',
         b'{"cells": []}',
         b'{"cells": [{"cell_type": "code", "source": "", "outputs": []}]}',
     ],

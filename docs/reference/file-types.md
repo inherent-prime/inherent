@@ -148,13 +148,13 @@ names of 255 characters are kept; `count` is always the full number.
 
 `.ipynb` files (nbformat 4, and the older nbformat 2/3 `worksheets` layout)
 are read cell by cell. Each cell becomes its own section, so two cells never
-share a chunk.
+share a chunk, unless the upload sets `chunking_strategy`, which ignores cells.
 
 | Kept | Dropped |
 | --- | --- |
 | Markdown and raw cells, as written | Images, HTML, widgets and other rich output |
 | Code cells, fenced with the notebook's language | Error tracebacks (the error name and message stay) |
-| Printed output and `text/plain` results, up to 2,000 characters each | Base64 data anywhere: `data:` URIs, unbroken runs of 200+ characters, or lines wrapped at 64/76 columns, replaced with `[base64 data removed]` |
+| Printed output and `text/plain` results, up to 2,000 characters each | Base64 data anywhere: `data:` URIs, unbroken runs of 200+ characters, or three or more lines wrapped at 64/76 columns, replaced with `[base64 data removed]` |
 
 An `.ipynb` uploaded as `application/json` is still treated as a notebook on
 REST and MCP, and stored as `application/x-ipynb+json`. Any other declared type,

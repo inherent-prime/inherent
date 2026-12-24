@@ -18,12 +18,22 @@ _MAX_OUTPUT_CHARS = 2_000
 
 # Base64 can hide in places that are otherwise kept: a `data:` URI in a
 # markdown image, an encoded string in code, or a printed payload. Matches a
-# data URI, a long unbroken run, or lines wrapped at the usual 64/76 columns.
-# The bare-run minimum is far above any hash, token or identifier.
+# data URI (also when wrapped over lines), three or more lines wrapped at the
+# usual 64/76 columns, or a long unbroken run. The bare-run minimum is far above
+# any hash, token or identifier.
+_B64 = "[A-Za-z0-9+/]"
+_FULL_LINE = rf"{_B64}{{64}}(?:{_B64}{{12}})?(?!{_B64})"
+# The shorter last line of wrapped data. It must be complete base64 and fill its
+# line (or end at a quote or bracket), so ordinary text below is not taken for it.
+_LAST_LINE = (
+    rf"\r?\n[ \t]*(?:(?:{_B64}{{4}})+(?:{_B64}{{2}}==|{_B64}{{3}}=)?|{_B64}{{2}}==|{_B64}{{3}}=)"
+    r"(?=[ \t]*(?:\r?\n|\Z|[\"'`)>\\]))"
+)
 _BASE64_RE = re.compile(
     r"data:[\w.+/-]{0,100}(?:;[\w.+=-]{1,100}){0,5};base64,[A-Za-z0-9+/=_%-]*"
-    r"|(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{64}(?:[A-Za-z0-9+/]{12})?\r?\n){3,}[A-Za-z0-9+/]*={0,2}"
-    r"|(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{200,}={0,2}",
+    rf"(?:(?<={_B64}{{20}})(?:\r?\n[ \t]*{_B64}{{40,}}(?=\r?\n))*(?:{_LAST_LINE})?)?"
+    rf"|(?<!{_B64}){_FULL_LINE}(?:\r?\n[ \t]*{_FULL_LINE}){{2,}}(?:{_LAST_LINE})?"
+    rf"|(?<!{_B64}){_B64}{{200,}}={{0,2}}",
     re.IGNORECASE,
 )
 _BASE64_PLACEHOLDER = "[base64 data removed]"
@@ -53,6 +63,8 @@ def _text(value: Any) -> str:
         value = "".join(value)
     if not isinstance(value, str):
         raise _invalid("a cell or output holds something other than text")
+    # JSON can escape half a surrogate pair, which PostgreSQL cannot store.
+    value = value.encode("utf-8", "replace").decode("utf-8")
     return _BASE64_RE.sub(_BASE64_PLACEHOLDER, value).strip("\r\n")
 
 
@@ -89,7 +101,9 @@ def _output_text(output: dict) -> str:
     if output.get("output_type") in ("error", "pyerr"):
         # The traceback repeats the source; the error itself is enough.
         text = f"{_text(output.get('ename'))}: {_text(output.get('evalue'))}"
-    elif isinstance(output.get("data"), dict):
+    elif "data" in output:
+        if not isinstance(output["data"], dict):
+            raise _invalid("an output's 'data' is not an object")
         text = _text(output["data"].get("text/plain"))
     else:  # a stream, or any nbformat 3 output
         text = _text(output.get("text"))
@@ -121,6 +135,8 @@ def extract_notebook_text(content: bytes) -> str:
     sections: list[str] = []
     for number, cell in enumerate(cells, start=1):
         kind = cell.get("cell_type")
+        if not isinstance(kind, str) or not ("source" in cell or "input" in cell):
+            raise _invalid(f"cell {number} has no type or no source")
         if kind != "code":
             text = _text(cell.get("source"))
             if not text.strip():
@@ -135,7 +151,7 @@ def extract_notebook_text(content: bytes) -> str:
 
         # nbformat 3 calls the source "input" and names the language per cell.
         code = _text(cell.get("source", cell.get("input")))
-        outputs = [_output_text(o) for o in _dicts(cell.get("outputs") or [], "'outputs'")]
+        outputs = [_output_text(o) for o in _dicts(cell.get("outputs", []), "'outputs'")]
         outputs = [text for text in outputs if text.strip()]
         if not code.strip() and not outputs:
             continue
