@@ -9,7 +9,7 @@ import uuid
 from collections import Counter
 
 import pytest
-from weaviate.classes.config import Configure, Tokenization
+from weaviate.classes.config import Configure
 from weaviate.classes.query import Filter
 
 from src.services import weaviate as weaviate_module
@@ -100,6 +100,12 @@ async def test_missing_tenant_has_nothing_to_delete(service, workspace) -> None:
     assert result == (True, 0)
 
 
+async def test_missing_collection_has_nothing_to_delete(service) -> None:
+    """The first upload into a workspace deletes before it stores."""
+    workspace_id = f"never-created-{uuid.uuid4().hex[:8]}"
+    assert await service.delete_document_chunks_with_tenant(DOC, workspace_id, USER) == 0
+
+
 async def test_delete_removes_more_than_one_weaviate_batch(service, workspace) -> None:
     """Weaviate deletes at most 10000 objects per call; the old code stopped there."""
     _store(service, workspace, DOC, 10_500)
@@ -124,17 +130,16 @@ async def test_reuse_lookup_sees_a_document_with_similar_id(service, workspace) 
     assert [c["document_id"] for c in found] == ["conv-ws-chat-2"]
 
 
-async def test_new_schema_filters_exactly_and_still_searches_content(service, workspace) -> None:
+async def test_new_schema_filters_exactly_and_still_searches_content(
+    service, workspace, request
+) -> None:
     for document_id, count in {DOC: 1, **SIMILAR}.items():
         _store(service, workspace, document_id, count)
-    config = service.client.collections.get(get_workspace_collection_name(workspace)).config.get()
-    tokenization = {p.name: p.tokenization for p in config.properties}["document_id"]
     matched = _tenant(service, workspace).query.fetch_objects(
         filters=Filter.by_property("document_id").equal(DOC)
     )
-    if tokenization == Tokenization.FIELD:
-        assert len(matched.objects) == 1
-    else:
-        assert len(matched.objects) == 8  # the bug the client-side check covers
+    # 8 is the bug that the client-side check covers.
+    expected = {"new": 1, "before #223": 8}[request.node.callspec.params["workspace"]]
+    assert len(matched.objects) == expected
 
     assert len(await service.search_chunks_with_tenant("policy", workspace, USER)) == 8

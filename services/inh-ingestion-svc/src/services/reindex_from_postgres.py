@@ -91,8 +91,8 @@ async def reindex_document_from_postgres(
     (mirroring the idempotent-reindex step in ``store_in_weaviate``), so
     retrying a failed run never leaves duplicate objects.
 
-    Returns a ``ReindexResult`` with ``skipped=True`` (never raises) when the
-    document or its chunks are missing, so an operator script can report a
+    Returns a ``ReindexResult`` with ``skipped=True`` when the document or its
+    chunks are missing, or its old vectors cannot be cleared, so an operator script can report a
     clear reason instead of a stack trace for an already-fixed or
     never-actually-orphaned document.
     """
@@ -134,11 +134,12 @@ async def reindex_document_from_postgres(
         workspace_id=workspace_id, document_id=document_id, user_id=user_id
     )
     if not deleted_ok:
-        logger.warning(
-            "Could not clear existing Weaviate chunks before reindex (non-fatal, "
-            "proceeding — store_chunks_with_tenant will add alongside any survivors)",
+        # Writing now would leave stale vectors searchable next to the new ones.
+        return ReindexResult(
             document_id=document_id,
-            workspace_id=workspace_id,
+            chunks_embedded=0,
+            skipped=True,
+            reason="existing vectors could not be cleared; nothing written, run again",
         )
 
     # Provenance (#41): same fallback order store_in_weaviate uses.

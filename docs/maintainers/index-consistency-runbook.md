@@ -93,7 +93,8 @@ which reuses `WeaviateService.store_chunks_with_tenant` — the same
 primitive the normal pipeline's `store_in_weaviate` activity calls — so a
 document reindexed this way lands in Weaviate identically to one the
 pipeline just processed. It clears any partial/stale vectors for the
-document first (idempotent — safe to re-run).
+document first (idempotent — safe to re-run). When they cannot be cleared, it
+writes nothing and reports the document as `SKIPPED`; run it again.
 
 Re-run step 1 afterward to confirm the document no longer appears in the
 report.

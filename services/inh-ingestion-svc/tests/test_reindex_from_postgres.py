@@ -128,6 +128,18 @@ class TestReindexDocumentFromPostgres:
         # Delete must happen before the write (idempotent reindex ordering).
         assert weaviate.method_calls[0][0] == "delete_document_chunks_graceful"
 
+    async def test_writes_nothing_when_old_vectors_cannot_be_cleared(self):
+        db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
+        weaviate = _mock_weaviate(delete_ok=False)
+
+        result = await reindex_document_from_postgres(
+            database=db, weaviate=weaviate, document_id="doc-orphaned"
+        )
+
+        assert result.skipped is True
+        assert "could not be cleared" in result.reason
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
+
     async def test_paginates_beyond_the_first_chunk_page(self):
         # Two full pages (size 200 in the module) plus a short final page --
         # simulate via a small monkeypatched page size by returning fewer
