@@ -84,7 +84,7 @@ async def reindex_document_from_postgres(
 ) -> ReindexResult:
     """Embed ``document_id``'s existing Postgres chunks into Weaviate.
 
-    Does not touch ``processed_documents``/``document_chunks`` and does not
+    Changes only ``processed_documents.updated_at`` in Postgres and does not
     re-fetch, re-extract, or re-chunk anything — see module docstring for why.
 
     Idempotent: any partial/stale vectors for this document are cleared first
@@ -105,6 +105,9 @@ async def reindex_document_from_postgres(
             reason="document not found in processed_documents",
         )
 
+    # Before reading: keeps retention from deleting these chunks while they are
+    # being embedded (#454).
+    await database.touch_document(document_id)
     rows = await _load_all_chunks(database, document_id)
     if not rows:
         return ReindexResult(

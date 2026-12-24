@@ -143,6 +143,34 @@ and binds all datastore ports to `127.0.0.1`.
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | unset | S3 credentials | yes |
 | `ALLOW_URL_BASED_INGESTION` | `false` | Gates `storage_backend="azure"` on `fetch_document`/`extract_text`. There is no real Azure Blob client in this codebase — `azure` means "fetch `storage_url` directly", which bypasses the #210 `storage_path`/`workspace_id` check entirely (#214). Off by default; enabling it leaves only #34's SSRF guard between a caller-supplied URL and the tenant's store | no |
 
+### Failed-chunk retention (#454)
+
+When a run fails after its chunks were stored in PostgreSQL, those chunks stay
+in `document_chunks`. This setting deletes them after a number of days.
+
+| Variable | Default | Effect | Secret |
+| --- | --- | --- | --- |
+| `FAILED_CHUNK_RETENTION_DAYS` | `0` | Days since the document last changed before its chunks are deleted. `0` = never. Suggested value when enabled: `30` | no |
+
+**Deleting cannot be undone.** The document row and the uploaded file stay, so
+`POST /v1/documents/{id}/refresh` can still rebuild the chunks while the file
+exists. The worker checks every 15 minutes and deletes only when all of this is
+true:
+
+- The document is `failed` and is not a conversation.
+- It was never indexed. A document that worked before a failed refresh keeps its
+  chunks, even if the refresh had already replaced them. When a later run has
+  replaced stored chunks, it is not certain that the earlier run failed, so those
+  chunks are kept too, also after several failed retries.
+- Every chunk records the run that wrote it, and none was edited or added by
+  hand. Chunks from before migration 027 have no recorded run and are never
+  deleted, so an existing backlog does not shrink.
+- It has no `pending` or `retrying` dead-letter job. Retry or abandon those jobs
+  first ([Readme](https://github.com/inherent-prime/inherent/blob/main/services/inh-ingestion-svc/Readme.md)).
+- It has no open ingestion run and no vectors in Weaviate, in any tenant of the
+  workspace. If Temporal or Weaviate cannot be asked, the chunks are kept until a
+  later check.
+
 ### Image OCR limits (#432)
 
 Bounds on image OCR (PNG/JPEG/WebP/TIFF/BMP, `ocr` extra). Ingestion worker

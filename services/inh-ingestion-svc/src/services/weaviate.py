@@ -1165,6 +1165,34 @@ class WeaviateService:
             )
             raise
 
+    def count_document_chunks(self, workspace_id: str, document_id: str) -> int:
+        """Count one document's vectors in every tenant of the workspace (#454).
+
+        Not only the current owner's tenant: after a re-upload by another user,
+        older vectors can still be in the previous one. Raises if any tenant
+        cannot be counted.
+        """
+        if not self.client:
+            raise RuntimeError("Weaviate not connected")
+
+        collection_name = get_workspace_collection_name(workspace_id)
+        if not self.client.collections.exists(collection_name):
+            return 0
+        collection = self.client.collections.get(collection_name)
+        count = 0
+        for tenant_name in collection.tenants.get():
+            total = (
+                collection.with_tenant(tenant_name)
+                .aggregate.over_all(
+                    filters=Filter.by_property("document_id").equal(document_id), total_count=True
+                )
+                .total_count
+            )
+            if total is None:
+                raise RuntimeError(f"Weaviate returned no count for tenant {tenant_name}")
+            count += int(total)
+        return count
+
     async def delete_document_chunks_graceful(
         self,
         workspace_id: str,

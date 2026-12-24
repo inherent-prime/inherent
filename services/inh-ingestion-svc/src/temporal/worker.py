@@ -16,6 +16,7 @@ from typing import Any
 
 import structlog
 from temporalio.client import Client, WorkflowExecutionStatus
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import Worker
 
 from src.config.settings import Settings
@@ -230,6 +231,49 @@ async def _cleanup_stale_staging(settings: Settings, client: Client) -> None:
         logger.warning("Staging cleanup skipped", error=str(e))
 
 
+async def _ingestion_is_open(client: Client, document_id: str) -> bool:
+    """Whether Temporal has an open ingestion run for this document."""
+    try:
+        description = await client.get_workflow_handle(f"ingest-{document_id}").describe()
+    except RPCError as e:
+        if e.status == RPCStatusCode.NOT_FOUND:
+            return False
+        raise
+    return description.status in (None, WorkflowExecutionStatus.RUNNING)
+
+
+async def _delete_expired_failed_chunks(settings: Settings, client: Client) -> None:
+    """Delete stored chunks of failed runs after the retention period (#454).
+
+    Off unless FAILED_CHUNK_RETENTION_DAYS is set. PostgreSQL decides which
+    documents qualify; on top of that there must be no open run and no vectors
+    in Weaviate, because search reads neighbouring chunks of every hit from
+    PostgreSQL. If any check fails, the chunks are kept until the next pass.
+    """
+    from src.temporal.shared_services import get_db_service, get_weaviate_service
+
+    try:
+        days = settings.failed_chunk_retention_days
+        if days <= 0:
+            return
+        db_service, weaviate_service = get_db_service(), get_weaviate_service()
+        for doc in await db_service.list_expired_failed_chunk_documents(days):
+            try:
+                if await _ingestion_is_open(client, doc["document_id"]):
+                    continue
+                # Every writer of vectors changes PostgreSQL first, so the delete
+                # below also notices vectors written after this count.
+                if await asyncio.to_thread(weaviate_service.count_document_chunks, **doc):
+                    continue
+                await db_service.delete_expired_failed_chunks(doc["document_id"], days)
+            except Exception as e:
+                logger.warning(
+                    "Kept chunks of a failed run", document_id=doc["document_id"], error=str(e)
+                )
+    except Exception as e:
+        logger.warning("Failed-chunk retention skipped", error=str(e))
+
+
 # How often the periodic staging sweep (below) runs, in addition to the
 # one-shot startup sweep. #110's TERMINATE_EXISTING conflict policy lets a
 # fresh re-index terminate a still-open prior run; termination closes a
@@ -253,7 +297,7 @@ async def _periodic_staging_cleanup(
     client: Client,
     interval_seconds: float = _STAGING_SWEEP_INTERVAL_SECONDS,
 ) -> None:
-    """Run _cleanup_stale_staging on a fixed interval until cancelled.
+    """Run the staging sweep and failed-chunk retention on an interval until cancelled.
 
     Callers own the task's lifecycle: create with asyncio.create_task, cancel
     (and await, suppressing CancelledError) on shutdown -- see run_worker's
@@ -262,6 +306,7 @@ async def _periodic_staging_cleanup(
     while True:
         await asyncio.sleep(interval_seconds)
         await _cleanup_stale_staging(settings, client)
+        await _delete_expired_failed_chunks(settings, client)
 
 
 # Often enough for an alert on the backlog; both queries only read rows that are
