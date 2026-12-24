@@ -183,16 +183,24 @@ def test_key_gets_its_limit_then_429_until_the_window_resets(api: LiveAPI) -> No
     assert [r.headers["X-RateLimit-Remaining"] for r in allowed] == ["2", "1", "0"]
     # Counted in Valkey, not in the in-memory fallback.
     counter = f"ratelimit:key:{key_id}:{WINDOW_SECONDS}"
-    assert redis.Redis.from_url(REDIS_URL).get(counter) == str(KEY_LIMIT).encode()
+    valkey = redis.Redis.from_url(REDIS_URL)
+    assert valkey.get(counter) == str(KEY_LIMIT).encode()
+    window_end = valkey.pexpiretime(counter) / 1000
 
+    # Ask when a bit more than a whole number of seconds is left: there, a wait
+    # rounded down or to the nearest second is always too short.
+    while not 200 <= valkey.pttl(counter) % 1000 <= 400:
+        time.sleep(0.02)
     blocked = api.call(key)
+    answered = time.time()
     assert blocked.status_code == 429
     assert blocked.headers["content-type"].startswith("application/problem+json")
     assert blocked.headers["X-RateLimit-Limit"] == str(KEY_LIMIT)
     assert blocked.headers["X-RateLimit-Remaining"] == "0"
     retry_after = int(blocked.headers["Retry-After"])
     assert 1 <= retry_after <= WINDOW_SECONDS
-    assert abs(int(blocked.headers["X-RateLimit-Reset"]) - (time.time() + retry_after)) <= 2
+    assert window_end <= answered + retry_after < window_end + 1.5
+    assert window_end - 0.005 <= int(blocked.headers["X-RateLimit-Reset"]) < window_end + 1.5
 
     # A client that waits exactly as long as it was told must get through.
     time.sleep(retry_after)

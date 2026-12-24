@@ -186,7 +186,7 @@ Locally: `uv sync --extra dev --extra ocr --extra asr --group dev` in
 
 **Live rate-limit lane (#264):** the Compose lanes run with
 `RATE_LIMIT_ENABLED=false`, because their benchmarks exceed the limit. `ci.yml`
-(public-api row, every PR) therefore runs
+(public-api row, every PR that changes more than docs) therefore runs
 `tests/integration/test_rate_limit_live.py`: it starts the real API process with
 tiny limits against real Valkey and PostgreSQL. It also fails on any skip.
 Locally, from `services/inh-public-api-svc`; it creates and drops its own
