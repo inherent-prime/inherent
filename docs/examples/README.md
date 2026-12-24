@@ -945,7 +945,7 @@ curl -s -X POST "$API_BASE/v1/conversations/session-42/turns" \
   -H "Content-Type: application/json" \
   -d '{
     "turns": [
-      {"turn_id": "t1", "role": "user", "text": "What'"'"'s our refund policy?", "ts": "2026-08-31T10:00:00Z", "client": "agent-cli"},
+      {"turn_id": "t1", "role": "user", "text": "What'"'"'s our refund policy?", "ts": "2026-08-31T10:00:00Z", "client": "agent-cli", "tags": ["refunds"]},
       {"turn_id": "t2", "role": "assistant", "text": "Refunds are processed within 5 business days.", "ts": "2026-08-31T10:00:03Z"}
     ]
   }' | jq .
@@ -966,6 +966,9 @@ Processing happens asynchronously — turns buffer server-side and flush in size
 `GET` immediately after `POST` may not yet reflect the latest turns. A duplicate `turn_id` (a retry
 of this same request) is a no-op — safe to resend. After you delete the conversation, sending the
 same `turn_id` stores the turn again.
+
+`tags` are optional. Search with `"user_tags": ["refunds"]` to get only turns with that tag; the
+rules are in [Turn tags](../reference/rest-api.md#turn-tags).
 
 ### Get conversation stats
 

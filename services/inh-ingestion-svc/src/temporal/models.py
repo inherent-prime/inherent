@@ -580,6 +580,8 @@ class RedactTurnInput:
     turn_id: str
     text: str
     role: str | None = None
+    # Raw tags (#449); unlike role, these ARE redacted.
+    user_tags: list[str] | None = None
 
 
 @dataclass
@@ -606,6 +608,8 @@ class RedactedTurn:
     # from `enumerate(redacted_turns)`, which would shift every surviving
     # turn after a drop down by the number of drops before it.
     original_index: int = 0
+    # Tags that passed redaction, in the form they are stored in (#449).
+    user_tags: list[str] | None = None
 
 
 @dataclass
@@ -692,6 +696,11 @@ class ConversationTurnSignal:
     # a turn meant for a different one. None = sent by a pre-#443 trigger.
     workspace_id: str | None = None
     external_id: str | None = None
+    # Raw tags (#449). None = not given, so a redelivery never removes tags.
+    user_tags: list[str] | None = None
+    # When the message was published, in epoch microseconds. Orders tag edits,
+    # because the queue can deliver an old message again. 0 = unknown, oldest.
+    user_tags_at: int = 0
 
 
 @dataclass
@@ -711,6 +720,25 @@ class FindStoredTurnsInput:
     document_id: str
     workspace_id: str
     turn_ids: list[str]
+
+
+@dataclass
+class TurnTags:
+    """The new raw tags of one stored turn (#449)."""
+
+    turn_id: str
+    user_tags: list[str]
+    user_tags_at: int = 0
+
+
+@dataclass
+class UpdateTurnTagsInput:
+    """Input for the update_turn_tags activity (#449)."""
+
+    document_id: str
+    workspace_id: str
+    user_id: str
+    turns: list[TurnTags]
 
 
 @dataclass
@@ -779,6 +807,7 @@ class ConversationTurnMeta:
     turn_id: str
     ts: str
     client: str | None = None
+    user_tags_at: int = 0  # see ConversationTurnSignal
 
 
 @dataclass

@@ -26,6 +26,7 @@ only when none is.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import structlog
@@ -45,6 +46,18 @@ if TYPE_CHECKING:
     from src.services.database import DatabaseService
 
 logger = structlog.get_logger(__name__)
+
+
+def _epoch_microseconds(timestamp: str) -> int:
+    """A message's publish time as a number, so times in different zones compare
+    correctly. 0 (oldest) if it can't be read: the turn itself is still good."""
+    try:
+        parsed = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return 0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return max(0, (parsed - datetime.fromtimestamp(0, UTC)) // timedelta(microseconds=1))
 
 
 class ConversationTurnTrigger:
@@ -95,11 +108,16 @@ class ConversationTurnTrigger:
         try:
             turn_message = ConversationTurnMessage(**message)
         except PydanticValidationError as e:
+            # Never the message or the rejected input: both hold unredacted text and tags.
             logger.error(
                 "Poison conversation-turn message; dropping instead of redelivering",
-                error=str(e),
-                message=message,
-                validation_errors=e.errors(),
+                workspace_id=message.get("workspace_id"),
+                external_id=message.get("external_id"),
+                turn_id=message.get("turn_id"),
+                validation_errors=[
+                    {"field": ".".join(map(str, err["loc"])), "type": err["type"]}
+                    for err in e.errors(include_input=False)
+                ],
             )
             return ""
 
@@ -151,6 +169,8 @@ class ConversationTurnTrigger:
                     client=turn_message.client,
                     workspace_id=turn_message.workspace_id,
                     external_id=turn_message.external_id,
+                    user_tags=turn_message.user_tags,
+                    user_tags_at=_epoch_microseconds(turn_message.timestamp),
                 )
             ],
         )

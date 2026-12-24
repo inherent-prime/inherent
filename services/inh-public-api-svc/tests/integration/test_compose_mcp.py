@@ -41,6 +41,7 @@ import asyncio
 import json
 import os
 import time
+import uuid
 from collections.abc import AsyncIterator, Generator
 from contextlib import asynccontextmanager
 
@@ -618,3 +619,76 @@ async def test_http_report_feedback_closes_loop(client: httpx.Client, seeded_doc
         json={"event_id": event_id, "verdict": "answered"},
     )
     assert resp.status_code == 200, f"feedback failed: {resp.status_code} {resp.text}"
+
+
+async def test_http_remember_tags_filter_search_and_can_be_replaced(client: httpx.Client) -> None:
+    """remember(tags) -> ingestion -> user_tags filter, then other tags and none (#449)."""
+    run = uuid.uuid4().hex
+    conversation_id = f"e2e-tags-{run}"
+    conversation_url = f"{API_URL}/v1/conversations/{conversation_id}"
+    # Short: redaction drops a tag with a long random id, as a likely credential.
+    old_tag, new_tag = f"Old {run[:8]}", f"New {run[:8]}"
+    # Over CONVERSATION_FLUSH_CHAR_THRESHOLD (4000), so it is stored right away.
+    text = f"{run} " + "The quarterly review moved to Friday. " * 120
+
+    def tagged(tag: str) -> list[dict]:
+        response = client.post(
+            f"{API_URL}/v1/search",
+            headers=REST_HEADERS,
+            json={"query": "quarterly review", "search_mode": "keyword", "user_tags": [tag]},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["results"]
+
+    def stats() -> tuple[int, int]:
+        response = client.get(conversation_url, headers=REST_HEADERS)
+        assert response.status_code == 200, response.text
+        return response.json()["turn_count"], response.json()["chunk_count"]
+
+    async def wait_until(condition, what: str) -> None:
+        deadline = time.monotonic() + TIMEOUT
+        while not condition():
+            assert time.monotonic() < deadline, f"{what} within {TIMEOUT}s"
+            await asyncio.sleep(1)
+
+    try:
+        async with mcp_http_session() as session:
+
+            async def remember(tags: list[str]) -> None:
+                arguments = {
+                    "text": text,
+                    "conversation_id": conversation_id,
+                    "workspace_id": WORKSPACE_ID,
+                    "tags": tags,
+                }
+                result = await session.call_tool("remember", arguments)
+                assert not result.isError, _text(result)
+
+            await remember([old_tag])
+            await wait_until(lambda: tagged(old_tag), "first tag not searchable")
+            assert all("user_tags" not in r["metadata"] for r in tagged(old_tag))
+            stored = stats()
+            assert stored[0] == 1
+
+            await remember([new_tag])
+            await wait_until(
+                lambda: tagged(new_tag) and not tagged(old_tag), "tags were not replaced"
+            )
+            arguments = {
+                "query": "quarterly review",
+                "search_mode": "keyword",
+                "workspace_id": WORKSPACE_ID,
+                "user_tags": [new_tag],
+            }
+            found = _structured_payload(await session.call_tool("search_documents", arguments))
+            assert found["results"]
+            assert all(r["user_tags"] == [new_tag.lower()] for r in found["results"])
+
+            await remember([])
+            await wait_until(
+                lambda: not tagged(new_tag) and not tagged(old_tag), "tags were not removed"
+            )
+        # Still the one memory, not stored again.
+        assert stats() == stored
+    finally:
+        client.delete(conversation_url, headers=REST_HEADERS)

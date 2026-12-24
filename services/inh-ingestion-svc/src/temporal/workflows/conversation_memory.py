@@ -52,7 +52,8 @@ flush window.
 Turn dedup
 -------------
 A duplicate ``turn_id`` (MQ at-least-once redelivery, or a client retry) is
-a no-op: ``add_turn`` checks a bounded, most-recently-seen ``turn_id`` set
+a no-op, except that its tags, if it has any, replace the stored ones
+(#449): ``add_turn`` checks a bounded, most-recently-seen ``turn_id`` set
 before buffering -- no per-item dedup inside a batch payload is needed
 because the MQ layer publishes ONE message per turn (see
 ``ConversationTurnMessage``'s docstring, ``inh_contracts.events``).
@@ -146,6 +147,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 
@@ -162,6 +164,7 @@ with workflow.unsafe.imports_passed_through():
     from src.temporal.activities.conversation_run import (
         claim_conversation_run,
         find_stored_turns,
+        update_turn_tags,
     )
     from src.temporal.activities.dead_letter import record_dead_letter
     from src.temporal.activities.redact import redact_turns
@@ -183,7 +186,9 @@ with workflow.unsafe.imports_passed_through():
         RedactTurnInput,
         RedactTurnsInput,
         StoreDocumentInput,
+        TurnTags,
         UpdateStatsInput,
+        UpdateTurnTagsInput,
     )
 
 # Synthetic-but-real values that satisfy processed_documents' file-shaped NOT
@@ -212,11 +217,16 @@ _RUN_CLAIM_PATCH_ID = "conversation-run-claim-444"
 _SUPERSEDED_PATCH_ID = "conversation-superseded-dead-letter-444"
 _FLUSH_BATCH_PATCH_ID = "conversation-flush-batch-444"
 _DELETION_AWARE_DEDUP_PATCH_ID = "conversation-deletion-aware-dedup-445"
+_TAG_UPDATE_PATCH_ID = "conversation-tag-update-449"
 
 # Most turn data put in one Temporal payload, in serialized bytes: a flush batch,
 # or the turns one run hands to the next. Temporal rejects payloads over 2 MB;
 # half of that leaves room for redaction markers and other fields.
 _MAX_BATCH_BYTES = 1_000_000
+
+# Most turns in one tag update: each costs a database and a Weaviate write, and
+# all of them must fit in the activity's 60 seconds.
+_MAX_TAG_EDITS = 100
 
 
 class ConversationRunSupersededError(Exception):
@@ -238,7 +248,12 @@ def stats_ledger_key(run_id: str, flush_seq: int) -> str:
 def _payload_bytes(turn: _BufferedTurn | ConversationTurnSignal) -> int:
     """Serialized size of a turn. json.dumps escapes like Temporal's converter
     does, so an emoji counts as the 12 bytes it takes on the wire, not as 1."""
-    return len(json.dumps(asdict(turn)))
+    fields = asdict(turn)
+    # Runs from before #449 measured turns without these fields. Counting them could
+    # split a batch elsewhere on replay and break them.
+    if fields["user_tags"] is None:
+        del fields["user_tags"], fields["user_tags_at"]
+    return len(json.dumps(fields))
 
 
 def _is_workspace_purged(exc: Exception) -> bool:
@@ -281,6 +296,8 @@ class _BufferedTurn:
     text: str
     ts: str
     client: str | None = None
+    user_tags: list[str] | None = None  # raw, like `text`
+    user_tags_at: int = 0
 
 
 @workflow.defn
@@ -310,6 +327,8 @@ class ConversationMemoryWorkflow:
         self._total_turns_flushed: int = 0
         # Per-run flush counter feeding the stats ledger key (#381).
         self._flush_seq: int = 0
+        # Tag updates of this run, numbered for their dead-letter rows (#449).
+        self._tag_update_seq: int = 0
         self._closed: bool = False
 
         # OrderedDict used as an insertion-ordered SET (values unused) so a
@@ -345,7 +364,8 @@ class ConversationMemoryWorkflow:
     @workflow.signal
     async def add_turn(self, turn: ConversationTurnSignal) -> None:
         """Buffer one turn (#306). A duplicate `turn_id` is a no-op, unless
-        the conversation was deleted after that turn was stored (#445).
+        the conversation was deleted after that turn was stored (#445), or the
+        duplicate brings tags: those replace the turn's tags (#449).
 
         The first call also carries the initial identity via
         `signal_with_start`'s companion `run()` args -- this handler only
@@ -369,7 +389,9 @@ class ConversationMemoryWorkflow:
             # saved again after a delete looks like a redelivery (#445). Only
             # the database can tell them apart, so the main loop checks. A turn
             # still in the buffer is always a plain duplicate.
-            if not self._is_buffered(turn.turn_id) and self._checks_resent_turns():
+            if self._is_buffered(turn.turn_id):
+                self._retag_buffered(turn)
+            elif self._checks_resent_turns():
                 self._resent_turns.append(turn)
                 return
             # f-string, not kwargs: `workflow.logger` is a stdlib
@@ -401,10 +423,20 @@ class ConversationMemoryWorkflow:
         self._user_id = turn.user_id
         self._buffer.append(
             _BufferedTurn(
-                turn_id=turn.turn_id, role=turn.role, text=turn.text, ts=turn.ts, client=turn.client
+                turn_id=turn.turn_id,
+                role=turn.role,
+                text=turn.text,
+                ts=turn.ts,
+                client=turn.client,
+                user_tags=turn.user_tags,
+                user_tags_at=turn.user_tags_at,
             )
         )
         self._buffered_chars += len(turn.text)
+        # `_seen_turn_ids` can have forgotten a turn that is still buffered, so
+        # this may be its second copy, and only the first copy is stored. Both
+        # stay buffered: dropping one would change how old runs replay (#449).
+        self._retag_buffered(turn)
 
     @workflow.signal
     async def close(self) -> None:
@@ -565,6 +597,8 @@ class ConversationMemoryWorkflow:
                                 ts=t.ts,
                                 user_id=self._user_id,
                                 client=t.client,
+                                user_tags=t.user_tags,
+                                user_tags_at=t.user_tags_at,
                             )
                             for t in self._buffer
                         ],
@@ -573,7 +607,8 @@ class ConversationMemoryWorkflow:
                 )
 
     async def _readmit_deleted_turns(self) -> None:
-        """Accept re-sent turns that are no longer stored; drop the rest (#445)."""
+        """Accept re-sent turns that are no longer stored (#445). Of the rest,
+        only their tags are used, if they have any (#449)."""
         resent, self._resent_turns = self._resent_turns, []
         # No attempt limit: guessing would either lose the turn or store it
         # twice, and nothing can be flushed while the database is down anyway.
@@ -588,12 +623,96 @@ class ConversationMemoryWorkflow:
             retry_policy=RetryPolicy(maximum_interval=timedelta(seconds=30)),
         )
         for turn in resent:
-            # The buffer check also catches a turn re-sent twice in this batch.
-            if turn.turn_id not in stored and not self._is_buffered(turn.turn_id):
+            if turn.turn_id in stored:
+                continue
+            # Also catches a turn re-sent twice in this batch.
+            if self._is_buffered(turn.turn_id):
+                self._retag_buffered(turn)
+            else:
                 self._buffer_turn(turn)
+        await self._update_stored_tags([t for t in resent if t.turn_id in stored])
 
     def _is_buffered(self, turn_id: str) -> bool:
         return any(t.turn_id == turn_id for t in self._buffer)
+
+    def _retag_buffered(self, turn: ConversationTurnSignal) -> None:
+        """Give every buffered copy of a turn its newest tags (#449)."""
+        copies = [t for t in self._buffer if t.turn_id == turn.turn_id]
+        candidates: list[_BufferedTurn | ConversationTurnSignal] = [*copies, turn]
+        tagged = [t for t in candidates if t.user_tags is not None]
+        if not tagged:
+            return
+        newest = max(tagged, key=lambda t: t.user_tags_at)
+        tags, tags_at = newest.user_tags, newest.user_tags_at
+        for copy in copies:
+            copy.user_tags, copy.user_tags_at = tags, tags_at
+
+    async def _update_stored_tags(
+        self, turns: Sequence[_BufferedTurn | ConversationTurnSignal]
+    ) -> None:
+        """Replace the tags of stored turns with the newest of `turns` (#449).
+
+        Turns without tags change nothing. Sent in parts, to stay below
+        Temporal's payload limit and the activity's timeout.
+        """
+        newest: dict[str, TurnTags] = {}
+        for turn in turns:
+            if turn.user_tags is None:
+                continue
+            known = newest.get(turn.turn_id)
+            if known is None or turn.user_tags_at > known.user_tags_at:
+                newest[turn.turn_id] = TurnTags(
+                    turn_id=turn.turn_id, user_tags=turn.user_tags, user_tags_at=turn.user_tags_at
+                )
+
+        part: list[TurnTags] = []
+        size = 0
+        for edit in newest.values():
+            edit_size = len(json.dumps(asdict(edit)))
+            if part and (size + edit_size > _MAX_BATCH_BYTES or len(part) >= _MAX_TAG_EDITS):
+                await self._update_tags_part(part)
+                part, size = [], 0
+            part.append(edit)
+            size += edit_size
+        if part:
+            await self._update_tags_part(part)
+
+    async def _update_tags_part(self, part: list[TurnTags]) -> None:
+        """Run one tag update; never raises.
+
+        During a rolling upgrade, a worker from before this change can handle a
+        turn that has tags. `patched` lets such a run replay without the update;
+        the id is numbered for the same reason as in `_claim_run`.
+        """
+        self._tag_update_seq += 1
+        if not workflow.patched(f"{_TAG_UPDATE_PATCH_ID}-{self._tag_update_seq}"):
+            return
+        try:
+            await workflow.execute_activity(
+                update_turn_tags,
+                UpdateTurnTagsInput(
+                    document_id=self._document_id,
+                    workspace_id=self._workspace_id,
+                    user_id=self._user_id,
+                    turns=part,
+                ),
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(
+                    maximum_attempts=5,
+                    initial_interval=timedelta(seconds=2),
+                    maximum_interval=timedelta(seconds=30),
+                    backoff_coefficient=2.0,
+                ),
+            )
+        except Exception as exc:
+            await self._dead_letter_flush(
+                [edit.turn_id for edit in part],
+                workflow.info().run_id,
+                exc,
+                stage="update_turn_tags",
+                redacted_turns=None,
+                dedup_prefix=f"tags-{self._tag_update_seq}",
+            )
 
     def _checks_resent_turns(self) -> bool:
         """Whether this run looks up re-sent turns instead of dropping them (#445).
@@ -682,7 +801,9 @@ class ConversationMemoryWorkflow:
                 redact_turns,
                 RedactTurnsInput(
                     turns=[
-                        RedactTurnInput(turn_id=t.turn_id, text=t.text, role=t.role)
+                        RedactTurnInput(
+                            turn_id=t.turn_id, text=t.text, role=t.role, user_tags=t.user_tags
+                        )
                         for t in turns_to_flush
                     ],
                     workflow_run_id=run_id,
@@ -703,7 +824,11 @@ class ConversationMemoryWorkflow:
             # `redacted_turns=None` handling for why we deliberately do NOT
             # fall back to `turns_to_flush`'s raw text here.
             await self._dead_letter_flush(
-                turns_to_flush, run_id, exc, stage="redact_turns", redacted_turns=None
+                [t.turn_id for t in turns_to_flush],
+                run_id,
+                exc,
+                stage="redact_turns",
+                redacted_turns=None,
             )
             return len(turns_to_flush)
 
@@ -721,6 +846,7 @@ class ConversationMemoryWorkflow:
                 turn_id=rt.turn_id,
                 ts=buffered_by_id[rt.turn_id].ts,
                 client=buffered_by_id[rt.turn_id].client,
+                user_tags_at=buffered_by_id[rt.turn_id].user_tags_at,
             )
             for rt in redact_output.redacted_turns
             if rt.turn_id in buffered_by_id
@@ -758,6 +884,9 @@ class ConversationMemoryWorkflow:
             if chunk_output.already_stored_turn_ids:
                 # So a run that only saw retries still finalizes as a success.
                 self._document_created = True
+                await self._update_stored_tags(
+                    [t for t in turns_to_flush if t.turn_id in chunk_output.already_stored_turn_ids]
+                )
             if chunk_output.chunk_count == 0:
                 return len(turns_to_flush)
 
@@ -914,7 +1043,7 @@ class ConversationMemoryWorkflow:
                     "workspace purged; conversation closed", non_retryable=True
                 ) from exc
             await self._dead_letter_flush(
-                turns_to_flush,
+                [t.turn_id for t in turns_to_flush],
                 run_id,
                 exc,
                 stage=_stage_from_exception(exc),
@@ -946,11 +1075,12 @@ class ConversationMemoryWorkflow:
 
     async def _dead_letter_flush(
         self,
-        turns: list[_BufferedTurn],
+        turn_ids: list[str],
         run_id: str,
         exc: Exception,
         stage: str,
         redacted_turns: list[RedactedTurn] | None,
+        dedup_prefix: str | None = None,
     ) -> None:
         """Persist a batch whose flush pipeline failed instead of losing it
         (#363). See the module docstring's "Durability semantics" section
@@ -993,8 +1123,8 @@ class ConversationMemoryWorkflow:
             "user_id": self._user_id,
             "workflow_id": workflow.info().workflow_id,
             "workflow_run_id": run_id,
-            "turn_ids": [t.turn_id for t in turns],
-            "turn_count": len(turns),
+            "turn_ids": turn_ids,
+            "turn_count": len(turn_ids),
         }
         if redacted_turns is not None:
             payload["redacted_turns"] = [
@@ -1003,13 +1133,14 @@ class ConversationMemoryWorkflow:
                     "role": rt.role,
                     "text": rt.text,
                     "original_index": rt.original_index,
+                    "user_tags": rt.user_tags,
                 }
                 for rt in redacted_turns
             ]
         else:
             payload["raw_text_omitted_reason"] = (
-                "redact_turns failed before producing output -- raw "
-                "pre-redaction text is deliberately not stored here (see "
+                f"{stage} failed before producing output -- raw "
+                "pre-redaction text and tags are deliberately not stored here (see "
                 "redact.py's module docstring). Recover it from this "
                 "workflow's own Temporal event history: the add_turn "
                 "signal payload for each turn_id above."
@@ -1027,7 +1158,7 @@ class ConversationMemoryWorkflow:
                     error_message=error_message,
                     error_type=f"conversation_flush_{stage}_failed",
                     # Turn ids are caller-supplied, the column is VARCHAR(255).
-                    dedup_key=f"{self._flush_seq}:{turns[0].turn_id}"[:255],
+                    dedup_key=f"{dedup_prefix or self._flush_seq}:{turn_ids[0]}"[:255],
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(
@@ -1063,14 +1194,14 @@ class ConversationMemoryWorkflow:
                 f"(stage={stage}, workspace_id={self._workspace_id}, "
                 f"external_id={self._external_id}, document_id={self._document_id}, "
                 f"workflow_id={workflow.info().workflow_id}, workflow_run_id={run_id}, "
-                f"turn_ids={[t.turn_id for t in turns]}, turn_count={len(turns)}, "
+                f"turn_ids={turn_ids}, turn_count={len(turn_ids)}, "
                 f"original_error={error_message})"
             )
             return
 
         workflow.logger.error(
             "ConversationMemoryWorkflow: flush pipeline failed, batch dead-lettered "
-            f"(stage={stage}, document_id={self._document_id}, turn_count={len(turns)}, "
+            f"(stage={stage}, document_id={self._document_id}, turn_count={len(turn_ids)}, "
             f"error={error_message})"
         )
 

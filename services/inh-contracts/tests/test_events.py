@@ -222,6 +222,8 @@ CANONICAL_CONVERSATION_TURN_KEYS_V1 = {
     "uploaded_by",
     # Cross-service trace id (#411) — additive, optional.
     "correlation_id",
+    # Tags of the turn (#449) — additive, optional.
+    "user_tags",
 }
 
 
@@ -240,6 +242,7 @@ def _canonical_conversation_turn_event() -> dict:
         "contract_version": CONTRACT_VERSION,
         "uploaded_by": "507f1f77bcf86cd799439099",
         "correlation_id": "req-7f3a",
+        "user_tags": ["billing"],
     }
 
 
@@ -263,6 +266,15 @@ def test_conversation_turn_without_contract_version_defaults() -> None:
 
     msg = ConversationTurnMessage(**event)
     assert msg.contract_version == "1.0.0"
+
+
+def test_conversation_turn_from_an_older_producer_has_no_user_tags() -> None:
+    """None ("not given") must stay different from [] ("remove the tags")."""
+    event = _canonical_conversation_turn_event()
+    del event["user_tags"]
+
+    assert ConversationTurnMessage(**event).user_tags is None
+    assert ConversationTurnMessage(**event, user_tags=[]).user_tags == []
 
 
 def test_conversation_turn_client_is_optional() -> None:

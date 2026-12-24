@@ -102,7 +102,13 @@ async def mock_redact_turns_noop(input: RedactTurnsInput) -> RedactTurnsOutput:
 
     return RedactTurnsOutput(
         redacted_turns=[
-            RedactedTurn(turn_id=t.turn_id, text=t.text, role=t.role, original_index=i)
+            RedactedTurn(
+                turn_id=t.turn_id,
+                text=t.text,
+                role=t.role,
+                original_index=i,
+                user_tags=t.user_tags,
+            )
             for i, t in enumerate(input.turns)
         ],
         dropped_turn_ids=[],

@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Iterable
 
+from inh_contracts.conversation import USER_TAGS_AT_KEY
 from sqlalchemy import and_, bindparam, column, or_, select, table, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -40,6 +41,7 @@ def _merge_chunk_provenance(row) -> dict:
     see the real values stored by #41/#42. Existing metadata keys win.
     """
     meta = dict(row.metadata or {})
+    meta.pop(USER_TAGS_AT_KEY, None)
     if getattr(row, "content_hash", None) is not None:
         meta.setdefault("content_hash", row.content_hash)
     if getattr(row, "source_uri", None) is not None:

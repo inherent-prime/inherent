@@ -8,6 +8,7 @@ import asyncio
 import time
 
 import structlog
+from inh_contracts.conversation import USER_TAGS_AT_KEY
 from inh_contracts.events import CONTRACT_VERSION
 from temporalio import activity
 
@@ -85,6 +86,11 @@ def _risk_metadata(chunk_dict: dict) -> dict | None:
         metadata["role"] = chunk_dict.get("role")
         metadata["turn_ts"] = chunk_dict.get("turn_ts")
         metadata["client"] = chunk_dict.get("client")
+        # An empty list is kept: its time stops an older message from bringing
+        # removed tags back (#449).
+        if chunk_dict.get("user_tags") is not None:
+            metadata["user_tags"] = chunk_dict["user_tags"]
+            metadata[USER_TAGS_AT_KEY] = chunk_dict.get(USER_TAGS_AT_KEY, 0)
 
     return metadata or None
 

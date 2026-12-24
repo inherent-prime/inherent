@@ -15,6 +15,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from structlog.testing import capture_logs
 from temporalio.client import WorkflowExecutionStatus
 from temporalio.common import WorkflowIDConflictPolicy
 from temporalio.service import RPCError, RPCStatusCode
@@ -167,6 +168,45 @@ class TestTriggerTurnAsync:
 
         assert result == ""
         trigger._client.start_workflow.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_poison_log_has_ids_but_no_text_or_tags(self):
+        with capture_logs() as logs:
+            await _ready_trigger().trigger_turn_async(
+                _turn_message(role="system", text="raw text", user_tags=["raw tag"])
+            )
+
+        assert logs[-1]["log_level"] == "error"
+        assert logs[-1]["turn_id"] == _turn_message()["turn_id"]
+        assert [e["field"] for e in logs[-1]["validation_errors"]] == ["role"]
+        assert "raw t" not in str(logs)
+
+    @pytest.mark.asyncio
+    async def test_tags_reach_the_signal_and_are_optional(self):
+        trigger = _ready_trigger()
+        for extra in ({"user_tags": ["billing"]}, {}):
+            await trigger.trigger_turn_async(_turn_message(**extra))
+
+        calls = trigger._client.start_workflow.call_args_list
+        assert [c.kwargs["start_signal_args"][0].user_tags for c in calls] == [["billing"], None]
+
+    @pytest.mark.parametrize(
+        ("timestamp", "expected"),
+        [
+            ("2026-12-24T10:00:00.000001+00:00", 1_798_106_400_000_001),
+            ("2026-12-24T12:00:00.000001+02:00", 1_798_106_400_000_001),
+            ("2026-12-24T10:00:00", 1_798_106_400_000_000),
+            ("not a time", 0),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_publish_time_reaches_the_signal_as_a_number(self, timestamp, expected):
+        """#449: as text, the first two would not compare as equal."""
+        trigger = _ready_trigger()
+        await trigger.trigger_turn_async(_turn_message(timestamp=timestamp))
+
+        signal = trigger._client.start_workflow.call_args.kwargs["start_signal_args"][0]
+        assert signal.user_tags_at == expected
 
     @pytest.mark.asyncio
     async def test_transient_temporal_failure_propagates(self):

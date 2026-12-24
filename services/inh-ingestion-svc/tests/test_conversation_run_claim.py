@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 
 from src.models.document import DocumentChunk, DocumentUploadMessage
 from src.services.database import DatabaseService
@@ -182,3 +183,54 @@ async def test_next_chunk_index_skips_the_gap_a_deleted_chunk_leaves(
         )
 
     assert await db_service.get_next_chunk_index(doc) == 3
+
+
+@pytest.fixture
+def tag(db_service: DatabaseService, doc: str):
+    async def set_tags(
+        turn_id: str, tags: list[str], edited_at: int, workspace_id: str = "test_ws_claim"
+    ) -> list[int]:
+        return await db_service.set_turn_tags(doc, workspace_id, turn_id, tags, edited_at)
+
+    return set_tags
+
+
+def _metadata(db: DatabaseService, doc: str) -> list[dict]:
+    chunks, documents = db.document_chunks, db.processed_documents
+    with db.get_session() as session:
+        return list(
+            session.execute(
+                select(chunks.c.metadata)
+                .join(documents, documents.c.id == chunks.c.processed_document_id)
+                .where(documents.c.document_id == doc)
+                .order_by(chunks.c.chunk_index)
+            ).scalars()
+        )
+
+
+async def test_set_turn_tags_changes_only_the_tags_of_that_turn(db_service, doc, tag):
+    for index in (0, 1):
+        await _store(db_service, doc, "run-1", index=index)
+
+    assert await tag("t1", ["new"], 5) == [1]
+    assert await tag("t1", ["foreign"], 6, workspace_id="test_ws_other") == []
+    assert await tag("missing", ["x"], 6) == []
+
+    assert _metadata(db_service, doc) == [
+        {"turn_id": "t0"},
+        {"turn_id": "t1", "user_tags": ["new"], "user_tags_at": 5},
+    ]
+
+
+async def test_set_turn_tags_refuses_older_edits_but_accepts_a_retry(db_service, doc, tag):
+    """[] = refused, so Weaviate isn't touched; a retry must still reach it."""
+    await _store(db_service, doc, "run-1")
+
+    assert await tag("t0", ["billing"], 0) == [0], "an unknown time is newer than no tags"
+    assert await tag("t0", ["billing"], 9) == [0]
+    assert await tag("t0", [], 10) == [0]
+    assert await tag("t0", ["billing"], 9) == [], "a redelivery must not restore removed tags"
+    assert await tag("t0", [], 10) == [0], "the retry of the stored edit"
+    assert await tag("t0", ["other"], 10) == [], "same time, but a different edit"
+    assert await tag("t0", ["late"], 11) == [0]
+    assert _metadata(db_service, doc)[0]["user_tags"] == ["late"]

@@ -51,6 +51,7 @@ from src.temporal.activities import (
     tag_chunks,
     update_chunk_postgresql,
     update_chunk_weaviate,
+    update_turn_tags,
     update_workspace_stats,
     verify_purge,
 )
@@ -133,11 +134,12 @@ _ALL_ACTIVITIES: list[Callable[..., Any]] = [
     record_dead_letter,
     resolve_dead_letter_jobs,
     publish_completion,
-    # Conversation ingestion (#306, #307, #444, #445)
+    # Conversation ingestion (#306, #307, #444, #445, #449)
     redact_turns,
     chunk_conversation,
     claim_conversation_run,
     find_stored_turns,
+    update_turn_tags,
     # Vertical pack tagging (inherent#390)
     tag_chunks,
     # Workspace purge (inherent#395)

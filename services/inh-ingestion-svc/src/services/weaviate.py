@@ -18,6 +18,7 @@ import weaviate
 # Weaviate naming now lives in the shared contracts package (single source of
 # truth, #12). Re-exported here so existing imports keep working:
 #   from src.services.weaviate import get_workspace_collection_name
+from inh_contracts.conversation import USER_TAG_INDEX_PREFIX
 from inh_contracts.embedding.identity import (
     EmbeddingIdentityMismatchError,
     decode_identity,
@@ -30,7 +31,7 @@ from inh_contracts.naming import (
     get_workspace_collection_name,
 )
 from temporalio import activity
-from weaviate.classes.config import Configure, DataType, Property
+from weaviate.classes.config import Configure, DataType, Property, Tokenization
 from weaviate.classes.init import Auth
 from weaviate.classes.query import Filter, MetadataQuery
 from weaviate.classes.tenants import Tenant, TenantActivityStatus
@@ -70,6 +71,10 @@ def _heartbeat_embed_progress(completed_batches: int, total_batches: int) -> Non
         activity.heartbeat(
             {"chunk_batches_done": completed_batches, "chunk_batches_total": total_batches}
         )
+
+
+def _indexed_user_tags(tags: list[str] | None) -> list[str]:
+    return [USER_TAG_INDEX_PREFIX + tag for tag in tags or []]
 
 
 class WeaviateService:
@@ -347,6 +352,14 @@ class WeaviateService:
             Property(name="role", data_type=DataType.TEXT, index_searchable=False),
             Property(name="turn_ts", data_type=DataType.TEXT, index_searchable=False),
             Property(name="client", data_type=DataType.TEXT, index_searchable=False),
+            # Tags the caller put on a turn (#449). FIELD: a filter must match
+            # the whole tag, not the words in it.
+            Property(
+                name="user_tags",
+                data_type=DataType.TEXT_ARRAY,
+                index_searchable=False,
+                tokenization=Tokenization.FIELD,
+            ),
             # Usage-based ranking boost (inherent#394): how many times this
             # chunk's content has been detected as reused (near-duplicated)
             # in a NEWER document in this same workspace. Mirrors
@@ -790,6 +803,32 @@ class WeaviateService:
             properties={"reuse_count": reuse_count, "last_reused_at": last_reused_at},
         )
 
+    async def set_chunk_user_tags(
+        self,
+        *,
+        workspace_id: str,
+        user_id: str,
+        document_id: str,
+        chunk_indexes: list[int],
+        tags: list[str],
+    ) -> None:
+        """Replace the user tags on stored chunks (#449); vectors stay as they are."""
+        if not self.client:
+            raise RuntimeError("Weaviate not connected")
+
+        collection_name = get_workspace_collection_name(workspace_id)
+        # Not ensure_workspace_collection: it could recreate a purged workspace's
+        # collection. An older collection only needs the property added.
+        if collection_name not in self._collection_cache:
+            self._reconcile_collection_properties(collection_name)
+        tenant_name = await self.ensure_user_tenant(workspace_id, user_id)
+        tenant_collection = self.client.collections.get(collection_name).with_tenant(tenant_name)
+        for chunk_index in chunk_indexes:
+            tenant_collection.data.update(
+                uuid=self.chunk_object_uuid(workspace_id, user_id, document_id, chunk_index),
+                properties={"user_tags": _indexed_user_tags(tags)},
+            )
+
     async def store_chunks_with_tenant(
         self,
         chunks: list[DocumentChunk],
@@ -941,6 +980,7 @@ class WeaviateService:
                         properties["role"] = chunk_meta.get("role")
                         properties["turn_ts"] = chunk_meta.get("turn_ts") or ""
                         properties["client"] = chunk_meta.get("client") or ""
+                        properties["user_tags"] = _indexed_user_tags(chunk_meta.get("user_tags"))
 
                     # Generate deterministic UUID
                     chunk_uuid = self.chunk_object_uuid(

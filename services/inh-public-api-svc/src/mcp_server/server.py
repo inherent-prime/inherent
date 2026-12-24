@@ -335,6 +335,13 @@ _SEARCH_INPUT_SCHEMA = {
             "bound to a vertical pack; an unknown field name is rejected with a message "
             "naming the pack's actual fields.",
         },
+        "user_tags": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional: only return memories and conversation turns that have at "
+            "least one of these tags (the `tags` given to remember or "
+            "append_conversation_turns). Matches whole tags, ignoring case.",
+        },
         # include_context / context_window were advertised but never honored by
         # _run_search (a silent no-op). Use the dedicated get_document_context
         # tool for surrounding chunks instead (#29).
@@ -623,7 +630,11 @@ async def _run_search(
     if error:
         return [], [], error, None
 
-    request = build_search_request(arguments)
+    try:
+        request = build_search_request(arguments)
+    except ValidationError as exc:
+        # Names the bad fields only, like append_conversation_turns.
+        return [], workspace_ids, f"Error: invalid search: {_validation_problems(exc)}", None
     search_service: SearchService = await get_search_service()
 
     tagged: list[tuple[str, object]] = []
@@ -766,6 +777,7 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
                 # original file, distinct from source_uri above.
                 "source_url": result.source_url,
                 "content_hash": result.content_hash,
+                "user_tags": result.user_tags,
             }
         )
 
@@ -1833,6 +1845,11 @@ def standalone_memory_conversation_id(text: str) -> str:
     return f"{_STANDALONE_MEMORY_PREFIX}{_sha256_hex(text)[:32]}"
 
 
+def _validation_problems(exc: ValidationError) -> str:
+    """Name the bad fields only; the message must not echo the caller's text."""
+    return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:5])
+
+
 async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
     """Handle remember: save a short memory into the caller's workspace (#308).
 
@@ -1851,7 +1868,8 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
     a retried call publishes the identical turn and the workflow drops it as
     a duplicate (``ConversationMemoryWorkflow.add_turn``). The flip side, by
     design: remembering the exact same text twice in one conversation stores
-    it once.
+    it once. ``tags`` are not part of the id: saving the text again with other
+    tags replaces the tags of the stored memory (#449).
 
     Workspace auth and role rules are the ones ``upload_document`` uses
     (``_resolve_single_workspace_for_upload``): an explicit ``workspace_id``
@@ -1872,15 +1890,21 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
     conversation_id = arguments.get("conversation_id") or standalone_memory_conversation_id(text)
     # Same (conversation, text) -> same turn_id -> a retry is a no-op downstream.
     turn_key = f"{conversation_id}\n{text}"
-    turn = ConversationTurnIn(
-        turn_id=f"remember-{_sha256_hex(turn_key)[:32]}",
-        # The memory is a statement made for the user, so it is stored as the
-        # user's turn; ConversationTurnIn allows only "user" / "assistant".
-        role="user",
-        text=text,
-        ts=datetime.now(timezone.utc).isoformat(),
-        client="mcp:remember",
-    )
+    try:
+        turn = ConversationTurnIn(
+            turn_id=f"remember-{_sha256_hex(turn_key)[:32]}",
+            # The memory is a statement made for the user, so it is stored as the
+            # user's turn; ConversationTurnIn allows only "user" / "assistant".
+            role="user",
+            text=text,
+            ts=datetime.now(timezone.utc).isoformat(),
+            client="mcp:remember",
+            tags=arguments.get("tags"),
+        )
+    except ValidationError as exc:
+        return [
+            TextContent(type="text", text=f"Error: memory not saved: {_validation_problems(exc)}")
+        ]
     try:
         accepted = await intake_turns(
             workspace_id=workspace_id,
@@ -1921,10 +1945,7 @@ async def _handle_append_conversation_turns(
     try:
         batch = ConversationTurnBatchRequest(turns=arguments.get("turns"))  # type: ignore[arg-type]
     except ValidationError as exc:
-        # Names the bad fields only; the message must not echo the turn text.
-        problems = "; ".join(
-            f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:5]
-        )
+        problems = _validation_problems(exc)
         return [
             TextContent(type="text", text=f"Error: turns must be a list of valid turns: {problems}")
         ]
@@ -1964,6 +1985,11 @@ async def _handle_append_conversation_turns(
 # permission enforcement, and dispatch all derive from this dict, so a tool can
 # never be advertised-but-unusable or callable-but-hidden. Defined after the
 # handlers so the entries can reference them directly.
+
+_TAGS_DESCRIPTION = (
+    "Optional: tags to find it by later, with user_tags in search_documents. At most 10, "
+    "each up to 64 characters; case is ignored. {what} again with other tags replaces them."
+)
 
 _TOOLS: dict[str, ToolDef] = {
     "whoami": ToolDef(
@@ -2462,6 +2488,11 @@ _TOOLS: dict[str, ToolDef] = {
                     "to (same id as POST /v1/conversations/{id}/turns). Omit for a "
                     "standalone memory.",
                 },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": _TAGS_DESCRIPTION.format(what="Saving the same text"),
+                },
                 "workspace_id": {
                     "type": "string",
                     "description": "Optional: target workspace. Required if your key "
@@ -2478,8 +2509,8 @@ _TOOLS: dict[str, ToolDef] = {
         description="Save turns of a conversation, with who said what, so it can be "
         "searched in later sessions. Use remember instead for a single fact or note. "
         "Reuse the same conversation_id for the whole conversation. Safe to retry: a "
-        "turn_id that was already saved is ignored, so give every turn its own stable "
-        "turn_id. Turns are searchable with search_documents after a short processing "
+        "turn_id that was already saved is ignored, except for its tags, so give every "
+        "turn its own stable turn_id. Turns are searchable with search_documents after a short processing "
         "delay. Requires 'write' permission.",
         input_schema={
             "type": "object",
@@ -2512,6 +2543,13 @@ _TOOLS: dict[str, ToolDef] = {
                             "client": {
                                 "type": "string",
                                 "description": "Optional: name of the application",
+                            },
+                            "tags": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": _TAGS_DESCRIPTION.format(
+                                    what="Sending the same turn_id"
+                                ),
                             },
                         },
                         "required": ["turn_id", "role", "text", "ts"],

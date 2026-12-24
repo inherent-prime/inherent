@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import structlog
+from inh_contracts.conversation import USER_TAGS_AT_KEY
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -24,10 +25,13 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
     create_engine,
     func,
+    or_,
     select,
     text,
+    type_coerce,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -1797,6 +1801,44 @@ class DatabaseService:
                 .where(chunks.c.processed_document_id == row[0], turn_id.in_(turn_ids))
             ).scalars()
             return int((row[1] or {}).get("turn_count") or 0), set(stored)
+
+    async def set_turn_tags(
+        self, document_id: str, workspace_id: str, turn_id: str, tags: list[str], edited_at: int
+    ) -> list[int]:
+        """Replace the user tags of one stored turn, unless it has newer ones (#449).
+
+        Returns:
+            The indexes of the turn's chunks if they now hold this edit, also
+            when they already did; empty if the turn isn't stored or has newer tags.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        chunks, documents = self.document_chunks, self.processed_documents
+        stored_at = func.coalesce(chunks.c.metadata[USER_TAGS_AT_KEY].astext.cast(BigInteger), -1)
+        edit = {"user_tags": tags, USER_TAGS_AT_KEY: edited_at}
+        already_stored = and_(
+            stored_at == edited_at, chunks.c.metadata["user_tags"] == type_coerce(tags, JSONB)
+        )
+        # `||` replaces the keys and keeps the rest of the metadata.
+        with self.get_session() as session:
+            return list(
+                session.execute(
+                    chunks.update()
+                    .where(
+                        chunks.c.processed_document_id.in_(
+                            select(documents.c.id).where(
+                                documents.c.document_id == document_id,
+                                documents.c.workspace_id == workspace_id,
+                            )
+                        ),
+                        chunks.c.metadata["turn_id"].astext == turn_id,
+                        or_(stored_at < edited_at, already_stored),
+                    )
+                    .values(metadata=chunks.c.metadata.concat(edit))
+                    .returning(chunks.c.chunk_index)
+                ).scalars()
+            )
 
     async def get_conversation_document_id(self, workspace_id: str, external_id: str) -> str | None:
         """The document id a workspace's conversation is stored under (#443).

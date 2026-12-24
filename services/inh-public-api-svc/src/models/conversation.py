@@ -11,14 +11,15 @@ route) for the conversation ingestion API:
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from inh_contracts.conversation import clean_user_tags
+from pydantic import BaseModel, Field, field_validator
 
 
 class ConversationTurnIn(BaseModel):
     """One turn in a `POST /v1/conversations/{external_id}/turns` batch.
 
     Field-for-field the issue's stated turn shape:
-    ``{ turn_id, role, text, ts, client }``.
+    ``{ turn_id, role, text, ts, client }``, plus ``tags`` (#449).
     """
 
     turn_id: str = Field(..., min_length=1, description="Idempotency key for this turn")
@@ -26,6 +27,17 @@ class ConversationTurnIn(BaseModel):
     text: str = Field(..., min_length=1, description="Turn text")
     ts: str = Field(..., description="ISO 8601 timestamp the turn was produced at")
     client: str | None = Field(None, description="Caller-supplied client/application label")
+    tags: list[str] | None = Field(
+        None,
+        description="Tags to find this turn by in search (`user_tags`): at most 10, each up to "
+        "64 characters, case-insensitive. Sending the same turn_id with other tags replaces "
+        "them; an empty list removes them; omitting the field leaves them unchanged",
+    )
+
+    @field_validator("tags")
+    @classmethod
+    def _clean_tags(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else clean_user_tags(value)
 
 
 class ConversationTurnBatchRequest(BaseModel):

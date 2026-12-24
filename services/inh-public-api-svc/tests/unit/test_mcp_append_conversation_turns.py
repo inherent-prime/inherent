@@ -6,6 +6,7 @@ viewer-role denial is covered in tests/security/test_workspace_membership.py.
 
 from __future__ import annotations
 
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import mcp.types as mcp_types
@@ -166,3 +167,21 @@ async def test_queue_failure_asks_for_a_retry():
 
     assert result.isError is True
     assert "retry" in result.content[0].text.lower()
+
+
+async def test_each_turn_keeps_its_own_tags():
+    turns = [{**TURNS[0], "tags": ["billing"]}, TURNS[1]]
+    with _patches() as mq:
+        await _append({"conversation_id": "conv-42", "turns": turns})
+
+    assert [c.args[1]["user_tags"] for c in mq.publish.call_args_list] == [["billing"], None]
+
+
+async def test_two_edits_of_one_turn_in_one_call_have_different_times():
+    """Ingestion orders tag edits by publish time (#449)."""
+    turns = [{**TURNS[0], "tags": ["old"]}, {**TURNS[0], "tags": ["new"]}]
+    with _patches() as mq:
+        await _append({"conversation_id": "conv-42", "turns": turns})
+
+    first, second = (c.args[1]["timestamp"] for c in mq.publish.call_args_list)
+    assert datetime.fromisoformat(first) < datetime.fromisoformat(second)

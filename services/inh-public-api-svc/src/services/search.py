@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from inh_contracts.conversation import is_conversation
+from inh_contracts.conversation import USER_TAG_INDEX_PREFIX, is_conversation
 from inh_contracts.embedding.identity import decode_identity, resolve_identity
 from inh_contracts.naming import (
     WORKSPACE_COLLECTION_PREFIX,
@@ -85,6 +85,7 @@ _SEARCH_REQUEST_FIELDS: tuple[str, ...] = (
     # silently dropping it. See server.py's _run_search for the friendly
     # TagFilterError -> "Error: ..." mapping (never a raw 500/traceback).
     "filters",
+    "user_tags",
 )
 
 
@@ -756,6 +757,8 @@ class SearchService:
         user_id: str,
         request: SearchRequest,
         query_vector: list[float] | None = None,
+        *,
+        with_user_tags: bool = True,
     ) -> list[SearchResult]:
         """Execute the requested search mode against a workspace-specific Weaviate collection.
 
@@ -786,7 +789,9 @@ class SearchService:
         if query_vector is not None:
             await self._ensure_identity_checked(collection_name)
 
-        graphql_query = self._build_graphql(collection_name, tenant_name, request, query_vector)
+        graphql_query = self._build_graphql(
+            collection_name, tenant_name, request, query_vector, with_user_tags=with_user_tags
+        )
 
         try:
             response = await client.post("/v1/graphql", json=graphql_query)
@@ -821,6 +826,14 @@ class SearchService:
                 or "tenant not found" in message
             ):
                 return []
+            # A collection gets the property on its next write (#449). Until
+            # then no chunk in it has tags, and plain searches must still work.
+            if with_user_tags and 'Cannot query field "user_tags"' in message:
+                if request.user_tags:
+                    return []
+                return await self._search_weaviate(
+                    workspace_id, user_id, request, query_vector, with_user_tags=False
+                )
             raise httpx.HTTPError(f"Weaviate GraphQL error: {message}")
 
         chunks = data.get("data", {}).get("Get", {}).get(collection_name, []) or []
@@ -907,6 +920,14 @@ class SearchService:
             if request.document_ids and chunk.get("document_id") not in request.document_ids:
                 continue
 
+            # Exact again on this side: if ingestion could not add the property,
+            # Weaviate may have created it itself, matching single words.
+            user_tags = [
+                tag.removeprefix(USER_TAG_INDEX_PREFIX) for tag in chunk.get("user_tags") or []
+            ] or None
+            if request.user_tags and not set(request.user_tags) & set(user_tags or ()):
+                continue
+
             # Pass through any extra chunk fields (e.g. freshness metadata) so
             # downstream consumers keep them (#45). chunk_index is preserved for
             # backward compatibility; known core fields are not duplicated.
@@ -917,6 +938,7 @@ class SearchService:
                 "content",
                 "chunk_index",
                 "_additional",
+                "user_tags",  # raw value with the index prefix; the result has a clean one
             }
             for key, value in chunk.items():
                 if key not in _core_fields:
@@ -1044,6 +1066,7 @@ class SearchService:
                     content_risk=content_risk,
                     content_risk_reasons=content_risk_reasons,
                     tags=tags,
+                    user_tags=user_tags,
                     reuse_count=reuse_count,
                     citation=citation,
                 )
@@ -1149,6 +1172,8 @@ class SearchService:
         tenant_name: str,
         request: SearchRequest,
         query_vector: list[float] | None = None,
+        *,
+        with_user_tags: bool = True,
     ) -> dict:
         """Compose the GraphQL query body for the requested search mode.
 
@@ -1188,6 +1213,14 @@ class SearchService:
                 self._format_where(["document_id"], "ContainsAny", request.document_ids)
             )
         where_operands.extend(self._tag_filter_operands(request.filters))
+        if request.user_tags:
+            where_operands.append(
+                self._format_where(
+                    ["user_tags"],
+                    "ContainsAny",
+                    [USER_TAG_INDEX_PREFIX + tag for tag in request.user_tags],
+                )
+            )
 
         where_clause = ""
         if len(where_operands) == 1:
@@ -1240,6 +1273,7 @@ class SearchService:
                     content_risk
                     content_risk_reasons
                     tags
+                    {"user_tags" if with_user_tags else ""}
                     section_heading
                     chunking_strategy
                     reuse_count

@@ -4,15 +4,17 @@
 store: a write from a run that does not own the row is skipped and reported as
 superseded. The real SQL is covered by test_conversation_run_claim.py.
 
-`fixtures/conversation_history_pre_444.json` is the history of a run recorded
-with the code from before these fixes: two flushes with a duplicate turn in
-between, still running. Replaying it proves an upgrade does not break
-conversations that are already in flight.
+`fixtures/conversation_history_pre_*.json` are histories of a run recorded with
+the code from before those issues were fixed. Replaying them proves an upgrade
+does not break conversations that are already in flight.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -31,8 +33,9 @@ from src.temporal.models import (
     RecordDeadLetterInput,
     StoreDocumentInput,
     StoreDocumentOutput,
+    UpdateTurnTagsInput,
 )
-from src.temporal.workflows.conversation_memory import ConversationMemoryWorkflow
+from src.temporal.workflows.conversation_memory import ConversationMemoryWorkflow, _payload_bytes
 from tests.temporal.test_conversation_memory_workflow import (
     _input,
     _turn,
@@ -43,7 +46,9 @@ from tests.temporal.test_conversation_memory_workflow import (
 )
 
 QUEUE = "conversation-continuity-test-queue"
-HISTORY = Path(__file__).parent / "fixtures" / "conversation_history_pre_444.json"
+FIXTURES = Path(__file__).parent / "fixtures"
+# Two flushes with a re-sent turn in between, still running.
+HISTORIES = ["conversation_history_pre_444.json", "conversation_history_pre_449.json"]
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +73,10 @@ class _Backend:
         self.claimable = True
         self._staged: dict[str, list[str]] = {}
         self.largest_batch = 0
+        self.tags: dict[str, list[str] | None] = {}  # by turn id
+        self.tags_at: dict[str, int] = {}
+        self.tag_updates: list[UpdateTurnTagsInput] = []
+        self.tag_update_fails = False
         self.purged_store: str | None = None  # the store that refuses the write
         # Tests hook these to act while the workflow is inside an activity.
         self.during_store = None
@@ -93,6 +102,13 @@ class _Backend:
         turn_ids = [t.turn_id for t in input.redacted_turns]
         new = [t for t in turn_ids if t not in self.stored]
         self._staged[input.workflow_run_id] = new
+        # Like the real activity, the first copy of a turn in a batch wins.
+        times = {m.turn_id: m.user_tags_at for m in input.turn_meta}
+        for t in reversed(input.redacted_turns):
+            if t.turn_id in new:
+                self.tags[t.turn_id] = t.user_tags
+                if t.user_tags is not None:
+                    self.tags_at[t.turn_id] = times[t.turn_id]
         return ChunkConversationOutput(
             chunk_count=len(new),
             already_stored_turn_ids=[t for t in turn_ids if t in self.stored],
@@ -121,6 +137,15 @@ class _Backend:
         if self.purged_store == "weaviate":
             raise WorkspacePurgedError(input.workspace_id)
         return StoreDocumentOutput(success=True, chunks_stored=1)
+
+    @activity.defn(name="update_turn_tags")
+    async def update_tags(self, input: UpdateTurnTagsInput) -> None:
+        if self.tag_update_fails:
+            raise RuntimeError("Weaviate is down")
+        self.tag_updates.append(input)
+        for t in input.turns:
+            if t.user_tags_at > self.tags_at.get(t.turn_id, -1):  # like the real SQL
+                self.tags[t.turn_id], self.tags_at[t.turn_id] = t.user_tags, t.user_tags_at
 
     @activity.defn(name="record_dead_letter")
     async def dead_letter(self, input: RecordDeadLetterInput) -> bool:
@@ -161,6 +186,7 @@ def _worker(env: WorkflowEnvironment, backend: _Backend) -> Worker:
             mock_cleanup_staging,
             backend.claim,
             backend.find_stored,
+            backend.update_tags,
             backend.chunk,
             backend.store_pg,
             backend.store_wv,
@@ -170,7 +196,14 @@ def _worker(env: WorkflowEnvironment, backend: _Backend) -> Worker:
     )
 
 
-async def _start(env: WorkflowEnvironment, turn_id: str, **input_overrides):
+async def _start(
+    env: WorkflowEnvironment,
+    turn_id: str,
+    *,
+    user_tags: list[str] | None = None,
+    user_tags_at: int = 0,
+    **input_overrides,
+):
     """Start the conversation; every turn is long enough to flush on its own."""
     overrides = {"flush_char_threshold": 1, "document_id": "convh-test", **input_overrides}
     return await env.client.start_workflow(
@@ -179,7 +212,7 @@ async def _start(env: WorkflowEnvironment, turn_id: str, **input_overrides):
         id="convh-test",
         task_queue=QUEUE,
         start_signal="add_turn",
-        start_signal_args=[_turn(turn_id=turn_id)],
+        start_signal_args=[_turn(turn_id=turn_id, user_tags=user_tags, user_tags_at=user_tags_at)],
     )
 
 
@@ -463,6 +496,189 @@ class TestUpgradeCompatibility:
         replaying = False
         assert run._checks_resent_turns() is True
 
-    async def test_pre_fix_history_replays(self):
-        history = WorkflowHistory.from_json("conv-ws1-conv1", HISTORY.read_text())
+    @pytest.mark.parametrize("name", HISTORIES)
+    async def test_pre_fix_history_replays(self, name):
+        history = WorkflowHistory.from_json("conv-ws1-conv1", (FIXTURES / name).read_text())
         await Replayer(workflows=[ConversationMemoryWorkflow]).replay_workflow(history)
+
+    async def test_tagged_turns_handled_by_an_old_worker_replay(self):
+        """Rolling upgrade (#449): the old worker ignored the tags in the signal."""
+        history = json.loads((FIXTURES / "conversation_history_pre_449.json").read_text())
+        tagged = 0
+        for event in history["events"]:
+            signal = event.get("workflowExecutionSignaledEventAttributes")
+            if signal:
+                payload = signal["input"]["payloads"][0]
+                turn = json.loads(base64.b64decode(payload["data"])) | {"user_tags": ["billing"]}
+                payload["data"] = base64.b64encode(json.dumps(turn).encode()).decode()
+                tagged += 1
+        assert tagged == 3
+
+        await Replayer(workflows=[ConversationMemoryWorkflow]).replay_workflow(
+            WorkflowHistory.from_json("conv-ws1-conv1", history)
+        )
+
+    def test_a_turn_without_tags_keeps_its_measured_size(self):
+        """Batches are split by size, so a new empty field would break replay."""
+        turn = _turn(user_tags_at=5)
+        old_fields = {
+            k: v for k, v in asdict(turn).items() if k not in ("user_tags", "user_tags_at")
+        }
+        assert _payload_bytes(turn) == len(json.dumps(old_fields))
+        assert _payload_bytes(_turn(user_tags=["billing"])) > _payload_bytes(turn)
+
+
+class TestUserTags:
+    """#449: the newest call that names tags decides them."""
+
+    # (tags, publish time): replaced, redelivered, sent by a client without tags,
+    # and with a time that couldn't be read.
+    EDITS = [(["new"], 7), (["old"], 5), (None, 9), (["unknown"], 0)]
+
+    @pytest.mark.parametrize("buffered", [False, True])
+    @pytest.mark.parametrize(
+        ("edits", "expected"),
+        [(EDITS, ["new"]), (EDITS[::-1], ["new"]), ([([], 7), (["old"], 5)], [])],
+    )
+    async def test_newest_edit_wins_in_any_order(self, env, buffered, edits, expected):
+        backend = _Backend()
+        threshold = 4000 if buffered else 1
+        async with _worker(env, backend):
+            handle = await _start(
+                env, "t1", user_tags=["old"], user_tags_at=5, flush_char_threshold=threshold
+            )
+            if not buffered:
+                await backend.wait_for(lambda b: b.stored == ["t1"])
+            for tags, at in edits:
+                await handle.signal("add_turn", _turn(user_tags=tags, user_tags_at=at))
+            await handle.signal(ConversationMemoryWorkflow.close)
+            await handle.result()
+
+        assert (backend.stored, backend.tags) == (["t1"], {"t1": expected})
+
+    async def test_deleted_turn_saved_again_gets_the_newest_of_its_edits(self, env):
+        backend = _Backend()
+        async with _worker(env, backend):
+            handle = await _start(env, "t1", user_tags=["old"], user_tags_at=5)
+            await backend.wait_for(lambda b: b.stored == ["t1"])
+            backend.delete()
+
+            async def resend() -> None:  # both wait for the same look-up
+                for tags, at in ((["new"], 7), (["old"], 5)):
+                    await handle.signal("add_turn", _turn(user_tags=tags, user_tags_at=at))
+
+            backend.during_store = resend
+            await handle.signal("add_turn", _turn(turn_id="t2"))
+            await handle.signal(ConversationMemoryWorkflow.close)
+            await handle.result()
+
+        assert backend.tags["t1"] == ["new"]
+
+    async def test_new_run_replaces_or_removes_tags_and_stores_new_turns(self, env):
+        backend = _Backend()
+        async with _worker(env, backend):
+            for tags, at in ((["old"], 5), (None, 6), ([], 7), (["old"], 5)):
+                handle = await _start(env, "t1", user_tags=tags, user_tags_at=at)
+                await handle.signal("add_turn", _turn(turn_id="t2", user_tags=["b"]))
+                await handle.signal(ConversationMemoryWorkflow.close)
+                await handle.result()
+
+        assert backend.stored == ["t1", "t2"]
+        assert backend.tags == {"t1": [], "t2": ["b"]}
+
+    async def test_buffered_turn_forgotten_by_the_duplicate_check_gets_new_tags(self, monkeypatch):
+        """Its second copy is buffered too, but only the first one is stored."""
+        from src.temporal.workflows import conversation_memory
+
+        monkeypatch.setattr(conversation_memory, "_SEEN_TURN_IDS_BOUND", 1)
+        monkeypatch.setattr(conversation_memory.workflow, "now", lambda: None)
+        run = ConversationMemoryWorkflow(_input())
+        for turn_id, tags, at in (
+            ("t1", ["old"], 5),
+            ("t2", None, 6),
+            ("t1", ["new"], 7),
+            ("t3", None, 8),
+            ("t1", ["old"], 5),
+        ):
+            await run.add_turn(_turn(turn_id=turn_id, user_tags=tags, user_tags_at=at))
+
+        # Not deduplicated: old runs must flush the same batches on replay.
+        assert [t.turn_id for t in run._buffer] == ["t1", "t2", "t1", "t3", "t1"]
+        assert [t.user_tags for t in run._buffer if t.turn_id == "t1"] == [["new"]] * 3
+
+    async def test_untagged_copy_of_a_buffered_turn_keeps_the_time_of_its_tags(self, monkeypatch):
+        """Otherwise an edit made between the two copies would be refused as older."""
+        from src.temporal.workflows import conversation_memory
+
+        monkeypatch.setattr(conversation_memory, "_SEEN_TURN_IDS_BOUND", 1)
+        monkeypatch.setattr(conversation_memory.workflow, "now", lambda: None)
+        run = ConversationMemoryWorkflow(_input())
+        for turn_id, tags, at in (("t1", ["old"], 5), ("t2", None, 6), ("t1", None, 9)):
+            await run.add_turn(_turn(turn_id=turn_id, user_tags=tags, user_tags_at=at))
+
+        copies = [(t.user_tags, t.user_tags_at) for t in run._buffer if t.turn_id == "t1"]
+        assert copies == [(["old"], 5)] * 2
+
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_many_tag_updates_are_split_below_the_payload_limit(self, env, fails):
+        backend = _Backend()
+        backend.tag_update_fails = fails
+        ids = [f"t{n}" for n in range(300)]
+        tags = [chr(0x1F600 + n) * 64 for n in range(10)]
+        async with _worker(env, backend):
+
+            async def resend() -> None:
+                handle = env.client.get_workflow_handle("convh-test")
+                backend.stored += ids
+                await asyncio.gather(
+                    *(
+                        handle.signal("add_turn", _turn(turn_id=t, user_tags=tags, user_tags_at=7))
+                        for t in ids
+                    )
+                )
+
+            backend.during_store = resend
+            handle = await _start(env, "first", seen_turn_ids=ids)
+            await backend.wait_for(lambda b: "t299" in b.stored)
+            await handle.signal(ConversationMemoryWorkflow.close)
+            await handle.result()
+
+        if fails:
+            rows = backend.dead_lettered
+            assert sorted(t for r in rows for t in r.original_message["turn_ids"]) == sorted(ids)
+            assert len({r.dedup_key for r in rows}) == len(rows) > 1
+        else:
+            assert len(backend.tag_updates) > 1
+            assert all(len(json.dumps(asdict(u))) < 1_100_000 for u in backend.tag_updates)
+            assert all(backend.tags[t] == tags for t in ids)
+
+    async def test_tags_of_waiting_turns_survive_continue_as_new(self, env):
+        backend = _Backend()
+        async with _worker(env, backend):
+
+            async def add_t2() -> None:
+                await env.client.get_workflow_handle("convh-test").signal(
+                    "add_turn", _turn(turn_id="t2", user_tags=["kept"])
+                )
+
+            backend.during_store = add_t2
+            await _start(env, "t1", continue_as_new_turns=1)
+            await backend.wait_for(lambda b: b.stored == ["t1", "t2"])
+
+        assert backend.tags["t2"] == ["kept"]
+
+    async def test_failed_tag_update_is_dead_lettered_without_the_raw_tags(self, env):
+        backend = _Backend()
+        backend.tag_update_fails = True
+        async with _worker(env, backend):
+            handle = await _start(env, "t1")
+            await backend.wait_for(lambda b: b.stored == ["t1"])
+            await handle.signal("add_turn", _turn(turn_id="t1", user_tags=["raw tag"]))
+            await handle.signal("add_turn", _turn(turn_id="t2"))
+            await handle.signal(ConversationMemoryWorkflow.close)
+            await handle.result()
+
+        assert backend.stored == ["t1", "t2"], "the conversation must keep working"
+        [row] = backend.dead_lettered
+        assert row.original_message["turn_ids"] == ["t1"]
+        assert "raw tag" not in str(row)

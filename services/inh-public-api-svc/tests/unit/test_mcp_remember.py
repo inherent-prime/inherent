@@ -124,6 +124,31 @@ async def test_retry_with_same_arguments_reuses_external_and_turn_id():
     assert first["external_id"] != third["external_id"]
 
 
+async def test_tags_are_published_and_do_not_change_the_turn_id():
+    """The same id is what lets a repeated save replace the tags (#449)."""
+    with _patches() as mq:
+        for extra in ({"tags": [" Billing ", "billing", "Q3 plan"]}, {"tags": []}, {}):
+            await _remember({"text": "Alice owns billing.", **extra})
+
+    messages = [c.args[1] for c in mq.publish.call_args_list]
+    # Case is kept for redaction; ingestion lowercases what it stores.
+    assert [m["user_tags"] for m in messages] == [["Billing", "Q3 plan"], [], None]
+    assert len({m["turn_id"] for m in messages}) == 1
+
+
+@pytest.mark.parametrize(
+    "tags", [[f"secret{i}" for i in range(11)], ["secret" * 11], ["secret", " "]]
+)
+async def test_invalid_tags_are_refused_without_repeating_them(tags):
+    with _patches() as mq:
+        result = await _remember({"text": "Alice owns billing.", "tags": tags})
+
+    mq.publish.assert_not_awaited()
+    assert result.isError is True
+    assert "tags" in result.content[0].text
+    assert "secret" not in result.content[0].text
+
+
 async def test_conversation_id_appends_to_that_conversation():
     with _patches() as mq:
         result = await _remember({"text": "Decision: ship Friday.", "conversation_id": "conv-42"})

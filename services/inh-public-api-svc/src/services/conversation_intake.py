@@ -81,7 +81,6 @@ async def intake_turns(
             batch (transient -- safe to retry the whole request).
     """
     validate_conversation_id_length(workspace_id, external_id)
-    now_iso = datetime.now(timezone.utc).isoformat()
     # `user_id` is the CALLER; the conversation lives in the workspace OWNER's
     # tenant so every member sees it (prime#331), and the caller is carried as
     # `uploaded_by`.
@@ -101,7 +100,9 @@ async def intake_turns(
             text=turn.text,
             ts=turn.ts,
             client=turn.client,
-            timestamp=now_iso,
+            user_tags=turn.tags,
+            # Per turn, not per request: it orders two tag edits of one turn (#449).
+            timestamp=datetime.now(timezone.utc).isoformat(),
             # Default-valued/optional on the shared contract (inh_contracts.
             # events) -- passed explicitly because no pydantic mypy plugin is
             # configured here, so mypy's plain dataclass_transform handling

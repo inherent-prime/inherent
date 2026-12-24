@@ -33,7 +33,7 @@ exactly one chunk; a turn long enough to exceed the max-chunk-size budget is
 split into several chunks *within* that turn (using the same size-based,
 word-boundary-respecting splitter `chunk_text` uses for oversized text), but
 every one of those sub-chunks still carries that SAME turn's turn_index/
-role/ts/client -- it is never merged with a neighboring turn's text.
+role/ts/client/tags -- it is never merged with a neighboring turn's text.
 
 Every chunk records `turn_index` (the turn's position in the ORIGINAL
 buffered flush, 0-based), `role`, `ts`, and `client` in `ChunkData.metadata`
@@ -61,6 +61,7 @@ includes the first activity's freshly-committed rows).
 from __future__ import annotations
 
 import structlog
+from inh_contracts.conversation import USER_TAGS_AT_KEY
 from temporalio import activity
 
 from src.temporal.lineage import track_event
@@ -171,6 +172,9 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
                     "role": turn.role,
                     "turn_ts": ts,
                     "client": client,
+                    # Every piece of a split turn gets the turn's tags (#449).
+                    "user_tags": turn.user_tags,
+                    USER_TAGS_AT_KEY: meta.user_tags_at if meta is not None else 0,
                 }
             )
             chunk_index += 1

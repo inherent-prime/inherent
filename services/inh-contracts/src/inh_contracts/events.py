@@ -282,6 +282,11 @@ class ConversationTurnMessage(BaseModel):
     client: str | None = Field(
         None, description="Caller-supplied client/application label, e.g. 'agent-cli'"
     )
+    user_tags: list[str] | None = Field(
+        None,
+        description="Raw (pre-redaction) tags of the turn (#449). None = not given; an empty "
+        "list removes the tags of a turn that is already stored.",
+    )
     timestamp: str = Field(..., description="ISO 8601 timestamp of the publish event")
     contract_version: str = Field(
         CONTRACT_VERSION,
