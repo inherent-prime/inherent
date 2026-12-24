@@ -358,13 +358,15 @@ class DocumentDeletedMessage(BaseModel):
 class WorkspacePurgedMessage(BaseModel):
     """Schema for a full workspace purge, published to core.workspace.purged.v1 (#450).
 
-    Ingestion publishes one of these after an operator's purge deleted
-    everything a workspace had. No ``document.deleted`` is sent for the purged
+    Ingestion publishes this after an operator's purge emptied PostgreSQL,
+    Weaviate and (unless retained) the audit logs for the workspace. Uploaded
+    files in object storage are not part of the purge. No ``document.deleted`` is sent for the purged
     documents, so a consumer that mirrors documents, usage or conversations
     must drop EVERYTHING it holds for ``workspace_id``.
 
-    Delivery is best-effort: the purge does not fail when publishing does.
-    Running the purge again publishes again, so treat the event as idempotent.
+    Delivery is best-effort: the purge does not fail when publishing does. A
+    retry or a rerun of the purge can deliver the event more than once, so
+    treat it as idempotent.
     """
 
     event_type: Literal["workspace.purged"] = Field(..., description="Event type identifier")

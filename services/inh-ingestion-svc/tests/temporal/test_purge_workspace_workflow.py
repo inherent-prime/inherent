@@ -152,6 +152,18 @@ class TestWorkspacePurgedEvent:
         for step in ("record_purge_receipt", "mark_workspace_purged", "publish_workspace_purged"):
             assert step not in backend.calls
 
+    async def test_conversations_are_stopped_before_a_store_can_fail(self):
+        backend = _Backend(fail_step=("verify_purge", 1))
+
+        with pytest.raises(WorkflowFailureError):
+            await _purge(backend)
+
+        assert backend.calls[:3] == [
+            "mark_workspace_purging",
+            "cancel_inflight_ingestion",
+            "verify_purge",
+        ]
+
     async def test_leftover_data_is_reported_but_not_announced(self):
         backend = _Backend(left=3)
 

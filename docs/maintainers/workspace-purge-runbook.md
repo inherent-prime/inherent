@@ -36,8 +36,10 @@ already self-cleans on workflow completion; cancelling in-flight ingestion
 ## Ordering: stop writes before deleting anything
 
 1. **Mark the workspace `purging`.** `ensure_workspace_ready` (the first
-   step of every ingestion) now checks this marker and refuses new writes
-   for a workspace that is purging or already purged.
+   step of every ingestion) checks this marker and refuses a workspace that
+   is purging or already purged. Every later write to PostgreSQL or Weaviate
+   checks it again, so an ingestion that is already running cannot store
+   anything either.
 2. **Stop running workflows.** Any document still `pending`/`processing`
    in this workspace has its Temporal ingestion workflow cancelled, and every
    open conversation of the workspace has its workflow terminated (they stay
@@ -85,7 +87,7 @@ introduced for this endpoint.
 
 ## Telling other systems
 
-The last step publishes one `workspace.purged` event (`workspace_id`,
+The last step publishes a `workspace.purged` event (`workspace_id`,
 `purged_at`) to `core.workspace.purged.v1` (`MQ_WORKSPACE_PURGED_TOPIC`; empty
 disables it). A system that mirrors documents, conversations or usage must
 drop everything it holds for that workspace. The purge sends no
@@ -95,10 +97,20 @@ The data is already gone at this point, so a failed publish does not fail the
 purge: after 5 attempts the worker logs an error that names the workspace.
 Run the purge again to publish the event again.
 
+A retry after a lost acknowledgement can deliver the same event twice, and a
+rerun sends a new one. Consumers must handle duplicates.
+
 ## Limits
 
-- A store activity that was already running when its workflow was stopped can
-  still finish its write. If `verified` is `false`, run the purge again.
+- A Weaviate write that was already running when the purge started can finish
+  after the delete. It then finds the marker and deletes the collection again.
+  Only a worker crash between those two steps leaves vectors behind. If
+  `verified` is `false`, run the purge again.
+- Turns that arrive after the purge started are discarded.
+- Uploads through public-api are not checked against the marker. A user-scoped
+  API key, which the purge does not revoke, can still create a `pending`
+  document row and store its file while its user still has access to the
+  workspace. Remove that access before you purge.
 - Temporal keeps the history of closed workflows, which includes conversation
   turns as they were sent, until the namespace retention period ends. The
   purge does not delete it, and `verified` does not cover it.
@@ -107,9 +119,17 @@ Run the purge again to publish the event again.
 
 If PostgreSQL, Weaviate or MongoDB cannot be reached, the step is tried 3
 times and then the purge fails: `GET .../purge/<purge_workflow_id>` returns
-`"status": "failed"`. No receipt is written and no event is sent. The workspace
-stays `purging`, so it still refuses new documents. Bring the store back and
-run the purge again (the same `POST`); it finishes what is left.
+`"status": "failed"` and no event is sent. Bring the store back and run the
+purge again (the same `POST`); it finishes what is left.
+
+- The workspace stays `purging` and refuses new documents. The one exception:
+  if PostgreSQL was down from the start, the marker was never written and the
+  workspace is still open.
+- Running workflows are stopped before the first step that needs Weaviate or
+  MongoDB, so an outage there does not leave conversations running.
+- No receipt is written, except when PostgreSQL fails after verification, at
+  the final marker. The receipt is then correct, but the purge still needs a
+  rerun.
 
 Weaviate and PostgreSQL are required by every deployment, so there is no way
 to skip them. A deployment that runs without MongoDB has no audit logs:
@@ -151,6 +171,8 @@ purge has completed:
   "counts_before": {"processed_documents": 42, "...": "..."},
   "counts_after": {"processed_documents": 0, "...": "..."},
   "verified": true,
+  "checked_stores": ["audit_logs", "document_chunks", "..."],
+  "not_checked": ["uploaded_files"],
   "requested_at": "...",
   "completed_at": "..."
 }
@@ -174,5 +196,3 @@ re-running is always safe, and it will finish the job.
 <id>` would mean inventing that category from scratch, which is out of
 scope here. Operators use the HTTP endpoint above (or a direct `curl`/script
 against it) until an admin CLI surface exists.
-  "checked_stores": ["audit_logs", "document_chunks", "..."],
-  "not_checked": ["uploaded_files"],

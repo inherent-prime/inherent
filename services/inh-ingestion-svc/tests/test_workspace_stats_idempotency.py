@@ -28,6 +28,7 @@ def _make_db(session) -> DatabaseService:
         yield session
 
     db.get_session = _gs
+    db._workspace_is_purged = lambda *_: False
     return db
 
 

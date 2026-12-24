@@ -1,4 +1,6 @@
-"""PurgeWorkspaceWorkflow (inherent#395): purge everything a workspace left behind.
+"""PurgeWorkspaceWorkflow (inherent#395): purge a workspace's data from every store
+the engine writes to, except uploaded files in object storage, which are neither
+deleted nor checked.
 
 Operator-triggered, idempotent. Steps run in a fixed order that matters:
 
@@ -16,8 +18,8 @@ Operator-triggered, idempotent. Steps run in a fixed order that matters:
    `retain_audit_logs` opted out -- see PurgeWorkspaceInput's docstring for
    why the default is to purge).
 4. Revoke (not delete) API keys scoped to the workspace.
-5. `verify_purge` -- count residue per store. This IS the proof-of-purge
-   report the issue asks for. A store that cannot be checked fails the
+5. `verify_purge` -- count residue per store. This is the purge
+   report. A store that cannot be checked fails the
    purge; it is never counted as empty.
 6. `record_purge_receipt` -- durable, content-free record of the whole run.
 7. `mark_workspace_purged` -- terminal state, only when nothing is left.
@@ -62,21 +64,26 @@ class PurgeWorkspaceWorkflow:
             retry_policy=_DEFAULT_RETRY,
         )
 
-        # Snapshot residue BEFORE any delete, for the receipt's counts_before.
-        counts_before = await workflow.execute_activity(
-            "verify_purge",
-            input,
-            start_to_close_timeout=timedelta(seconds=60),
-            retry_policy=_DEFAULT_RETRY,
-        )
+        # `patched`: purges started before #450 counted before stopping
+        # anything, marked the workspace purged before verifying, and announced
+        # nothing. They must replay that way.
+        new_order = workflow.patched("purge-order-450")
+        counts_before: dict[str, int] = {}
+        if not new_order:
+            counts_before = await self._count_residue(input)
 
-        # 2. Stop what's already running.
+        # 2. Stop what's already running, before any step that needs a store
+        # which may be down.
         cancelled = await workflow.execute_activity(
             "cancel_inflight_ingestion",
             input,
             start_to_close_timeout=timedelta(seconds=60),
             retry_policy=_DEFAULT_RETRY,
         )
+
+        # Snapshot residue BEFORE any delete, for the receipt's counts_before.
+        if new_order:
+            counts_before = await self._count_residue(input)
 
         # 3. Delete everything, store by store.
         await workflow.execute_activity(
@@ -112,19 +119,11 @@ class PurgeWorkspaceWorkflow:
             retry_policy=_DEFAULT_RETRY,
         )
 
-        # `patched`: purges started before #450 marked the workspace purged
-        # before verifying and announced nothing. They must replay that way.
-        verifies_first = workflow.patched("verify-before-purged-450")
-        if not verifies_first:
+        if not new_order:
             await self._mark_purged(input)
 
-        # 5. Verify: this is the proof-of-purge report.
-        counts_after = await workflow.execute_activity(
-            "verify_purge",
-            input,
-            start_to_close_timeout=timedelta(seconds=60),
-            retry_policy=_DEFAULT_RETRY,
-        )
+        # 5. Verify: this is the purge report.
+        counts_after = await self._count_residue(input)
         verified = all(count == 0 for count in counts_after.values())
 
         # 6. Durable, content-free receipt.
@@ -137,7 +136,7 @@ class PurgeWorkspaceWorkflow:
 
         # 7 and 8. Only a verified purge is finished. Otherwise the workspace
         # stays `purging`, still refusing writes, until the purge is run again.
-        if verifies_first and verified:
+        if new_order and verified:
             await self._mark_purged(input)
             try:
                 await workflow.execute_activity(
@@ -177,3 +176,12 @@ class PurgeWorkspaceWorkflow:
             start_to_close_timeout=timedelta(seconds=30),
             retry_policy=_DEFAULT_RETRY,
         )
+
+    async def _count_residue(self, input: PurgeWorkspaceInput) -> dict[str, int]:
+        counts: dict[str, int] = await workflow.execute_activity(
+            "verify_purge",
+            input,
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=_DEFAULT_RETRY,
+        )
+        return counts

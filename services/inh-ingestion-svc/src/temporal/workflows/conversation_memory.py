@@ -151,7 +151,7 @@ from datetime import datetime, timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError
+from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from inh_contracts.conversation import CONVERSATION_CONTENT_TYPE
@@ -239,6 +239,15 @@ def _payload_bytes(turn: _BufferedTurn | ConversationTurnSignal) -> int:
     """Serialized size of a turn. json.dumps escapes like Temporal's converter
     does, so an emoji counts as the 12 bytes it takes on the wire, not as 1."""
     return len(json.dumps(asdict(turn)))
+
+
+def _is_workspace_purged(exc: Exception) -> bool:
+    """Whether a store was refused because the workspace is purged (#450)."""
+    return (
+        isinstance(exc, ActivityError)
+        and isinstance(exc.cause, ApplicationError)
+        and exc.cause.type == "WorkspacePurgedError"
+    )
 
 
 def _stage_from_exception(exc: Exception) -> str:
@@ -896,6 +905,14 @@ class ConversationMemoryWorkflow:
             # text (`redact_output.redacted_turns`), so -- unlike the
             # redact_turns catch above -- it is safe to persist that text in
             # the dead-letter row for direct replay.
+            if _is_workspace_purged(exc):
+                # End here, with the turns: a purged workspace keeps nothing,
+                # and running on would announce a completed conversation (#450).
+                # Not behind `patched`: no older history has this error type.
+                await self._cleanup_staging(run_id)
+                raise ApplicationError(
+                    "workspace purged; conversation closed", non_retryable=True
+                ) from exc
             await self._dead_letter_flush(
                 turns_to_flush,
                 run_id,
@@ -912,6 +929,11 @@ class ConversationMemoryWorkflow:
         # row before it was ever cleaned (harmless in practice since it's
         # already been read, but leaves rows to accumulate for staging's
         # periodic sweep to catch instead of being cleaned promptly).
+        await self._cleanup_staging(run_id)
+
+        return len(turns_to_flush)
+
+    async def _cleanup_staging(self, run_id: str) -> None:
         try:
             await workflow.execute_activity(
                 cleanup_staging,
@@ -921,8 +943,6 @@ class ConversationMemoryWorkflow:
             )
         except Exception:
             workflow.logger.warning("ConversationMemoryWorkflow: failed to clean up staging")
-
-        return len(turns_to_flush)
 
     async def _dead_letter_flush(
         self,
