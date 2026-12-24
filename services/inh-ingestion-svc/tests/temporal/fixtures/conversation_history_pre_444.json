@@ -25,7 +25,7 @@
         "workflowRunTimeout": "315360000s",
         "workflowTaskTimeout": "10s",
         "originalExecutionRunId": "933fbe3e-8b9d-4a14-84e0-7ec1db00f09c",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "firstExecutionRunId": "933fbe3e-8b9d-4a14-84e0-7ec1db00f09c",
         "attempt": 1,
         "firstWorkflowTaskBackoff": "0s",
@@ -60,7 +60,7 @@
             }
           ]
         },
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -69,7 +69,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "2",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "679"
       }
     },
@@ -79,7 +79,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "2",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {
           "coreUsedFlags": [
@@ -137,7 +137,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "6",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -158,7 +158,7 @@
         },
         "scheduledEventId": "6",
         "startedEventId": "7",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -179,7 +179,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "9",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "1276"
       }
     },
@@ -189,7 +189,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "9",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -239,7 +239,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "12",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -260,7 +260,7 @@
         },
         "scheduledEventId": "12",
         "startedEventId": "13",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -281,7 +281,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "15",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "2002"
       }
     },
@@ -291,7 +291,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "15",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -341,7 +341,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "18",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -362,7 +362,7 @@
         },
         "scheduledEventId": "18",
         "startedEventId": "19",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -383,7 +383,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "21",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "2765"
       }
     },
@@ -393,7 +393,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "21",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -481,7 +481,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "24",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -502,7 +502,7 @@
         },
         "scheduledEventId": "24",
         "startedEventId": "26",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -523,7 +523,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "28",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "4519"
       }
     },
@@ -533,7 +533,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "28",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -545,7 +545,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "25",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -566,7 +566,7 @@
         },
         "scheduledEventId": "25",
         "startedEventId": "30",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -587,7 +587,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "33",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "4880"
       }
     },
@@ -597,7 +597,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "33",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -647,7 +647,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "36",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -667,7 +667,7 @@
         },
         "scheduledEventId": "36",
         "startedEventId": "37",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -688,7 +688,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "39",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "5507"
       }
     },
@@ -698,7 +698,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "39",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -748,7 +748,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "42",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -768,7 +768,7 @@
         },
         "scheduledEventId": "42",
         "startedEventId": "43",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -789,7 +789,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "45",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "5957"
       }
     },
@@ -799,7 +799,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "45",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -831,7 +831,7 @@
             }
           ]
         },
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -852,7 +852,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "50",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "6346"
       }
     },
@@ -862,7 +862,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "50",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -884,7 +884,7 @@
             }
           ]
         },
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -905,7 +905,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "54",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "6697"
       }
     },
@@ -915,7 +915,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "54",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -975,7 +975,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "58",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -996,7 +996,7 @@
         },
         "scheduledEventId": "58",
         "startedEventId": "59",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -1017,7 +1017,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "61",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "7451"
       }
     },
@@ -1027,7 +1027,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "61",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1077,7 +1077,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "64",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -1098,7 +1098,7 @@
         },
         "scheduledEventId": "64",
         "startedEventId": "65",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -1119,7 +1119,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "67",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "8214"
       }
     },
@@ -1129,7 +1129,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "67",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1217,7 +1217,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "71",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -1238,7 +1238,7 @@
         },
         "scheduledEventId": "71",
         "startedEventId": "72",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -1259,7 +1259,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "74",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "9971"
       }
     },
@@ -1269,7 +1269,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "74",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1281,7 +1281,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "70",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -1302,7 +1302,7 @@
         },
         "scheduledEventId": "70",
         "startedEventId": "76",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -1323,7 +1323,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "79",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "10332"
       }
     },
@@ -1333,7 +1333,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "79",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1383,7 +1383,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "82",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -1403,7 +1403,7 @@
         },
         "scheduledEventId": "82",
         "startedEventId": "83",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -1424,7 +1424,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "85",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "10960"
       }
     },
@@ -1434,7 +1434,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "85",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1484,7 +1484,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "88",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "attempt": 1
       }
     },
@@ -1504,7 +1504,7 @@
         },
         "scheduledEventId": "88",
         "startedEventId": "89",
-        "identity": "22043@butterfly"
+        "identity": "worker@test"
       }
     },
     {
@@ -1525,7 +1525,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "91",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "historySizeBytes": "11411"
       }
     },
@@ -1535,7 +1535,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "91",
-        "identity": "22043@butterfly",
+        "identity": "worker@test",
         "binaryChecksum": "7205032aba0e36c3d68bd07ca4396ff1",
         "sdkMetadata": {},
         "meteringMetadata": {}
