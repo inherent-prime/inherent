@@ -7,6 +7,7 @@ adopts it, and shows the upload path then accepts it.
 from __future__ import annotations
 
 import uuid
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from inh_contracts.embedding.identity import (
@@ -18,7 +19,10 @@ from weaviate.classes.config import Configure, DataType, Property
 from weaviate.classes.tenants import Tenant
 
 from src.services.embedding_adoption import adopt_collection
-from src.services.weaviate import get_workspace_collection_name
+from src.services.reindex_from_postgres import reindex_document_from_postgres
+from src.services.weaviate import get_user_tenant_name, get_workspace_collection_name
+from src.temporal.activities.store import store_in_weaviate
+from src.temporal.models import StoreDocumentInput
 
 pytestmark = pytest.mark.compose
 
@@ -93,3 +97,61 @@ def test_one_tenant_with_another_dimension_blocks_adoption(live_weaviate, legacy
     assert result.status == "refused"
     assert "[768] in tenant t1" in result.detail
     assert decode_identity(_config(live_weaviate, workspace_id).description) is None
+
+
+@pytest.fixture
+def damaged(live_weaviate, legacy):
+    """An unadopted workspace where document "doc" still has one vector."""
+    workspace_id = legacy()
+    collection = live_weaviate.client.collections.get(get_workspace_collection_name(workspace_id))
+    collection.config.add_property(Property(name="document_id", data_type=DataType.TEXT))
+    tenant = get_user_tenant_name("user-1")
+    collection.tenants.create([Tenant(name=tenant)])
+    survivors = collection.with_tenant(tenant)
+    survivors.data.insert({"content": "x", "document_id": "doc"}, vector=[0.1] * 384)
+    return workspace_id, survivors
+
+
+async def test_refused_reindex_keeps_the_surviving_vectors(live_weaviate, damaged) -> None:
+    """The upgrade note sends operators here for partly damaged documents (#223)."""
+    workspace_id, survivors = damaged
+    database = AsyncMock()
+    database.get_document_status.return_value = {"workspace_id": workspace_id, "user_id": "user-1"}
+    database.get_document_chunks.side_effect = [[{"content": "x", "chunk_index": 0}], []]
+
+    result = await reindex_document_from_postgres(
+        database=database, weaviate=live_weaviate, document_id="doc"
+    )
+
+    assert result.skipped is True
+    assert "nothing removed" in result.reason
+    assert len(survivors.query.fetch_objects().objects) == 1
+
+
+async def test_refused_ingest_keeps_the_old_vectors(live_weaviate, damaged, monkeypatch) -> None:
+    workspace_id, survivors = damaged
+    staging = MagicMock()
+    staging.read_chunks.return_value = []
+    shared = "src.temporal.shared_services"
+    monkeypatch.setattr(f"{shared}.get_staging_service", lambda: staging)
+    monkeypatch.setattr(f"{shared}.get_weaviate_service", lambda: live_weaviate)
+    monkeypatch.setattr(f"{shared}.get_db_service", AsyncMock)
+    document = StoreDocumentInput(
+        document_id="doc",
+        workspace_id=workspace_id,
+        user_id="user-1",
+        workflow_run_id="run-1",
+        filename="f.txt",
+        original_filename="f.txt",
+        content_type="text/plain",
+        size_bytes=1,
+        storage_backend="local",
+        storage_path="f.txt",
+        text_length=1,
+        processing_time_ms=1,
+    )
+
+    with pytest.raises(EmbeddingIdentityAdoptionRequiredError):
+        await store_in_weaviate(document)
+
+    assert len(survivors.query.fetch_objects().objects) == 1

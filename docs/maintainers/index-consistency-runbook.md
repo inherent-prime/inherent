@@ -99,6 +99,11 @@ pipeline just processed. It clears any partial/stale vectors for the
 document first (idempotent — safe to re-run). When they cannot be cleared, it
 writes nothing and reports the document as `SKIPPED`; run it again.
 
+It also skips the document, with nothing removed, when the collection records
+no embedding model or another one (see the
+[adoption runbook](embedding-identity-adoption-runbook.md)), or when the
+embedding service does not answer.
+
 Re-run step 1 afterward to confirm the document no longer appears in the
 report.
 

@@ -55,6 +55,7 @@ def _wire_common_mocks(mock_get_staging, mock_get_weaviate, mock_get_db):
     weaviate = MagicMock()
     weaviate.is_connected.return_value = True
     weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+    weaviate.ensure_workspace_collection = AsyncMock()
     weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
     mock_get_weaviate.return_value = weaviate
 

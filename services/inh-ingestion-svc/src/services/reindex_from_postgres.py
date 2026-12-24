@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from src.models.document import DocumentChunk
+from src.services.embedder import embed_texts_with_progress
 
 if TYPE_CHECKING:
     from src.services.database import DatabaseService
@@ -92,7 +93,8 @@ async def reindex_document_from_postgres(
     retrying a failed run never leaves duplicate objects.
 
     Returns a ``ReindexResult`` with ``skipped=True`` when the document or its
-    chunks are missing, or its old vectors cannot be cleared, so an operator script can report a
+    chunks are missing, new vectors cannot be written, or its old vectors cannot
+    be cleared, so an operator script can report a
     clear reason instead of a stack trace for an already-fixed or
     never-actually-orphaned document.
     """
@@ -129,6 +131,19 @@ async def reindex_document_from_postgres(
         )
         for row in sorted(rows, key=lambda r: r["chunk_index"])
     ]
+
+    # The write checks both of these too, but only after the delete below, when
+    # the vectors this document still had would already be gone (#223).
+    try:
+        await weaviate.ensure_workspace_collection(workspace_id)
+        await embed_texts_with_progress(["probe"])
+    except Exception as exc:  # noqa: BLE001 -- reported to the operator as the reason
+        return ReindexResult(
+            document_id=document_id,
+            chunks_embedded=0,
+            skipped=True,
+            reason=f"new vectors cannot be written, nothing removed: {exc}",
+        )
 
     deleted_ok, deleted_count = await weaviate.delete_document_chunks_graceful(
         workspace_id=workspace_id, document_id=document_id, user_id=user_id

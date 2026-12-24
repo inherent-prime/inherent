@@ -1146,6 +1146,7 @@ class TestStoreInWeaviateReindex:
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
         weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=3)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         manager.attach_mock(weaviate.delete_document_chunks_with_tenant, "delete")
         manager.attach_mock(weaviate.store_chunks_with_tenant, "store")
@@ -1200,6 +1201,7 @@ class TestStoreInWeaviateReindex:
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
         weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 
@@ -1247,6 +1249,7 @@ class TestStoreInWeaviateReindex:
         weaviate.delete_document_chunks_with_tenant = AsyncMock(
             side_effect=RuntimeError("batch failed")
         )
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 
@@ -1289,6 +1292,7 @@ class TestStoreInWeaviateReindex:
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
         weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 
@@ -1333,6 +1337,7 @@ class TestStoreInWeaviateReindex:
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
         weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=1)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 
@@ -1433,6 +1438,7 @@ class TestStoreAndTenantRaiseOnFailure:
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
         weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(side_effect=RuntimeError("weaviate 503"))
         mock_get_weaviate.return_value = weaviate
 
@@ -1600,6 +1606,7 @@ class TestStoreActivitiesSupersededHandling:
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
         weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 
@@ -1634,6 +1641,7 @@ class TestStoreActivitiesSupersededHandling:
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
         weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 

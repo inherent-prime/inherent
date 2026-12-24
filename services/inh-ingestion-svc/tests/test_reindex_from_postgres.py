@@ -35,6 +35,14 @@ def db_service():
     yield None
 
 
+@pytest.fixture(autouse=True)
+def embedder(monkeypatch):
+    """The embedding service answers, unless a test says otherwise."""
+    embed = AsyncMock(return_value=[[0.1]])
+    monkeypatch.setattr("src.services.reindex_from_postgres.embed_texts_with_progress", embed)
+    return embed
+
+
 DOC_STATUS_ROW = {
     "document_id": "doc-orphaned",
     "workspace_id": "ws-1",
@@ -125,8 +133,28 @@ class TestReindexDocumentFromPostgres:
         weaviate.delete_document_chunks_graceful.assert_awaited_once_with(
             workspace_id="ws-1", document_id="doc-orphaned", user_id="user-1"
         )
-        # Delete must happen before the write (idempotent reindex ordering).
-        assert weaviate.method_calls[0][0] == "delete_document_chunks_graceful"
+        # Check, then delete, then write (idempotent reindex ordering).
+        assert [c[0] for c in weaviate.method_calls] == [
+            "ensure_workspace_collection",
+            "delete_document_chunks_graceful",
+            "store_chunks_with_tenant",
+        ]
+
+    @pytest.mark.parametrize("broken", ["collection identity", "embedding service"])
+    async def test_removes_nothing_when_new_vectors_cannot_be_written(self, broken, embedder):
+        db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
+        weaviate = _mock_weaviate()
+        check = weaviate.ensure_workspace_collection if "identity" in broken else embedder
+        check.side_effect = RuntimeError(f"bad {broken}")
+
+        result = await reindex_document_from_postgres(
+            database=db, weaviate=weaviate, document_id="doc-orphaned"
+        )
+
+        assert result.skipped is True
+        assert f"nothing removed: bad {broken}" in result.reason
+        weaviate.delete_document_chunks_graceful.assert_not_awaited()
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
 
     async def test_writes_nothing_when_old_vectors_cannot_be_cleared(self):
         db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
