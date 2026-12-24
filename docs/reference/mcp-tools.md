@@ -491,7 +491,7 @@ reintroduced through the schema). Omit the field; do not pass
   `quality_verdict` (#407), the same object as REST. When its `reason_code` is
   `no_relevant_results`, nothing returned is about the query: treat it as "not
   found" instead of citing the results. See
-  [Search ranking](search-ranking.md#when-nothing-is-relevant). MCP never runs
+  [Search ranking](search-ranking.md#when-nothing-is-relevant-407). MCP never runs
   REST's fallback retry.
 - **Capture is opt-in at the shared retrieval call site, not implicit for
   every caller of it (#241 review).** `search_documents` / `search_memory`
