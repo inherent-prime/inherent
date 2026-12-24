@@ -57,10 +57,11 @@ note. Use patch only for fixes.
    make release-check
    ```
    This runs `make check` plus the public-api `contract` + `security` suites and
-   the ingestion `eval` + `failure_injection` suites. It needs a migrated
-   PostgreSQL (`docker compose up -d postgres postgres-init`, or set
-   `TEST_DATABASE_URL`) and fails without one, or when a suite runs fewer tests
-   than its floor or skips more than 5% of them. The slow Compose e2e gate
+   the ingestion `eval` + `failure_injection` suites. It needs PostgreSQL
+   (`docker compose up -d --wait postgres`) and runs in its own throwaway
+   database there, not in your dev data. It fails without PostgreSQL, when a
+   suite runs fewer tests than its floor, or when a service or CLI suite skips
+   more than 5% (root `tests/`: 30%). The slow Compose e2e gate
    is **not** part of this target — it runs in CI via `integration.yml` (or
    locally via `make dev` + `make test-integration`).
 3. Confirm the latest `integration.yml` (Compose e2e gate) and coverage floors
@@ -85,11 +86,14 @@ note. Use patch only for fixes.
    Breaking/Upgrade category headings (each bullet ending `(#PR)`), and close
    with a link to `CHANGELOG.md`. No prose intro, no TL;DR, no emoji beyond
    `⚠️` on breaking bullets — an agent should be able to scan it.
-   The **Upgrade** section must name every migration new since the previous
-   final release by number (`026`, or a range such as `022–025`):
+   The **Upgrade** section must name every migration new since the last
+   **published** release by number (`026`, or a range such as `022–025`). Skip
+   versions whose release failed: users never upgraded through them.
    ```bash
-   git diff --name-only --diff-filter=A v<previous> vX.Y.Z -- '*/migrations/*.sql'
+   git diff --name-only --diff-filter=A v<last published> vX.Y.Z -- '*/migrations/*.sql'
    ```
+   When deployment files changed, also add the result of the
+   [manual VM check](#manual-vm-check).
 7. Verify the `Docs` workflow deployed green on `main` and the site's
    Release Notes page shows the new version.
 
@@ -139,7 +143,9 @@ job runs without pausing.
    git tag vX.Y.Z-rc1 && git push origin vX.Y.Z-rc1   # candidate
    ```
    A `-rcN` tag publishes `:X.Y.Z-rcN` only — it never moves `:latest`.
-3. When the candidate is accepted, push the final tag:
+3. When the candidate is accepted (including the
+   [manual VM check](#manual-vm-check), if this release needs it), push the final
+   tag:
    ```bash
    git tag vX.Y.Z && git push origin vX.Y.Z           # final
    ```
@@ -159,8 +165,8 @@ job runs without pausing.
    draft is missing or its Upgrade section misses a migration: fix the draft and
    re-run the failed job.
 7. `release-consistency` confirms the result: tag, `CHANGELOG.md` section,
-   published Release, both images and the migration list. The same check runs
-   daily for the newest `CHANGELOG.md` release, so a changelog cut without a tag
+   published Release, both images (every platform built from the tagged commit)
+   and the migration list. The same check runs daily for the newest `CHANGELOG.md` release, so a changelog cut without a tag
    or Release turns red the next day, and also when someone publishes a Release
    by hand. Run it yourself:
    ```bash
@@ -172,10 +178,39 @@ with `--prerelease` after `verify-published` passed.
 
 **Not covered by these jobs:** the arm64 images and the
 `ingestion-svc:<tag>-asr` variant are published but not booted, and nothing runs
-on a real VM. For a release with deploy-shaped changes, also run the release
-stack on a fresh VM.
+on a real VM. That is what the check below is for.
 
 `make release-images` prints these steps.
+
+### Manual VM check
+
+Run this on the release candidate when deployment files changed since the last
+published release:
+
+```bash
+git diff --name-only v<last published> vX.Y.Z-rcN -- docker-compose.release.yml \
+  '*Dockerfile' services/inh-cli/src/inh_cli/stack.py docs/deploy/
+```
+
+No output: skip it. Otherwise use a fresh VM set up as in
+[docs/deploy/production.md](../deploy/production.md), with the candidate's
+images, one uploaded document and a TLS reverse proxy:
+
+- [ ] **Reboot:** `sudo reboot`, then without touching the stack:
+  `docker ps` shows the services healthy and search still finds the document.
+- [ ] **Exposed ports:** `nmap -Pn -p- <vm-ip>` from another machine shows only
+  SSH, the proxy (80/443), and `18000` if the firewall does not block it.
+  Databases, Temporal, ingestion and metrics must not appear.
+- [ ] **TLS:** `curl -fsS https://<host>/health` works without `-k`, and plain
+  HTTP redirects or is refused.
+- [ ] **Full disk:** fill it (`fallocate -l <free space> /var/tmp/fill`) and
+  upload a document. It must be rejected or end as `failed`, never `processed`
+  without being searchable. Delete the file, restart the stack if needed: a new
+  upload becomes searchable and the old document is still found.
+
+Record the outcome under **Upgrade** in the GitHub Release, for example
+`- VM check on v0.10.0-rc1: reboot, ports, TLS, full disk passed`. If an item
+failed or was skipped, say so there with the reason.
 
 ### Republishing images
 
