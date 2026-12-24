@@ -51,6 +51,9 @@ async def record_dead_letter(input: RecordDeadLetterInput) -> bool:
         error_message=input.error_message,
         error_type=input.error_type,
         dedup_key=input.dedup_key,
+        # Scheduled by the failing run while it was open, so always before any run
+        # that replaced it, however late this insert lands (#370).
+        failed_at=activity.info().scheduled_time if activity.in_activity() else None,
     )
     # If this run was itself a retry, its old row is now superseded by this one.
     # The failure is already recorded, so an error here must not fail the activity;
@@ -71,6 +74,32 @@ async def record_dead_letter(input: RecordDeadLetterInput) -> bool:
     )
 
     return True
+
+
+@activity.defn
+async def check_dead_letter_replay(job_id: int) -> str | None:
+    """Say why the run replaying this job must stop, or None to go on (#370).
+
+    Between the retry request and the start of its run, a newer upload may have
+    finished, or the document may have been deleted. The replaying run holds the
+    document's workflow id here, so no other run can finish after this check
+    without first terminating this one.
+    """
+    from src.temporal.shared_services import get_db_service
+
+    db_service = get_db_service()
+    job = await db_service.get_dead_letter_job(job_id)
+    if job is None:
+        return "the dead-letter job no longer exists"
+    await db_service.reconcile_dead_letter_jobs(document_id=job["document_id"])
+    job = await db_service.get_dead_letter_job(job_id)
+    if job is None or job["status"] != "retrying":
+        return f"the dead-letter job is now '{job['status'] if job else 'deleted'}'"
+    reason: str | None = await db_service.get_dead_letter_replay_blocker(job_id)
+    if reason:
+        # Not retrying any more: list it as open again.
+        await db_service.update_dead_letter_status(job_id, "pending", expected_status="retrying")
+    return reason
 
 
 @activity.defn

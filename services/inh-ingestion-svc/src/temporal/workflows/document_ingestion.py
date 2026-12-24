@@ -28,7 +28,11 @@ with workflow.unsafe.imports_passed_through():
     from src.temporal.activities.chunk import chunk_text
     from src.temporal.activities.cleanup import cleanup_staging
     from src.temporal.activities.completion import publish_completion
-    from src.temporal.activities.dead_letter import record_dead_letter, resolve_dead_letter_jobs
+    from src.temporal.activities.dead_letter import (
+        check_dead_letter_replay,
+        record_dead_letter,
+        resolve_dead_letter_jobs,
+    )
     from src.temporal.activities.extract import extract_text
     from src.temporal.activities.fetch import fetch_document
     from src.temporal.activities.status import create_pending_document, set_document_status
@@ -111,6 +115,9 @@ FETCH_RETRY_POLICY = RetryPolicy(
 # extract_text on the ASR task queue. Runs started before this change replay
 # without it and keep their original activity options (deterministic replay).
 _ASR_TASK_QUEUE_PATCH_ID = "asr-task-queue-429"
+
+# #370: a dead-letter replay checks its job before it touches the document.
+_REPLAY_CHECK_PATCH_ID = "dead-letter-replay-check-370"
 
 # #429: extract_text heartbeats every ~15s while audio is queued or
 # transcribing; a worker that dies mid-transcription is noticed after this
@@ -405,6 +412,27 @@ class DocumentIngestionWorkflow:
         # raise so Temporal close status is Failed (not Completed with a
         # success=False payload that monitoring never looks at).
         terminal_failure: ApplicationError | None = None
+
+        # Must come before the claim below, which overwrites who owned the
+        # document. Deliberately outside the try: an outdated replay changes
+        # nothing, and a new dead-letter row here would make the old payload look
+        # current. If the check itself cannot run, the workflow fails and the job
+        # stays 'retrying', so it can be retried again.
+        if input.dead_letter_job_id is not None and workflow.patched(_REPLAY_CHECK_PATCH_ID):
+            stop_reason = await workflow.execute_activity(
+                check_dead_letter_replay,
+                input.dead_letter_job_id,
+                start_to_close_timeout=timedelta(seconds=15),
+                schedule_to_close_timeout=timedelta(minutes=10),
+                retry_policy=RetryPolicy(maximum_interval=timedelta(seconds=30)),
+            )
+            if stop_reason:
+                workflow.logger.info(f"Dead-letter replay stopped: {stop_reason}")
+                return WorkflowResult(
+                    document_id=input.document_id,
+                    success=False,
+                    error=f"Replay stopped: {stop_reason}",
+                )
 
         try:
             # Create a minimal 'processing' row up front so the document is

@@ -1076,7 +1076,11 @@ def create_app(settings: Settings) -> FastAPI:
         results: list[ReplayOutcome] = []
         for job in jobs:
             try:
-                results.append(await replay_dead_letter_job(db_svc, request.app.state.trigger, job))
+                results.append(
+                    await replay_dead_letter_job(
+                        db_svc, request.app.state.trigger, job, keep_user_chunks=True
+                    )
+                )
             except Exception as e:
                 logger.error("Dead-letter drain: job failed", job_id=job["id"], exc_info=True)
                 results.append(

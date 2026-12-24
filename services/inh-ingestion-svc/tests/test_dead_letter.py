@@ -237,6 +237,7 @@ class TestRetryGuardMatchesResolveScope:
         mock_settings.log_level = "INFO"
 
         job = {
+            "retry_count": 0,
             "id": 7,
             "document_id": "doc-287",
             "workspace_id": "ws-1",
@@ -259,6 +260,7 @@ class TestRetryGuardMatchesResolveScope:
         mock_db = MagicMock()
         mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
         mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
+        mock_db.get_dead_letter_replay_blocker = AsyncMock(return_value=None)
         mock_db.update_dead_letter_status = AsyncMock(return_value=True)
 
         with (

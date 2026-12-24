@@ -106,7 +106,7 @@ PostgreSQL and Weaviate. All protected routes authenticate with `X-API-Key: $ING
 | `GET` | `/dead-letter?workspace_id=` | yes | List failed-ingestion (dead-letter) jobs for `workspace_id` (**required**, #177); filters `status`, `limit` |
 | `GET` | `/dead-letter/{job_id}?workspace_id=` | yes | Get a single dead-letter job. 404 if missing or not owned by `workspace_id` (#177) |
 | `POST` | `/dead-letter/{job_id}/retry?workspace_id=` | yes | Re-publish a job's original message (status → `retrying`). 404 if not owned by `workspace_id` (#177); 409 if not retriable; 500 resets status back to `pending` if the re-trigger itself fails |
-| `POST` | `/dead-letter/retry?workspace_id=` | yes | Retry all `pending` jobs of `workspace_id`, newest first, up to `limit` (default 50, max 200) per call; continue with `before_id=<next_before_id>`. Returns one result per job: `retried`, `skipped` or `failed` with a reason (#370) |
+| `POST` | `/dead-letter/retry?workspace_id=` | yes | Retry all `pending` jobs of `workspace_id`, newest first, up to `limit` (default 50, max 200) per call; continue with `before_id=<next_before_id>`. Returns one result per job: `retried`, `skipped` or `failed` with a reason. Skips documents with chunks that a user added or edited, because a retry replaces them; the single retry does not skip them (#370) |
 | `POST` | `/dead-letter/{job_id}/abandon?workspace_id=` | yes | Mark a dead-letter job permanently abandoned. 404 if not owned by `workspace_id` (#177) |
 
 Dead-letter status lifecycle: `pending` -> `retrying` (via retry) -> `resolved` once the
@@ -118,10 +118,17 @@ recorded (`_document_existed` in `original_message`). Without that proof, as in 
 older version, the job stays `pending` and can be retried: the row may never have been created,
 for example after a database outage. The worker checks for such outdated jobs every 60 seconds and also
 marks a job `resolved` if a later run succeeded but could not record it. It never closes
-conversation jobs or invalid messages; use the abandon route for those. Rows are never deleted. `resolved` has no dedicated endpoint -- it is
+conversation jobs; use the abandon route for those. An invalid message cannot be retried either; abandon
+it unless its document is later deleted or ingested, which closes it. Rows are never deleted.
+`resolved` has no dedicated endpoint -- it is
 written best-effort by `DocumentIngestionWorkflow`'s success path
 (`resolve_dead_letter_jobs` activity -> `DatabaseService.resolve_dead_letter_jobs_for_document`),
 keyed on `document_id`, and only advances rows still in `pending` or `retrying` (#249, #287).
+
+A retry does not replace a document that a later run stored. It is refused (409, or `skipped` in the bulk retry) if that
+already happened, or if the document id now belongs to another workspace. The started run checks
+this again before it changes anything; if the job became outdated in between, the run ends with
+`Replay stopped: ...` and the document stays as it is.
 
 The backlog is on `/metrics` as `ingestion_dead_letter_jobs{status, kind}`: `status` is `pending`
 or `retrying`, `kind` is `document` or `conversation` (a retry cannot fix conversation jobs). It

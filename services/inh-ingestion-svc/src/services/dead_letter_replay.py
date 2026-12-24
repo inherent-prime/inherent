@@ -55,9 +55,17 @@ def _not_replayable_reason(job: dict[str, Any]) -> str | None:
 
 
 async def replay_dead_letter_job(
-    db_svc: DatabaseService, trigger: TemporalWorkflowTrigger, job: dict[str, Any]
+    db_svc: DatabaseService,
+    trigger: TemporalWorkflowTrigger,
+    job: dict[str, Any],
+    *,
+    keep_user_chunks: bool = False,
 ) -> ReplayOutcome:
-    """Re-publish one job's original message. The caller has checked ownership."""
+    """Re-publish one job's original message. The caller has checked ownership.
+
+    keep_user_chunks: skip a document with chunks that a user added or edited,
+    because re-processing replaces them.
+    """
     job_id = int(job["id"])
     document_id = str(job["document_id"])
 
@@ -74,9 +82,24 @@ async def replay_dead_letter_job(
     # failure: replaying would bring back deleted or outdated content. The claim
     # below then refuses it, because the status is no longer the one we read.
     await db_svc.reconcile_dead_letter_jobs(document_id=document_id)
-    if not await db_svc.increment_dead_letter_retry(job_id, expected_status=status):
+    if reason := await db_svc.get_dead_letter_replay_blocker(job_id):
+        # A row that reconcile just closed says so more precisely.
+        current = await db_svc.get_dead_letter_job(job_id)
+        if current and current.get("status") == status:
+            return outcome("skipped", reason=reason)
+    if keep_user_chunks and await db_svc.has_user_written_chunks(document_id):
+        return outcome(
+            "skipped",
+            reason="a retry would replace chunks added or edited by a user; "
+            "retry this job on its own to accept that",
+        )
+    if not await db_svc.increment_dead_letter_retry(
+        job_id, expected_status=status, expected_retry_count=int(job["retry_count"])
+    ):
         current = await db_svc.get_dead_letter_job(job_id)
         now_status = current.get("status") if current else "deleted"
+        if now_status == status:
+            return outcome("skipped", reason="another retry of this job just started")
         return outcome("skipped", reason=f"status is now '{now_status}'")
 
     # Our own marker, not part of the upload event.
@@ -87,8 +110,12 @@ async def replay_dead_letter_job(
     }
     try:
         # supersede_running=False (#110 blocker 3): the payload may be stale, so
-        # it must never terminate a healthy newer run of the same document.
-        workflow_id = await trigger.trigger_workflow_async(message, supersede_running=False)
+        # it must never terminate a healthy newer run of the same document. A newer
+        # run may also finish before this one starts; dead_letter_job_id makes the
+        # workflow check for that before it touches the document.
+        workflow_id = await trigger.trigger_workflow_async(
+            message, supersede_running=False, dead_letter_job_id=job_id
+        )
     except Exception as e:
         in_flight = isinstance(e, WorkflowAlreadyStartedError)
         # A row that was already 'retrying' stays so while a run is open.

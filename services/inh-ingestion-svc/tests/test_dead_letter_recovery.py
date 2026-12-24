@@ -14,6 +14,7 @@ from sqlalchemy import text
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from src.services.database import DatabaseService
+from src.services.dead_letter_replay import replay_dead_letter_job
 
 WS = "test_ws_dl"
 OTHER_WS = "test_ws_dl_other"
@@ -170,7 +171,7 @@ class TestDrain:
         assert (await _job(db_service, other))["status"] == "pending"
         # A replay must never terminate a healthy newer run (#110).
         api.trigger.trigger_workflow_async.assert_awaited_once_with(
-            _message(mine), supersede_running=False
+            _message(mine), supersede_running=False, dead_letter_job_id=job
         )
 
     @pytest.mark.parametrize("params", [{}, {"workspace_id": ""}, {"workspace_id": " "}])
@@ -283,7 +284,7 @@ class TestReplayStatus:
 
         assert self._retry(api, job).status_code == 200
         api.trigger.trigger_workflow_async.assert_awaited_once_with(
-            _message(doc), supersede_running=False
+            _message(doc), supersede_running=False, dead_letter_job_id=job
         )
         assert (await _job(db_service, job))["status"] == "retrying"
 
@@ -309,14 +310,85 @@ class TestReplayStatus:
         assert self._retry(api, job).status_code == 500
         assert (await _job(db_service, job))["status"] == "retrying"
 
-    async def test_only_one_of_two_concurrent_claims_wins(self, db_service):
-        job = await _fail(db_service, _doc_id())
-        claims = [
-            await db_service.increment_dead_letter_retry(job, expected_status="pending")
-            for _ in range(2)
-        ]
-        assert claims == [True, False]
-        assert (await _job(db_service, job))["retry_count"] == 1
+    @pytest.mark.parametrize("status", ["pending", "retrying"])
+    async def test_only_one_of_two_retries_that_read_the_same_row_wins(self, db_service, status):
+        job_id = await _fail(db_service, _doc_id())
+        await db_service.update_dead_letter_status(job_id, status)
+        job = await _job(db_service, job_id)
+        trigger = MagicMock()
+        trigger.trigger_workflow_async = AsyncMock(return_value="wf")
+
+        results = [await replay_dead_letter_job(db_service, trigger, dict(job)) for _ in range(2)]
+
+        assert [r.outcome for r in results] == ["retried", "skipped"]
+        trigger.trigger_workflow_async.assert_awaited_once()
+        assert (await _job(db_service, job_id))["retry_count"] == 1
+
+    @pytest.mark.parametrize("evidence", ["status", "ledger"])
+    async def test_refused_when_a_newer_run_stored_the_document(self, api, db_service, evidence):
+        """The newer run could not close the job, and one of its two traces is missing."""
+        doc, newer = _doc_id(), f"run-{uuid.uuid4().hex}"
+        job = await _fail(db_service, doc, "run-1")
+        await _claim(db_service, doc, newer)
+        if evidence == "status":
+            _set_status(db_service, doc, "processed")
+        else:  # for example: a later refresh could not be queued
+            await db_service.update_workspace_stats(WS, 1, 1, 10, workflow_run_id=newer)
+            _set_status(db_service, doc, "failed")
+
+        resp = self._retry(api, job)
+
+        assert resp.status_code == 409
+        assert "newer run" in resp.json()["detail"]
+        api.trigger.trigger_workflow_async.assert_not_awaited()
+
+    async def test_allowed_when_the_newer_run_failed_too(self, api, db_service):
+        """For example a retry whose own failure could not be recorded."""
+        doc = _doc_id()
+        job = await _fail(db_service, doc, "run-1")
+        await _claim(db_service, doc, "run-2")
+        _set_status(db_service, doc, "failed")
+        assert self._retry(api, job).status_code == 200
+
+    async def test_refused_when_the_id_now_belongs_to_another_workspace(self, api, db_service):
+        doc = _doc_id()
+        job = await _fail(db_service, doc)
+        await db_service.delete_document(doc, WS)
+        await _claim(db_service, doc, "run-2", workspace_id=OTHER_WS)
+
+        resp = self._retry(api, job)
+
+        assert resp.status_code == 409
+        assert "another workspace" in resp.json()["detail"]
+        api.trigger.trigger_workflow_async.assert_not_awaited()
+
+    @pytest.mark.parametrize("change", ["added", "edited"])
+    async def test_drain_keeps_chunks_written_by_a_user(self, api, db_service, change):
+        doc = _doc_id()
+        job = await _fail(db_service, doc)
+        with db_service.get_session() as session:
+            session.execute(
+                text(
+                    "INSERT INTO document_chunks (processed_document_id, document_id, "
+                    "workspace_id, chunk_index, content, metadata, created_at, ingested_at) "
+                    "SELECT id, document_id, workspace_id, 0, 'mine', CAST(:m AS jsonb), "
+                    "NOW(), NOW() + CAST(:gap AS interval) "
+                    "FROM processed_documents WHERE document_id = :d"
+                ),
+                {
+                    "d": doc,
+                    "m": json.dumps({"chunk_source": "manual_api"} if change == "added" else {}),
+                    "gap": "0" if change == "added" else "1 minute",
+                },
+            )
+
+        body = _drain(api)
+
+        assert (body["retried"], body["skipped"]) == (0, 1)
+        assert "by a user" in body["results"][0]["reason"]
+        assert (await _job(db_service, job))["status"] == "pending"
+        # An operator can still accept the loss for one job.
+        assert self._retry(api, job).status_code == 200
 
     async def test_failed_retry_keeps_the_count_and_closes_the_old_row(self, api, db_service):
         from src.temporal.activities.dead_letter import record_dead_letter
@@ -357,6 +429,19 @@ class TestReconcile:
         assert await db_service.reconcile_dead_letter_jobs(doc) == {"resolved": 1}
         row = await _job(db_service, job)
         assert row["status"] == "resolved" and row["resolved_at"] is not None
+
+    async def test_late_insert_does_not_outrank_a_newer_failure(self, db_service):
+        """Run 1 failed first, but its row is written after that of run 2."""
+        doc = _doc_id()
+        failed_at = datetime.now(UTC)
+        newer = await _fail(db_service, doc, "run-2")
+        older = await _fail(db_service, doc, "run-1", failed_at=failed_at)
+        assert older > newer
+
+        await db_service.reconcile_dead_letter_jobs(doc)
+
+        assert (await _job(db_service, newer))["status"] == "pending"
+        assert (await _job(db_service, older))["status"] == "superseded"
 
     async def test_failure_after_an_earlier_success_stays_pending(self, db_service):
         """A re-index that fails before its claim leaves the old success in place."""

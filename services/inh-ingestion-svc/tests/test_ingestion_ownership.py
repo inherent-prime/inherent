@@ -366,6 +366,7 @@ _OWNED_DOC = {
 }
 _OWNED_JOB = {
     "id": 1,
+    "retry_count": 0,
     "workspace_id": "ws_owner",
     "user_id": "user_owner",
     "document_id": "doc1",
@@ -524,6 +525,7 @@ class TestDeadLetterJobOwnership:
         mock_db.get_dead_letter_job = AsyncMock(return_value=dict(_OWNED_JOB))
         mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
         mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
+        mock_db.get_dead_letter_replay_blocker = AsyncMock(return_value=None)
         with patch("src.temporal.shared_services.get_db_service", return_value=mock_db):
             # app.state.trigger is set at startup; swap it directly on the
             # running app instance so this test asserts purely on the
