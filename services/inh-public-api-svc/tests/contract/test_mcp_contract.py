@@ -56,6 +56,7 @@ TOOL_SPEC: dict[str, dict] = {
     "list_workspaces": {"required": ["api_key"]},
     "create_workspace": {"required": ["api_key", "name"]},
     "remember": {"required": ["api_key", "text"]},
+    "append_conversation_turns": {"required": ["api_key", "conversation_id", "turns"]},
 }
 
 # Permission each tool requires (mirrors src/mcp_server/server._TOOL_PERMISSIONS).
@@ -81,6 +82,7 @@ _PERMISSION: dict[str, str] = {
     "list_workspaces": "read",
     "create_workspace": "write",
     "remember": "write",
+    "append_conversation_turns": "write",
 }
 
 # A key that LACKS the tool's required permission (so the denied path triggers).
@@ -114,6 +116,10 @@ _TOOL_ARGS: dict[str, dict] = {
     "list_workspaces": {},
     "create_workspace": {"name": "Research"},
     "remember": {"text": "The Q3 pricing decision was deferred."},
+    "append_conversation_turns": {
+        "conversation_id": "conv-1",
+        "turns": [{"turn_id": "t1", "role": "user", "text": "hi", "ts": "2026-12-24T00:00:00Z"}],
+    },
 }
 
 ALL_TOOLS = list(_PERMISSION)

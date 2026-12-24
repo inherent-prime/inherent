@@ -5,10 +5,11 @@ search:
 
 # Runbook: Full Workspace Purge (#395)
 
-An operator-triggered, idempotent purge of **everything** a workspace left
-behind — for data-deletion commitments (a pilot ending, a customer's
-deletion request). It removes the workspace's data from every store it
-touched and hands back a report proving zero residue.
+An operator-triggered, idempotent purge of a workspace's data in PostgreSQL,
+Weaviate and the MongoDB audit logs — for data-deletion commitments (a pilot
+ending, a customer's deletion request). It hands back a report of what is left
+in those stores. **It does not delete uploaded files**: a full deletion also
+needs the manual step below.
 
 ## What gets purged
 
@@ -21,9 +22,12 @@ touched and hands back a report proving zero residue.
 | MongoDB | `audit_logs` referencing the workspace | **purged by default** — see "Audit log retention" below |
 | API keys | every active key scoped to the workspace | **revoked, not deleted** — see "Why revoke, not delete" below |
 
-Nothing to purge today for: per-workspace object storage (this codebase has
-none — `StorageService` only fetches from a caller-supplied source URL, it
-holds nothing durable of its own to delete) and Redis/Valkey (the message
+**Not purged: the original uploaded files.** public-api stores every upload in
+the S3 bucket under `<workspace_id>/`. The purge neither deletes nor counts
+them, and `verified` does not cover them. Delete that prefix yourself, for
+example `aws s3 rm --recursive s3://<bucket>/<workspace_id>/`.
+
+Nothing to purge for Redis/Valkey (the message
 queue is a transient, topic-scoped stream with no per-workspace keys).
 `ingestion_staging` is keyed by `workflow_run_id`, not `workspace_id`, and
 already self-cleans on workflow completion; cancelling in-flight ingestion
@@ -32,18 +36,25 @@ already self-cleans on workflow completion; cancelling in-flight ingestion
 ## Ordering: stop writes before deleting anything
 
 1. **Mark the workspace `purging`.** `ensure_workspace_ready` (the first
-   step of every ingestion) now checks this marker and refuses new writes
-   for a workspace that is purging or already purged.
-2. **Cancel in-flight ingestion.** Any document still `pending`/`processing`
-   in this workspace has its Temporal ingestion workflow cancelled, so a
-   slow run can't write data back in after later steps have already counted
-   the workspace as empty.
+   step of every ingestion) checks this marker and refuses a workspace that
+   is purging or already purged. Every later write to PostgreSQL or Weaviate
+   checks it again, so an ingestion that is already running cannot store
+   anything either.
+2. **Stop running workflows.** Any document still `pending`/`processing`
+   in this workspace has its Temporal ingestion workflow cancelled, and every
+   open conversation of the workspace has its workflow terminated (they stay
+   open for a day after the last turn), so neither can write data back in
+   after later steps have already counted the workspace as empty. Turns that
+   were still buffered are discarded.
 3. **Delete, store by store** (the table above).
 4. **Revoke API keys.**
-5. **Mark the workspace `purged`** (terminal state).
-6. **Verify**: count what's left, per store. This is the proof-of-purge
-   report.
-7. **Record a durable receipt** (see below).
+5. **Verify**: count what's left, per store. This is the purge report. A
+   store that cannot be checked fails the purge; it is never
+   counted as empty.
+6. **Record a durable receipt** (see below).
+7. **Mark the workspace `purged`** (terminal state), only when nothing is left.
+8. **Publish `workspace.purged`**, only when nothing is left (see "Telling
+   other systems").
 
 Every step is idempotent — re-running the whole purge after a partial
 failure just deletes zero rows for the steps that already ran.
@@ -60,6 +71,7 @@ curl -X POST "$INGESTION_URL/admin/workspaces/<workspace_id>/purge" \
 curl "$INGESTION_URL/admin/workspaces/<workspace_id>/purge/purge-<workspace_id>" \
   -H "X-API-Key: $INGESTION_API_KEY"
 # => {"status": "purging", ...}                          (while running)
+# => {"status": "failed", ...}                           (stopped; run it again)
 # => {"status": "completed", "residue": {...}, "verified": true, "receipt": {...}}
 ```
 
@@ -72,6 +84,59 @@ is safe.
 mutating ingestion route. This is ingestion's internal/operator secret —
 no per-tenant customer ever holds it — so no new auth mechanism was
 introduced for this endpoint.
+
+## Telling other systems
+
+The last step publishes a `workspace.purged` event (`workspace_id`,
+`purged_at`) to `core.workspace.purged.v1` (`MQ_WORKSPACE_PURGED_TOPIC`; empty
+disables it). A system that mirrors documents, conversations or usage must
+drop everything it holds for that workspace. The purge sends no
+`document.deleted` events.
+
+The data is already gone at this point, so a failed publish does not fail the
+purge: after 5 attempts the worker logs an error that names the workspace.
+Run the purge again to publish the event again.
+
+A retry after a lost acknowledgement can deliver the same event twice, and a
+rerun sends a new one. Consumers must handle duplicates.
+
+## Limits
+
+- A Weaviate write that was already running when the purge started can finish
+  after the delete, even after the receipt says `verified`. It then finds the
+  marker and deletes the collection again, with a few retries. Vectors stay
+  behind if Weaviate or PostgreSQL fails longer than those retries, or if the
+  worker stops first. Run the purge again after such an outage, or whenever
+  `verified` is `false`.
+- Turns that arrive after the purge started are discarded.
+- Uploads through public-api are not checked against the marker. A user-scoped
+  API key, which the purge does not revoke, can still create a `pending`
+  document row and store its file while its user still has access to the
+  workspace. Remove that access before you purge.
+- Temporal keeps the history of closed workflows, which includes conversation
+  turns as they were sent, until the namespace retention period ends. The
+  purge does not delete it, and `verified` does not cover it.
+
+## When a store is unreachable
+
+If PostgreSQL, Weaviate or MongoDB cannot be reached, the step is tried 3
+times and then the purge fails: `GET .../purge/<purge_workflow_id>` returns
+`"status": "failed"` and no event is sent. Bring the store back and run the
+purge again (the same `POST`); it finishes what is left.
+
+- The workspace stays `purging` and refuses new documents. The one exception:
+  if PostgreSQL was down from the start, the marker was never written and the
+  workspace is still open.
+- Running workflows are stopped before the first step that needs Weaviate or
+  MongoDB, so an outage there does not leave conversations running.
+- No receipt is written, except when PostgreSQL fails after verification, at
+  the final marker. The receipt is then correct, but the purge still needs a
+  rerun.
+
+Weaviate and PostgreSQL are required by every deployment, so there is no way
+to skip them. A deployment that runs without MongoDB has no audit logs:
+pass `"retain_audit_logs": true`. The purge then does not contact MongoDB, the
+report has no `audit_logs` entry, and the receipt records the choice.
 
 ## Audit log retention
 
@@ -108,17 +173,24 @@ purge has completed:
   "counts_before": {"processed_documents": 42, "...": "..."},
   "counts_after": {"processed_documents": 0, "...": "..."},
   "verified": true,
+  "checked_stores": ["audit_logs", "document_chunks", "..."],
+  "not_checked": ["uploaded_files"],
   "requested_at": "...",
   "completed_at": "..."
 }
 ```
 
-`verified: true` means every "after" count was zero — this IS the proof a
-customer or auditor can be shown. The receipt holds **counts only, never
-document content** — it is safe to share as evidence a deletion commitment
-was honored. If `verified` is `false`, re-run the purge (step 1's `POST`
-again): every step is idempotent, so re-running is always safe, and it will
-finish the job.
+`verified: true` means every "after" count was zero in the stores listed in
+`checked_stores`. It is **not** proof of full deletion: `not_checked` lists
+stores that may still hold the workspace's data. That is always
+`uploaded_files`, and also `audit_logs` when they were retained. If you show the
+receipt to a customer or auditor, add your own record of deleting the files.
+A rerun replaces the receipt, including its times, the operator and
+the audit-log choice.
+
+The receipt holds **counts only, never document content**. If `verified` is
+`false`, re-run the purge (step 1's `POST` again): every step is idempotent, so
+re-running is always safe, and it will finish the job.
 
 ## CLI
 

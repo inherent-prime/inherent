@@ -24,6 +24,7 @@ from src.temporal.activities.purge import (
     cancel_inflight_ingestion,
     mark_workspace_purged,
     mark_workspace_purging,
+    publish_workspace_purged,
     purge_audit_logs,
     purge_postgres_documents,
     purge_postgres_side_tables,
@@ -75,4 +76,5 @@ __all__ = [
     "purge_audit_logs",
     "verify_purge",
     "record_purge_receipt",
+    "publish_workspace_purged",
 ]

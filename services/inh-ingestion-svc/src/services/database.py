@@ -30,7 +30,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
+from temporalio.exceptions import ApplicationError
 
 from src.config.settings import Settings
 from src.models.document import DocumentChunk, DocumentUploadMessage
@@ -63,6 +64,36 @@ class StorageBackendType(enum.StrEnum):
     GCS = "gcs"
     S3 = "s3"
     AZURE = "azure"
+
+
+class WorkspacePurgedError(ApplicationError):
+    """A write was refused because its workspace is being, or was, purged (#450).
+
+    Non-retryable: a purge is never undone.
+    """
+
+    def __init__(self, workspace_id: str) -> None:
+        super().__init__(
+            f"Workspace {workspace_id!r} is purged; the write is refused",
+            type="WorkspacePurgedError",
+            non_retryable=True,
+        )
+
+
+# Advisory-lock namespace for `DatabaseService._workspace_is_purged`.
+_PURGE_LOCK = 395
+
+
+def purge_coverage(counts_after: dict[str, int]) -> dict[str, list[str]]:
+    """Which stores a purge counted, and which hold data it never looked at (#450).
+
+    `verified` speaks only for `checked_stores`.
+    """
+    known_gaps = ("uploaded_files", "audit_logs")
+    return {
+        "checked_stores": sorted(counts_after),
+        "not_checked": [store for store in known_gaps if store not in counts_after],
+    }
 
 
 @dataclass
@@ -702,6 +733,27 @@ class DatabaseService:
         finally:
             session.close()
 
+    def _workspace_is_purged(self, session: Session, workspace_id: str | None) -> bool:
+        """Whether a purge has claimed this workspace. Call before writing its data (#450).
+
+        The shared lock is held until this transaction ends, and marking a
+        workspace `purging` needs the exclusive one. So a write either commits
+        before the marker, and the purge deletes it, or it sees the marker.
+        The lock must be its own statement: the check needs a snapshot taken
+        after any wait.
+        """
+        if workspace_id is None:
+            return False
+        session.execute(
+            select(func.pg_advisory_xact_lock_shared(_PURGE_LOCK, func.hashtext(workspace_id)))
+        )
+        status = session.execute(
+            select(self.workspace_purge_state.c.status).where(
+                self.workspace_purge_state.c.workspace_id == workspace_id
+            )
+        ).scalar_one_or_none()
+        return status in ("purging", "purged")
+
     # =========================================================================
     # Tenant Management Methods
     # =========================================================================
@@ -866,6 +918,8 @@ class DatabaseService:
             weaviate_collection = get_workspace_collection_name(workspace_id)
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                raise WorkspacePurgedError(workspace_id)
             now = datetime.now(UTC)
 
             stmt = (
@@ -950,6 +1004,9 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                logger.info("Workspace purged; stats not recorded", workspace_id=workspace_id)
+                return False
             # Idempotency (#7): record the run in a ledger and only apply the
             # increment the first time. The ledger insert and the UPDATE share
             # one transaction, so they commit (or roll back) together.
@@ -1103,6 +1160,8 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, message.workspace_id):
+                raise WorkspacePurgedError(message.workspace_id)
             try:
                 now = datetime.now(UTC)
 
@@ -1590,6 +1649,8 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                raise WorkspacePurgedError(workspace_id)
             now = datetime.now(UTC)
             stmt = (
                 pg_insert(self.processed_documents)
@@ -2248,6 +2309,11 @@ class DatabaseService:
             raise ValueError(f"Invalid purge status: {status!r}")
 
         with self.get_session() as session:
+            # Wait for writes already in progress, so the deletes that follow
+            # see them (see _workspace_is_purged).
+            session.execute(
+                select(func.pg_advisory_xact_lock(_PURGE_LOCK, func.hashtext(workspace_id)))
+            )
             stmt = pg_insert(self.workspace_purge_state).values(
                 workspace_id=workspace_id,
                 status=status,
@@ -2463,10 +2529,15 @@ class DatabaseService:
             )
             stmt = stmt.on_conflict_do_update(
                 index_elements=["purge_workflow_id"],
+                # A rerun shares the workflow id, so the receipt must describe
+                # the rerun completely, including who ran it and with what.
                 set_={
+                    "operator": operator,
+                    "retain_audit_logs": retain_audit_logs,
                     "counts_before": counts_before,
                     "counts_after": counts_after,
                     "verified": verified,
+                    "requested_at": func.now(),
                     "completed_at": func.now(),
                 },
             )
@@ -2495,7 +2566,7 @@ class DatabaseService:
                 .mappings()
                 .first()
             )
-            return dict(row) if row else None
+            return {**row, **purge_coverage(row["counts_after"])} if row else None
 
     async def get_purge_receipt_by_workflow_id(
         self, purge_workflow_id: str
@@ -2514,7 +2585,7 @@ class DatabaseService:
                 .mappings()
                 .first()
             )
-            return dict(row) if row else None
+            return {**row, **purge_coverage(row["counts_after"])} if row else None
 
     async def get_processing_stats(self, workspace_id: str) -> dict[str, Any]:
         """Get processing statistics, always scoped to a workspace.
@@ -2678,6 +2749,12 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                logger.info(
+                    "Workspace purged; dead-letter job not recorded",
+                    workspace_id=workspace_id,
+                )
+                return 0
             now = datetime.now(UTC)
             # Upsert-do-nothing on (document_id, workflow_run_id, dedup_key):
             # a record-retry (insert commits then loses its ack) must not
@@ -2977,6 +3054,12 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                logger.info(
+                    "Workspace purged; ingestion event not recorded",
+                    workspace_id=workspace_id,
+                )
+                return 0
             result = session.execute(
                 self.ingestion_events.insert()
                 .values(
@@ -3088,6 +3171,12 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                logger.info(
+                    "Workspace purged; redaction failure not recorded",
+                    workspace_id=workspace_id,
+                )
+                return 0
             result = session.execute(
                 self.redaction_audit.insert()
                 .values(

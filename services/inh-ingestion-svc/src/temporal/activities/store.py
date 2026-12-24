@@ -4,6 +4,7 @@ Reads chunks from staging (instead of receiving them via gRPC).
 Uses shared connection pools from shared_services.
 """
 
+import asyncio
 import time
 
 import structlog
@@ -11,7 +12,12 @@ from inh_contracts.events import CONTRACT_VERSION
 from temporalio import activity
 
 from src.models.document import DocumentChunk, DocumentUploadMessage
-from src.services.database import StoreProcessedDocumentInfo
+from src.services.database import (
+    DatabaseService,
+    StoreProcessedDocumentInfo,
+    WorkspacePurgedError,
+)
+from src.services.weaviate import WeaviateService
 from src.temporal.models import StoreDocumentInput, StoreDocumentOutput
 
 logger = structlog.get_logger(__name__)
@@ -288,6 +294,42 @@ async def store_in_postgresql(input: StoreDocumentInput) -> StoreDocumentOutput:
         raise
 
 
+# Waits between the tries of `_refuse_if_purged`; shorter than the heartbeat timeout.
+_PURGE_CLEANUP_BACKOFF_SECONDS = (1, 3, 9)
+
+
+async def _refuse_if_purged(
+    db_service: DatabaseService, weaviate_service: WeaviateService, workspace_id: str
+) -> None:
+    """Raise WorkspacePurgedError for a purged workspace, once its collection is gone (#450).
+
+    This write, or an earlier attempt of it, may have recreated the collection
+    after the purge deleted it. A failed delete is raised as it is, so Temporal
+    retries it. It is also retried here, because a purge closes the workflow,
+    and Temporal does not retry the activities of a closed workflow.
+    """
+
+    async def check() -> None:
+        if await db_service.get_workspace_purge_status(workspace_id) is None:
+            return
+        await weaviate_service.delete_workspace_collection(workspace_id)
+        raise WorkspacePurgedError(workspace_id)
+
+    for delay in _PURGE_CLEANUP_BACKOFF_SECONDS:
+        try:
+            return await check()
+        except WorkspacePurgedError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "Purge check or cleanup failed, trying again",
+                workspace_id=workspace_id,
+                error=str(e),
+            )
+            await asyncio.sleep(delay)
+    await check()
+
+
 @activity.defn
 async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
     """Store document chunks in Weaviate for semantic search.
@@ -371,6 +413,7 @@ async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
         # but this is a real, not hypothetical, TOCTOU window -- not "one
         # round trip" the way the Postgres-side fence is.
         db_service = get_db_service()
+        await _refuse_if_purged(db_service, weaviate_service, input.workspace_id)
         if not await db_service.is_active_run(input.document_id, input.workflow_run_id):
             duration_ms = int((time.monotonic() - start) * 1000)
             logger.warning(
@@ -442,19 +485,25 @@ async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
                     user_id=input.user_id,
                 )
 
-        await weaviate_service.store_chunks_with_tenant(
-            chunks=chunks,
-            document_id=input.document_id,
-            workspace_id=input.workspace_id,
-            user_id=input.user_id,
-            original_filename=input.original_filename,
-            content_type=input.content_type,
-            # Provenance (#41): record where the source bytes live.
-            source_uri=input.storage_path,
-            # Source link (inherent#391): the connector's link back to the
-            # original file, distinct from source_uri above.
-            source_url=input.source_url,
-        )
+        try:
+            await weaviate_service.store_chunks_with_tenant(
+                chunks=chunks,
+                document_id=input.document_id,
+                workspace_id=input.workspace_id,
+                user_id=input.user_id,
+                original_filename=input.original_filename,
+                content_type=input.content_type,
+                # Provenance (#41): record where the source bytes live.
+                source_uri=input.storage_path,
+                # Source link (inherent#391): the connector's link back to the
+                # original file, distinct from source_uri above.
+                source_url=input.source_url,
+            )
+        finally:
+            # Embedding takes a while, and Weaviate cannot join the PostgreSQL
+            # transaction. If a purge started meanwhile it may already have
+            # deleted the collection, and this write recreated it (#450).
+            await _refuse_if_purged(db_service, weaviate_service, input.workspace_id)
 
         duration_ms = int((time.monotonic() - start) * 1000)
 

@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     # Topic names (same across all backends)
     mq_upload_topic: str = Field("core.document.uploaded.v1", alias="MQ_UPLOAD_TOPIC")
     mq_completion_topic: str = Field("core.document.processed.v1", alias="MQ_COMPLETION_TOPIC")
+    # Announces a finished workspace purge (#450). Empty disables it.
+    mq_workspace_purged_topic: str = Field(
+        "core.workspace.purged.v1", alias="MQ_WORKSPACE_PURGED_TOPIC"
+    )
 
     # Consumer group for this service
     mq_consumer_group: str = Field("ingestion-workers", alias="MQ_CONSUMER_GROUP")

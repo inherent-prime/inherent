@@ -47,7 +47,15 @@ Redis/Valkey (or Pub/Sub):
   row: `document_id`, `workspace_id`, optional `external_id`, `deleted_at`.
   Best-effort (a failed publish is logged and counted, the delete stands).
   No consumer inside this repo; it lets external mirrors drop deleted
-  documents. Workspace purge does not publish it.
+  documents. Workspace purge does not publish it; see the next event.
+- `WorkspacePurgedMessage` (#450) — ingestion publishes this to
+  `core.workspace.purged.v1` (`MQ_WORKSPACE_PURGED_TOPIC`) when a
+  [workspace purge](../maintainers/workspace-purge-runbook.md) finished:
+  `workspace_id`, `purged_at`. A consumer must drop everything it holds for
+  that workspace: documents, conversations and counters. Best-effort after 5
+  attempts, and a retry or a rerun can deliver it twice, so handle it
+  idempotently. The purge does not cover uploaded files. No consumer inside
+  this repo.
 
 Every message is versioned (`contract_version`, default `"1.0.0"`) so a
 schema change is visible, not silent. Every message also carries an optional

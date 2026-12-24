@@ -17,10 +17,11 @@ from pathlib import Path
 
 import pytest
 from temporalio import activity
-from temporalio.client import WorkflowHistory
+from temporalio.client import WorkflowFailureError, WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
+from src.services.database import WorkspacePurgedError
 from src.temporal.models import (
     ChunkConversationInput,
     ChunkConversationOutput,
@@ -67,6 +68,7 @@ class _Backend:
         self.claimable = True
         self._staged: dict[str, list[str]] = {}
         self.largest_batch = 0
+        self.purged_store: str | None = None  # the store that refuses the write
         # Tests hook these to act while the workflow is inside an activity.
         self.during_store = None
         self.during_finalize = None
@@ -99,6 +101,8 @@ class _Backend:
 
     @activity.defn(name="store_in_postgresql")
     async def store_pg(self, input: StoreDocumentInput) -> StoreDocumentOutput:
+        if self.purged_store == "postgresql":
+            raise WorkspacePurgedError(input.workspace_id)
         if self.row_exists and self.owner != input.workflow_run_id:
             return StoreDocumentOutput(success=False, chunks_stored=0, superseded=True)
         self.runs.add(input.workflow_run_id)
@@ -114,6 +118,8 @@ class _Backend:
 
     @activity.defn(name="store_in_weaviate")
     async def store_wv(self, input: StoreDocumentInput) -> StoreDocumentOutput:
+        if self.purged_store == "weaviate":
+            raise WorkspacePurgedError(input.workspace_id)
         return StoreDocumentOutput(success=True, chunks_stored=1)
 
     @activity.defn(name="record_dead_letter")
@@ -323,6 +329,26 @@ class TestRunClaim:
         (row,) = backend.dead_lettered
         assert row.original_message["turn_ids"] == ["t1"]
         assert row.original_message["redacted_turns"], "the text must be recoverable"
+
+
+class TestPurgedWorkspace:
+    @pytest.mark.parametrize("store", ["postgresql", "weaviate"])
+    @pytest.mark.asyncio
+    async def test_conversation_ends_with_its_turns(self, env, store):
+        """A purge can miss an open conversation; its next flush must end it (#450)."""
+        backend = _Backend()
+        async with _worker(env, backend):
+            handle = await _start(env, "t1")
+            await backend.wait_for(lambda b: b.stored == ["t1"])
+
+            backend.purged_store = store
+            await handle.signal("add_turn", _turn(turn_id="t2"))
+            with pytest.raises(WorkflowFailureError, match="Workflow execution failed") as failure:
+                await handle.result()
+
+        assert "workspace purged" in str(failure.value.cause)
+        assert backend.dead_lettered == []
+        assert backend.completions == []
 
 
 class TestDeletionAwareDedup:

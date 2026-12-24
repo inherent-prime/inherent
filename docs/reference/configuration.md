@@ -214,6 +214,7 @@ heartbeats with a 2-minute heartbeat timeout. See
 | `REDIS_URL` | `redis://localhost:6379` | Valkey/Redis URL (when backend is `redis`) | yes |
 | `MQ_UPLOAD_TOPIC` | `core.document.uploaded.v1` | Consumed upload topic — must match publisher | no |
 | `MQ_COMPLETION_TOPIC` | `core.document.processed.v1` | Processed-document event topic | no |
+| `MQ_WORKSPACE_PURGED_TOPIC` | `core.workspace.purged.v1` | Topic for the `workspace.purged` event sent after a workspace purge (#450). Empty disables it | no |
 | `MQ_CONSUMER_GROUP` | `ingestion-workers` | Consumer group | no |
 | `MQ_CONVERSATION_TOPIC` | `core.conversation.turn.v1` | Consumed conversation-turn topic (#306) — must match public-api's `MQ_CONVERSATION_TOPIC`. Delivered to `ConversationMemoryWorkflow` via `signal_with_start` | no |
 | `MQ_CONVERSATION_CONSUMER_GROUP` | `ingestion-conversation-workers` | Own consumer group — kept separate from `MQ_CONSUMER_GROUP` so a conversation turn is never interleaved with (or lost to) the document-upload cursor | no |

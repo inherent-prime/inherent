@@ -815,6 +815,23 @@ class TestAdminPurgeWorkspace:
         assert resp.json()["status"] == "purging"
         assert resp.json()["residue"] is None
 
+    @pytest.mark.parametrize("status", ["FAILED", "TERMINATED", "TIMED_OUT", "CANCELED"])
+    def test_get_status_of_a_purge_that_stopped(self, client: TestClient, status: str):
+        """It must not look like it is still running (#450)."""
+        from temporalio.client import WorkflowExecutionStatus
+
+        client._mock_handle.describe = AsyncMock(
+            return_value=MagicMock(status=WorkflowExecutionStatus[status])
+        )
+
+        resp = client.get(
+            "/admin/workspaces/ws_001/purge/purge-ws_001",
+            headers={"X-API-Key": VALID_API_KEY},
+        )
+
+        assert resp.json()["status"] == "failed"
+        assert resp.json()["verified"] is None
+
     def test_get_status_completed_returns_report(self, client: TestClient):
         from temporalio.client import WorkflowExecutionStatus
 
@@ -852,6 +869,8 @@ class TestAdminPurgeWorkspace:
         assert body["status"] == "completed"
         assert body["verified"] is True
         assert body["residue"] == {"processed_documents": 0}
+        assert body["checked_stores"] == ["processed_documents"]
+        assert "uploaded_files" in body["not_checked"]
         # Receipt surfaced verbatim -- content-free by construction (see
         # DatabaseService.record_purge_receipt), never document text.
         assert body["receipt"]["operator"] == "op@example.com"

@@ -10,6 +10,7 @@ from inh_contracts.events import (
     DocumentCompletionMessage,
     DocumentDeletedMessage,
     DocumentUploadMessage,
+    WorkspacePurgedMessage,
 )
 
 CANONICAL_UPLOAD_KEYS_V1 = {
@@ -424,6 +425,40 @@ def test_deleted_event_rejects_other_event_types() -> None:
 
 
 # ---------------------------------------------------------------------------
+# WorkspacePurgedMessage (#450)
+# ---------------------------------------------------------------------------
+
+
+def _workspace_purged_event() -> dict:
+    return {
+        "event_type": "workspace.purged",
+        "workspace_id": "ws-1",
+        "purged_at": "2026-12-19T10:30:00+00:00",
+        "contract_version": CONTRACT_VERSION,
+        "correlation_id": None,
+    }
+
+
+def test_workspace_purged_event_shape() -> None:
+    event = _workspace_purged_event()
+    assert WorkspacePurgedMessage(**event).model_dump() == event
+
+
+@pytest.mark.parametrize("field", ["event_type", "workspace_id", "purged_at"])
+def test_workspace_purged_event_requires_identity_fields(field: str) -> None:
+    event = _workspace_purged_event()
+    del event[field]
+
+    with pytest.raises(ValidationError):
+        WorkspacePurgedMessage(**event)
+
+
+def test_workspace_purged_event_rejects_other_event_types() -> None:
+    with pytest.raises(ValidationError):
+        WorkspacePurgedMessage(**{**_workspace_purged_event(), "event_type": "document.deleted"})
+
+
+# ---------------------------------------------------------------------------
 # correlation_id on every event (#411)
 # ---------------------------------------------------------------------------
 
@@ -446,6 +481,7 @@ _EVENTS = [
     (ConversationTurnMessage, _canonical_conversation_turn_event),
     (DocumentDeletedMessage, _canonical_deleted_event),
     (DocumentCompletionMessage, _completion_event),
+    (WorkspacePurgedMessage, _workspace_purged_event),
 ]
 
 

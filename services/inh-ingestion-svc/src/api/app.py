@@ -33,7 +33,7 @@ from src.api.ownership import (
     resolve_owned_document,
 )
 from src.config.settings import Settings
-from src.services.database import DatabaseService
+from src.services.database import DatabaseService, purge_coverage
 from src.services.metrics import get_metrics
 from src.services.tenant_owner import resolve_tenant_user_id
 from src.temporal.models import (
@@ -223,14 +223,25 @@ class PurgeWorkspaceReportResponse(BaseModel):
 
     ``residue``/``verified``/``receipt`` are only populated once the purge
     workflow has completed -- while it is still running, ``status`` is
-    ``"purging"`` and those fields are ``None``.
+    ``"purging"`` and those fields are ``None``. ``"failed"`` means it stopped
+    without finishing (for example a store was unreachable): the workspace still
+    refuses writes, and POSTing the purge again finishes it.
     """
 
     purge_workflow_id: str
     workspace_id: str
-    status: Literal["purging", "completed", "not_found"]
+    status: Literal["purging", "completed", "failed", "not_found"]
     residue: dict[str, int] | None = None
-    verified: bool | None = None
+    verified: bool | None = Field(
+        default=None,
+        description="Every store in `checked_stores` is empty. Says nothing of `not_checked`.",
+    )
+    checked_stores: list[str] | None = None
+    not_checked: list[str] | None = Field(
+        default=None,
+        description="Stores that may still hold this workspace's data: always "
+        "`uploaded_files`, and `audit_logs` when they were retained.",
+    )
     receipt: dict[str, object] | None = None
 
 
@@ -1172,6 +1183,17 @@ def create_app(settings: Settings) -> FastAPI:
                 status="not_found",
             )
 
+        if description.status is not None and description.status.name not in (
+            "RUNNING",
+            "CONTINUED_AS_NEW",
+            "COMPLETED",
+        ):
+            return PurgeWorkspaceReportResponse(
+                purge_workflow_id=purge_workflow_id,
+                workspace_id=workspace_id,
+                status="failed",
+            )
+
         if description.status is None or description.status.name != "COMPLETED":
             return PurgeWorkspaceReportResponse(
                 purge_workflow_id=purge_workflow_id,
@@ -1182,6 +1204,7 @@ def create_app(settings: Settings) -> FastAPI:
         result = await handle.result()
         db_svc = shared_services.get_db_service()
         receipt = await db_svc.get_purge_receipt_by_workflow_id(purge_workflow_id)
+        coverage = purge_coverage(result.residue)
 
         return PurgeWorkspaceReportResponse(
             purge_workflow_id=purge_workflow_id,
@@ -1189,6 +1212,8 @@ def create_app(settings: Settings) -> FastAPI:
             status="completed",
             residue=result.residue,
             verified=result.verified,
+            checked_stores=coverage["checked_stores"],
+            not_checked=coverage["not_checked"],
             receipt=receipt,
         )
 
