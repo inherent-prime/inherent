@@ -376,9 +376,12 @@ class TestKeeps:
         assert await store.chunks(doc) == 2
 
     async def test_reindex_that_starts_after_the_document_was_listed(
-        self, store, sweep, db_service
+        self, store, sweep, db_service, monkeypatch
     ):
         """The reindex reads the chunks first and writes the vectors much later."""
+        monkeypatch.setattr(
+            "src.services.reindex_from_postgres.embed_texts_with_progress", AsyncMock()
+        )
         doc = await store.failed_document()
         weaviate = AsyncMock()
         weaviate.delete_document_chunks_graceful.return_value = (True, 0)
@@ -410,16 +413,25 @@ class TestKeeps:
 class TestVectorCount:
     """The count decides about a delete, so it must never read too low."""
 
-    def _service(self, counts: dict[str, int | None | Exception]):
+    def _service(self, found: dict[str, list[str] | Exception]):
         service = WeaviateService(MagicMock())
         service.client = MagicMock()
         collection = service.client.collections.get.return_value
-        collection.tenants.get.return_value = dict.fromkeys(counts)
+        collection.tenants.get.return_value = dict.fromkeys(found)
 
         def tenant(name: str) -> MagicMock:
-            value, scoped = counts[name], MagicMock()
-            scoped.aggregate.over_all.side_effect = (
-                value if isinstance(value, Exception) else [SimpleNamespace(total_count=value)]
+            value, scoped = found[name], MagicMock()
+            scoped.query.fetch_objects.side_effect = (
+                value
+                if isinstance(value, Exception)
+                else [
+                    SimpleNamespace(
+                        objects=[
+                            SimpleNamespace(uuid=i, properties={"document_id": d})
+                            for i, d in enumerate(value)
+                        ]
+                    )
+                ]
             )
             return scoped
 
@@ -427,12 +439,18 @@ class TestVectorCount:
         return service
 
     def test_vectors_in_a_previous_owners_tenant_are_counted(self):
-        service = self._service({"User_current": 0, "User_previous": 3})
+        service = self._service({"User_current": [], "User_previous": ["d", "d", "d"]})
         assert service.count_document_chunks(workspace_id=WS, document_id="d") == 3
 
-    @pytest.mark.parametrize("answer", [None, RuntimeError("tenant offloaded")])
-    def test_a_tenant_that_cannot_be_counted_is_an_error(self, answer):
-        service = self._service({"User_current": 0, "User_previous": answer})
+    def test_vectors_of_a_document_with_a_similar_id_are_not_counted(self):
+        """Older collections match ids word by word (#223)."""
+        service = self._service({"User_current": ["d-2", "d-2"]})
+        assert service.count_document_chunks(workspace_id=WS, document_id="d") == 0
+
+    def test_a_tenant_that_cannot_be_counted_is_an_error(self):
+        service = self._service(
+            {"User_current": [], "User_previous": RuntimeError("tenant offloaded")}
+        )
         with pytest.raises(RuntimeError):
             service.count_document_chunks(workspace_id=WS, document_id="d")
 

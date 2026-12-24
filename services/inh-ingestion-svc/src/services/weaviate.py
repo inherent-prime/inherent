@@ -1349,16 +1349,11 @@ class WeaviateService:
         collection = self.client.collections.get(collection_name)
         count = 0
         for tenant_name in collection.tenants.get():
-            total = (
-                collection.with_tenant(tenant_name)
-                .aggregate.over_all(
-                    filters=Filter.by_property("document_id").equal(document_id), total_count=True
-                )
-                .total_count
+            # Not an aggregate: it would count similar ids too (#223).
+            pages = self._iter_document_objects(
+                collection.with_tenant(tenant_name), document_id, ["document_id"]
             )
-            if total is None:
-                raise RuntimeError(f"Weaviate returned no count for tenant {tenant_name}")
-            count += int(total)
+            count += sum(len(page) for page in pages)
         return count
 
     async def delete_document_chunks_graceful(

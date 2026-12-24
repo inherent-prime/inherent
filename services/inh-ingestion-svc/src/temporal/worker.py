@@ -447,8 +447,6 @@ async def run_worker(
     # sweep is not sufficient once a terminated (superseded) workflow can
     # orphan staging rows during normal operation, not only on a crash.
     await _cleanup_stale_staging(settings, client)
-    staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(settings, client))
-    dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
     # Registered so the cancel_inflight_ingestion purge activity (inherent#395)
     # can cancel a sibling workflow without opening a second gRPC channel.
@@ -503,13 +501,6 @@ async def run_worker(
             audit_client_created_here=audit_client_created_here,
             exc_info=True,
         )
-        # Await the cancellation (consistent with the other two cancel sites
-        # in this file, #110 follow-up review item 7) -- cancel() alone only
-        # schedules cancellation, it doesn't wait for the task to actually
-        # stop. Harmless either way here (the task just stops sweeping), but
-        # inconsistency invites someone to later "fix" one site and miss the
-        # others.
-        await _stop_background_tasks(staging_sweep_task, dead_letter_task)
         try:
             shared_services.shutdown()
         except Exception:
@@ -526,6 +517,10 @@ async def run_worker(
         workflows=[w.__name__ for w in _AUDIT_WORKFLOWS],
         activities=[a.__name__ if hasattr(a, "__name__") else str(a) for a in _AUDIT_ACTIVITIES],
     )
+
+    # Started last, so a failure above cannot leave them running.
+    staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(settings, client))
+    dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
     try:
         if shutdown_event:
@@ -597,10 +592,6 @@ class TemporalWorkerManager:
         # sweep no longer bounds the leak once TERMINATE_EXISTING can
         # supersede (and thus orphan the staging of) a workflow run.
         await _cleanup_stale_staging(self.settings, self._client)
-        self._staging_sweep_task = asyncio.create_task(
-            _periodic_staging_cleanup(self.settings, self._client)
-        )
-        self._dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
         self._audit_client = await create_audit_temporal_client(self.settings)
         shared_services.set_temporal_client(self._client)
@@ -636,6 +627,12 @@ class TemporalWorkerManager:
                 _release_media_workers_claim()
                 self._media_workers = []
             raise
+
+        # Started last, so a failure above cannot leave them running.
+        self._staging_sweep_task = asyncio.create_task(
+            _periodic_staging_cleanup(self.settings, self._client)
+        )
+        self._dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
         logger.info(
             "Temporal workers started",
@@ -686,27 +683,28 @@ class TemporalWorkerManager:
             await self._worker_task
         except asyncio.CancelledError:
             pass
+        finally:
+            # Also when a worker crashed: its error is raised after the cleanup.
+            for task in (self._staging_sweep_task, self._dead_letter_task):
+                if task is not None:
+                    await _stop_background_tasks(task)
+            self._staging_sweep_task = None
+            self._dead_letter_task = None
 
-        for task in (self._staging_sweep_task, self._dead_letter_task):
-            if task is not None:
-                await _stop_background_tasks(task)
-        self._staging_sweep_task = None
-        self._dead_letter_task = None
+            self._worker_task = None
+            self._worker = None
+            if self._media_workers:
+                _release_media_workers_claim()
+            self._media_workers = []
+            self._audit_worker = None
+            self._client = None
+            self._audit_client = None
+            self._shutdown_event = None
 
-        self._worker_task = None
-        self._worker = None
-        if self._media_workers:
-            _release_media_workers_claim()
-        self._media_workers = []
-        self._audit_worker = None
-        self._client = None
-        self._audit_client = None
-        self._shutdown_event = None
+            # Clean up shared connection pools
+            from src.temporal import shared_services
 
-        # Clean up shared connection pools
-        from src.temporal import shared_services
-
-        shared_services.shutdown()
+            shared_services.shutdown()
 
         logger.info("Temporal worker stopped")
 

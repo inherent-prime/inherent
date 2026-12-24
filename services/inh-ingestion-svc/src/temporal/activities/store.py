@@ -477,18 +477,19 @@ async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
         # already assigned this flush's chunk_index values continuing from
         # the document's current chunk_count, so there is no index collision
         # to worry about even without the delete.
-        if not input.append:
-            # Refuse a collection written by another (or an unknown) embedding
-            # model before the delete. The write checks this too, but by then
-            # the old vectors are gone, and ensure_tenant_ready only logs it.
-            await weaviate_service.ensure_workspace_collection(input.workspace_id)
-            await weaviate_service.delete_document_chunks_with_tenant(
-                workspace_id=input.workspace_id,
-                document_id=input.document_id,
-                user_id=input.user_id,
-            )
-
         try:
+            if not input.append:
+                # Refuse a collection written by another (or an unknown) embedding
+                # model before the delete. The write checks this too, but by then
+                # the old vectors are gone, and ensure_tenant_ready only logs it.
+                # Inside the try, because it creates a missing collection.
+                await weaviate_service.ensure_workspace_collection(input.workspace_id)
+                await weaviate_service.delete_document_chunks_with_tenant(
+                    workspace_id=input.workspace_id,
+                    document_id=input.document_id,
+                    user_id=input.user_id,
+                )
+
             await weaviate_service.store_chunks_with_tenant(
                 chunks=chunks,
                 document_id=input.document_id,

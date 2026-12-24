@@ -36,7 +36,7 @@ def warnings(monkeypatch):
     seen: list[str] = []
     monkeypatch.setattr(weaviate_module.logger, "warning", lambda event, **kw: seen.append(event))
     monkeypatch.setattr(shared_services, "_weaviate_service", None)
-    monkeypatch.setattr(worker, "_cleanup_stale_staging", AsyncMock(side_effect=_StopHereError))
+    monkeypatch.setattr(worker, "create_temporal_client", AsyncMock(side_effect=_StopHereError))
     yield seen
     shared_services.shutdown()
 

@@ -116,6 +116,7 @@ async def test_refused_reindex_keeps_the_surviving_vectors(live_weaviate, damage
     """The upgrade note sends operators here for partly damaged documents (#223)."""
     workspace_id, survivors = damaged
     database = AsyncMock()
+    database.get_workspace_purge_status.return_value = None
     database.get_document_status.return_value = {"workspace_id": workspace_id, "user_id": "user-1"}
     database.get_document_chunks.side_effect = [[{"content": "x", "chunk_index": 0}], []]
 
@@ -135,7 +136,9 @@ async def test_refused_ingest_keeps_the_old_vectors(live_weaviate, damaged, monk
     shared = "src.temporal.shared_services"
     monkeypatch.setattr(f"{shared}.get_staging_service", lambda: staging)
     monkeypatch.setattr(f"{shared}.get_weaviate_service", lambda: live_weaviate)
-    monkeypatch.setattr(f"{shared}.get_db_service", AsyncMock)
+    database = AsyncMock()
+    database.get_workspace_purge_status.return_value = None
+    monkeypatch.setattr(f"{shared}.get_db_service", lambda: database)
     document = StoreDocumentInput(
         document_id="doc",
         workspace_id=workspace_id,

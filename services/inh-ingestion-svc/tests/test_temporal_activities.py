@@ -1505,7 +1505,14 @@ class TestStoreInWeaviatePurgedWorkspace:
     def no_waiting(self, monkeypatch):
         monkeypatch.setattr("src.temporal.activities.store._PURGE_CLEANUP_BACKOFF_SECONDS", (0, 0))
 
-    async def _store(self, statuses, store_error=None, weaviate=None, raises=WorkspacePurgedError):
+    async def _store(
+        self,
+        statuses,
+        store_error=None,
+        weaviate=None,
+        raises=WorkspacePurgedError,
+        delete_error=None,
+    ):
         from src.temporal.activities.store import store_in_weaviate
 
         staging = MagicMock()
@@ -1521,7 +1528,8 @@ class TestStoreInWeaviatePurgedWorkspace:
         if weaviate is None:
             weaviate = MagicMock()
             weaviate.delete_workspace_collection = AsyncMock(return_value=True)
-        weaviate.delete_document_chunks_graceful = AsyncMock(return_value=(True, 0))
+        weaviate.ensure_workspace_collection = AsyncMock()
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(side_effect=delete_error)
         weaviate.store_chunks_with_tenant = AsyncMock(side_effect=store_error)
         db = MagicMock()
         db.record_ingestion_event = AsyncMock()
@@ -1544,7 +1552,15 @@ class TestStoreInWeaviatePurgedWorkspace:
         weaviate = await self._store(["purged"])
 
         weaviate.store_chunks_with_tenant.assert_not_awaited()
-        weaviate.delete_document_chunks_graceful.assert_not_awaited()
+        weaviate.ensure_workspace_collection.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_undone_when_clearing_old_chunks_fails_during_a_purge(self):
+        """Checking the collection's model (#223) can recreate the purged collection."""
+        weaviate = await self._store([None, "purging"], delete_error=RuntimeError("gone"))
+
+        weaviate.delete_workspace_collection.assert_awaited_once()
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
 
     @pytest.mark.parametrize("store_error", [None, RuntimeError("half written")])
     @pytest.mark.asyncio

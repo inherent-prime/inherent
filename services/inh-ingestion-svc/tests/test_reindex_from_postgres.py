@@ -74,6 +74,7 @@ def _mock_database(*, doc: dict | None, chunk_pages: list[list[dict]]) -> AsyncM
     db = AsyncMock()
     db.get_document_status = AsyncMock(return_value=doc)
     db.get_document_chunks = AsyncMock(side_effect=list(chunk_pages) + [[]])
+    db.get_workspace_purge_status = AsyncMock(return_value=None)
     return db
 
 
@@ -219,3 +220,35 @@ class TestReindexDocumentFromPostgres:
 
         _, kwargs = weaviate.store_chunks_with_tenant.await_args
         assert kwargs["source_uri"] == "https://example/report.pdf"
+
+
+class TestPurgedWorkspace:
+    """A reindex must not bring purged data back (#450)."""
+
+    @pytest.mark.parametrize("store_error", [None, RuntimeError("half written")])
+    async def test_undone_when_the_purge_started_during_the_write(self, store_error):
+        db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
+        db.get_workspace_purge_status.side_effect = [None, "purged"]
+        weaviate = _mock_weaviate()
+        if store_error:
+            weaviate.store_chunks_with_tenant.side_effect = store_error
+
+        result = await reindex_document_from_postgres(
+            database=db, weaviate=weaviate, document_id="doc-orphaned"
+        )
+
+        assert result.skipped and "purged" in result.reason
+        weaviate.store_chunks_with_tenant.assert_awaited_once()
+        weaviate.delete_workspace_collection.assert_awaited_once_with("ws-1")
+
+    async def test_refused_when_already_purged(self):
+        db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
+        db.get_workspace_purge_status.return_value = "purging"
+        weaviate = _mock_weaviate()
+
+        result = await reindex_document_from_postgres(
+            database=db, weaviate=weaviate, document_id="doc-orphaned"
+        )
+
+        assert result.skipped
+        weaviate.ensure_workspace_collection.assert_not_awaited()

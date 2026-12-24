@@ -31,7 +31,7 @@ pipeline just processed.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -107,6 +107,29 @@ async def reindex_document_from_postgres(
             reason="document not found in processed_documents",
         )
 
+    # Same guard as store_in_weaviate (#450): a purge can start while the chunks
+    # are being embedded, and writing them would bring purged data back.
+    from src.services.database import WorkspacePurgedError
+    from src.temporal.activities.store import _refuse_if_purged
+
+    try:
+        await _refuse_if_purged(database, weaviate, doc["workspace_id"])
+        try:
+            return await _reindex(database, weaviate, document_id, doc)
+        finally:
+            await _refuse_if_purged(database, weaviate, doc["workspace_id"])
+    except WorkspacePurgedError:
+        return ReindexResult(
+            document_id=document_id,
+            chunks_embedded=0,
+            skipped=True,
+            reason="workspace is purged or being purged",
+        )
+
+
+async def _reindex(
+    database: DatabaseService, weaviate: WeaviateService, document_id: str, doc: dict[str, Any]
+) -> ReindexResult:
     # Before reading: keeps retention from deleting these chunks while they are
     # being embedded (#454).
     await database.touch_document(document_id)
