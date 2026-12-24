@@ -1929,6 +1929,8 @@ _TOOLS: dict[str, ToolDef] = {
         "keyword search. Omit workspace_id to search every workspace your key is authorized "
         "for (a workspace-scoped key: exactly its bound workspace). A single-workspace search "
         "returns an event_id in the structured result -- pass it to report_feedback afterwards. "
+        "Check quality_verdict before citing results: insufficient_evidence means they may not "
+        "answer the query. "
         "Requires 'search' permission.",
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
@@ -1940,7 +1942,9 @@ _TOOLS: dict[str, ToolDef] = {
         description="Memory primitive: retrieve evidence chunks for a query (canonical "
         "agent search). Same parameters and behaviour as search_documents; returns "
         "structured results with scores, provenance, and (for a single-workspace search) "
-        "an event_id for report_feedback. Requires 'search' permission.",
+        "an event_id for report_feedback. Check quality_verdict before citing results: "
+        "insufficient_evidence means they may not answer the query. "
+        "Requires 'search' permission.",
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_search,

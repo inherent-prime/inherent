@@ -175,6 +175,10 @@ class TestHttpStructuredContent:
         # Flagged, not removed.
         assert len(result.structuredContent["results"]) == 1
 
+    @pytest.mark.parametrize("name", ["search_documents", "search_memory"])
+    async def test_description_says_to_check_the_verdict(self, name):
+        assert "Check quality_verdict before citing" in mcp_server._TOOLS[name].description
+
     async def test_error_result_keeps_error_class_shape(self):
         with _search_patches(["ws-1"]):
             result = await _call_http("search_documents", {"query": ""}, _key())
