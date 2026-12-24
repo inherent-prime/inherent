@@ -318,11 +318,20 @@ reindex-orphaned-document:
 ##                             make adopt-embedding-identity ALL_WORKSPACES=1
 ##                             make adopt-embedding-identity WORKSPACE_ID=ws_abc123 APPLY=1
 ##                           See docs/maintainers/embedding-identity-adoption-runbook.md.
+# ifeq compares the whole value; $(filter 1,...) would also accept "0 1".
+ifeq ($(ALL_WORKSPACES),1)
+ADOPT_SCOPE = --all-workspaces
+else
+ADOPT_SCOPE = $(if $(WORKSPACE_ID),--workspace-id "$(WORKSPACE_ID)")
+endif
+ifeq ($(APPLY),1)
+ADOPT_APPLY = --apply
+else
+ADOPT_APPLY =
+endif
 adopt-embedding-identity:
-	@if [ -z "$(filter 1,$(ALL_WORKSPACES))$(WORKSPACE_ID)" ]; then \
+	@if [ -z "$(if $(ADOPT_SCOPE),set)" ]; then \
 		echo "Usage: make adopt-embedding-identity WORKSPACE_ID=<id>  (or ALL_WORKSPACES=1) [APPLY=1]"; \
 		exit 1; \
 	fi
-	@$(COMPOSE) exec -T inh-ingestion-svc python -m src.services.embedding_adoption \
-		$(if $(filter 1,$(ALL_WORKSPACES)),--all-workspaces,--workspace-id "$(WORKSPACE_ID)") \
-		$(if $(filter 1,$(APPLY)),--apply)
+	@$(COMPOSE) exec -T inh-ingestion-svc python -m src.services.embedding_adoption $(ADOPT_SCOPE) $(ADOPT_APPLY)

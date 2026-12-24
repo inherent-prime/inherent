@@ -27,7 +27,7 @@ def _printed_recipe(*variables: str) -> str:
     ).stdout
 
 
-@pytest.mark.parametrize("off", ["", "0", "false"])
+@pytest.mark.parametrize("off", ["", "0", "false", "0 1", "11"])
 def test_other_values_leave_the_flags_off(off: str) -> None:
     recipe = _printed_recipe("WORKSPACE_ID=ws_x", f"ALL_WORKSPACES={off}", f"APPLY={off}")
 
