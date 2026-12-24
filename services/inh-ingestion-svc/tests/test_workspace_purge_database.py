@@ -7,9 +7,14 @@ real SQL each purge activity runs.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from datetime import UTC, datetime
+
 import pytest
 
-from src.services.database import DatabaseService
+from src.models.document import DocumentUploadMessage
+from src.services.database import DatabaseService, WorkspacePurgedError
 
 
 def _ws(suffix: str) -> str:
@@ -46,6 +51,89 @@ class TestWorkspacePurgeStatus:
     async def test_rejects_invalid_status(self, db_service: DatabaseService):
         with pytest.raises(ValueError, match="Invalid purge status"):
             await db_service.set_workspace_purge_status(_ws("bad"), "deleted")
+
+
+def _message(workspace_id: str) -> DocumentUploadMessage:
+    return DocumentUploadMessage(
+        document_id=f"test_doc_{workspace_id}",
+        workspace_id=workspace_id,
+        user_id="test_user",
+        filename="f.txt",
+        original_filename="f.txt",
+        content_type="text/plain",
+        size_bytes=1,
+        storage_backend="local",
+        storage_path="p",
+        timestamp="2026-01-01T00:00:00Z",
+        event_type="document.uploaded",
+    )
+
+
+async def _store(db: DatabaseService, workspace_id: str) -> int | None:
+    tenant_id = await db.upsert_tenant("test_user")
+    return await db.store_processed_document(
+        _message(workspace_id), [], 1, 1, "test_run", tenant_id=tenant_id
+    )
+
+
+class TestWritesAfterAPurgeStarted:
+    """Work that was already queued or running must not write data back (#450)."""
+
+    @pytest.mark.parametrize("status", ["purging", "purged"])
+    @pytest.mark.asyncio
+    async def test_no_write_leaves_a_row(self, db_service: DatabaseService, status):
+        ws = _ws(f"late_{status}")
+        await db_service.set_workspace_purge_status(ws, status)
+
+        with pytest.raises(WorkspacePurgedError):
+            await _store(db_service, ws)
+        with pytest.raises(WorkspacePurgedError):
+            await db_service.upsert_workspace_metadata(ws, "test_user")
+        with pytest.raises(WorkspacePurgedError):
+            await db_service.create_pending_document(
+                document_id="test_doc_late",
+                workspace_id=ws,
+                user_id="test_user",
+                filename="f",
+                original_filename="f",
+                content_type="text/plain",
+                size_bytes=1,
+                storage_backend="local",
+                storage_path="p",
+                workflow_run_id="test_run",
+                workflow_start_time=datetime.now(UTC),
+            )
+        # Bookkeeping is skipped, not refused: it must not hide the real error.
+        await db_service.record_ingestion_event(
+            "test_run", "test_doc_late", ws, "tenant_ready", "failed"
+        )
+        await db_service.add_dead_letter_job(
+            "test_doc_late", ws, "test_user", "test_run", {}, "boom", "ValueError"
+        )
+        await db_service.record_redaction_failure(
+            "test_turn", "jwt", "ValueError", None, workspace_id=ws
+        )
+        assert not await db_service.update_workspace_stats(ws, 1, workflow_run_id="test_run_late")
+
+        residue = await db_service.count_workspace_residue(ws)
+        assert not any(residue.values()), residue
+
+    @pytest.mark.asyncio
+    async def test_marker_waits_for_a_write_in_progress(self, db_service: DatabaseService):
+        """Otherwise that write commits after the purge deleted everything."""
+        ws = _ws("race")
+        marker = threading.Thread(
+            target=lambda: asyncio.run(db_service.set_workspace_purge_status(ws, "purging"))
+        )
+        with db_service.get_session() as session:
+            assert db_service._workspace_is_purged(session, ws) is False
+            marker.start()
+            marker.join(timeout=1)
+            assert marker.is_alive()
+        marker.join(timeout=10)
+
+        assert not marker.is_alive()
+        assert await db_service.get_workspace_purge_status(ws) == "purging"
 
 
 class TestDeleteWorkspaceSideTables:
@@ -208,8 +296,8 @@ class TestPurgeReceipt:
         await db_service.record_purge_receipt(
             purge_workflow_id=purge_workflow_id,
             workspace_id=workspace_id,
-            operator="op1",
-            retain_audit_logs=False,
+            operator="op2",
+            retain_audit_logs=True,
             counts_before={"a": 1},
             counts_after={"a": 0},
             verified=True,
@@ -218,3 +306,35 @@ class TestPurgeReceipt:
         receipt = await db_service.get_purge_receipt_by_workflow_id(purge_workflow_id)
         assert receipt["verified"] is True
         assert receipt["counts_after"] == {"a": 0}
+        # The receipt describes the rerun, not a mix of both runs.
+        assert receipt["operator"] == "op2"
+        assert receipt["retain_audit_logs"] is True
+
+    @pytest.mark.parametrize(
+        ("counts_after", "not_checked"),
+        [
+            ({"audit_logs": 0, "weaviate_objects": 0}, ["uploaded_files"]),
+            ({"weaviate_objects": 0}, ["uploaded_files", "audit_logs"]),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_receipt_names_what_was_not_checked(
+        self, db_service: DatabaseService, counts_after, not_checked
+    ):
+        workspace_id = _ws("receipt_coverage")
+        await db_service.record_purge_receipt(
+            purge_workflow_id=f"purge-{workspace_id}",
+            workspace_id=workspace_id,
+            operator="op",
+            retain_audit_logs="audit_logs" not in counts_after,
+            counts_before={},
+            counts_after=counts_after,
+            verified=True,
+        )
+
+        for receipt in (
+            await db_service.get_purge_receipt(workspace_id),
+            await db_service.get_purge_receipt_by_workflow_id(f"purge-{workspace_id}"),
+        ):
+            assert receipt["checked_stores"] == sorted(counts_after)
+            assert receipt["not_checked"] == not_checked

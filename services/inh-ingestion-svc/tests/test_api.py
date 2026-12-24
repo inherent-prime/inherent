@@ -869,6 +869,8 @@ class TestAdminPurgeWorkspace:
         assert body["status"] == "completed"
         assert body["verified"] is True
         assert body["residue"] == {"processed_documents": 0}
+        assert body["checked_stores"] == ["processed_documents"]
+        assert "uploaded_files" in body["not_checked"]
         # Receipt surfaced verbatim -- content-free by construction (see
         # DatabaseService.record_purge_receipt), never document text.
         assert body["receipt"]["operator"] == "op@example.com"

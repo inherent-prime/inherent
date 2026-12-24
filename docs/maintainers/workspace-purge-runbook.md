@@ -5,10 +5,11 @@ search:
 
 # Runbook: Full Workspace Purge (#395)
 
-An operator-triggered, idempotent purge of **everything** a workspace left
-behind — for data-deletion commitments (a pilot ending, a customer's
-deletion request). It removes the workspace's data from every store it
-touched and hands back a report proving zero residue.
+An operator-triggered, idempotent purge of a workspace's data in PostgreSQL,
+Weaviate and the MongoDB audit logs — for data-deletion commitments (a pilot
+ending, a customer's deletion request). It hands back a report of what is left
+in those stores. **It does not delete uploaded files**: a full deletion also
+needs the manual step below.
 
 ## What gets purged
 
@@ -45,8 +46,8 @@ already self-cleans on workflow completion; cancelling in-flight ingestion
    were still buffered are discarded.
 3. **Delete, store by store** (the table above).
 4. **Revoke API keys.**
-5. **Verify**: count what's left, per store. This is the proof-of-purge
-   report. A store that cannot be checked fails the purge; it is never
+5. **Verify**: count what's left, per store. This is the purge report. A
+   store that cannot be checked fails the purge; it is never
    counted as empty.
 6. **Record a durable receipt** (see below).
 7. **Mark the workspace `purged`** (terminal state), only when nothing is left.
@@ -155,12 +156,16 @@ purge has completed:
 }
 ```
 
-`verified: true` means every "after" count was zero — this IS the proof a
-customer or auditor can be shown. The receipt holds **counts only, never
-document content** — it is safe to share as evidence a deletion commitment
-was honored. If `verified` is `false`, re-run the purge (step 1's `POST`
-again): every step is idempotent, so re-running is always safe, and it will
-finish the job.
+`verified: true` means every "after" count was zero in the stores listed in
+`checked_stores`. It is **not** proof of full deletion: `not_checked` lists
+stores that may still hold the workspace's data. That is always
+`uploaded_files`, and also `audit_logs` when they were retained. If you show the
+receipt to a customer or auditor, add your own record of deleting the files.
+A rerun replaces the receipt, including the operator and the audit-log choice.
+
+The receipt holds **counts only, never document content**. If `verified` is
+`false`, re-run the purge (step 1's `POST` again): every step is idempotent, so
+re-running is always safe, and it will finish the job.
 
 ## CLI
 
@@ -169,3 +174,5 @@ finish the job.
 <id>` would mean inventing that category from scratch, which is out of
 scope here. Operators use the HTTP endpoint above (or a direct `curl`/script
 against it) until an admin CLI surface exists.
+  "checked_stores": ["audit_logs", "document_chunks", "..."],
+  "not_checked": ["uploaded_files"],
