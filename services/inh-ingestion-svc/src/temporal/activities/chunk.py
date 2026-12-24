@@ -1067,7 +1067,10 @@ def _detect_header_block(text: str) -> tuple[str, int]:
     `_chunk_prose` below is a complete no-op for them, byte-for-byte
     identical to the pre-#129 sentence chunker.
     """
-    window = text[:_MAX_HEADER_BLOCK_SCAN_CHARS]
+    # Finish the line the scan limit falls in: cutting it there would split a
+    # word between the header and the body (#448).
+    line_end = text.find("\n", _MAX_HEADER_BLOCK_SCAN_CHARS - 1)
+    window = text if line_end == -1 else text[: line_end + 1]
     matched: list[str] = []
     cursor = 0
     for raw in window.splitlines(keepends=True):
@@ -1188,11 +1191,12 @@ def _chunk_prose(
     body = (header_end, text[header_end:])
     # The copy in each chunk cuts long lines (a long Subject, a big To: list).
     # Index those lines in full once, ahead of the body, so all of the header
-    # is searchable (#448).
-    parts = [*_cut_header_lines(text, full_header_block), body]
+    # is searchable (#448). Overlap is for running text, so only the body has it.
+    parts = [(*line, 0) for line in _cut_header_lines(text, full_header_block)]
+    parts.append((*body, effective_overlap))
     chunks: list[ChunkData] = []
-    for offset, part in parts:
-        for c in _chunk_by_sentences(part, document_id, effective_max_size, effective_overlap):
+    for offset, part, part_overlap in parts:
+        for c in _chunk_by_sentences(part, document_id, effective_max_size, part_overlap):
             c.start_char += offset
             c.end_char += offset
             chunks.append(c)
