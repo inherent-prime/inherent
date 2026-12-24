@@ -21,6 +21,18 @@ Every agent — main or subagent — MUST complete these in local before marking
 3. **Lint + Format Check**: Run linter and formatter before commit.
 4. **Sanity Check**: Run full test suite + type check to verify nothing is broken.
 
+5. **Security Check**: Check every PR against the [threat model](docs/threat-models/application.md) and [security checklist](docs/threat-models/pr-checklist.md).
+
+### Security Check (writing or reviewing ANY PR)
+
+- Security is the primary concern of this app. Do this check first, never skip it.
+- Read the whole diff, list the threats (T1, T2, ...) it touches, answer each checklist question under them.
+- Prove answers from code or a test, not from the PR description.
+- Writing: fill in `## Security` in the PR description. CI fails without it.
+- Reviewing: report the result per threat. A "no" blocks the merge.
+- Update the threat model in the same PR when an entry point, store, credential, control or accepted risk changes.
+- This repo is public. Never put an unfixed exploitable flaw in an issue, PR, commit or doc; tell the maintainer privately ([SECURITY.md](SECURITY.md)).
+
 ## Coding Standards
 
 - Follow strict coding standard maximize for explanability to humans

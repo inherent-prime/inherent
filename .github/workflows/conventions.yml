@@ -1,7 +1,7 @@
 name: Conventions
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 permissions:
   contents: read
   pull-requests: read
@@ -69,3 +69,7 @@ jobs:
             echo "::error::PR changes API routers / MCP tool registry / shared contracts but touches no docs/. Update docs or apply the 'no-docs-needed' label."
             exit 1
           fi
+      # Runs last so a missing section never hides the gates above. No label
+      # skips it: a PR that touches no threat says so, with a reason.
+      - name: Security gate
+        run: python3 scripts/ci/check_security_section.py changed.txt

@@ -166,6 +166,7 @@ graphify .
 - Update docs when behavior, setup, or repository boundaries change.
 - Keep README and service-specific docs consistent.
 - Run `make check` (or the relevant service checks) before opening a PR.
+- Check the change against the [PR security checklist](https://github.com/inherent-prime/inherent/blob/main/docs/threat-models/pr-checklist.md) and fill in `## Security` in the PR description. CI fails without it.
 
 ## Issue Reports
 

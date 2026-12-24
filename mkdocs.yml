@@ -100,6 +100,8 @@ nav:
       - 0003 — Traffic-mined retrieval evals: adr/0003-traffic-mined-retrieval-evals.md
       - 0004 — Per-document result diversification: adr/0004-per-document-diversification.md
       - 0005 — ZIP archive expansion fan-out: adr/0005-zip-archive-fanout.md
+      - Threat model — application: threat-models/application.md
+      - PR security checklist: threat-models/pr-checklist.md
       - Threat model — RAG poisoning: threat-models/rag-poisoning-injection.md
   - Community:
       - Contributing: community/contributing.md
