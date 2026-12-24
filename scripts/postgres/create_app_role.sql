@@ -14,10 +14,26 @@ DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'inherent_app') THEN
         CREATE ROLE inherent_app LOGIN;
+    ELSIF EXISTS (
+        SELECT 1 FROM pg_roles r WHERE r.rolname = 'inherent_app' AND (
+            r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
+            OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
+            OR EXISTS (SELECT 1 FROM pg_shdepend d WHERE d.deptype = 'o'
+                       AND d.refclassid = 'pg_authid'::regclass AND d.refobjid = r.oid)
+        )
+    ) THEN
+        -- Grants cannot limit such a role.
+        RAISE EXCEPTION 'Role inherent_app already exists and is not a plain role'
+            USING HINT = 'It must have no admin attributes (superuser, createrole, createdb, replication, bypassrls), be a member of no other role and own nothing. Fix or drop it, then run this file again.';
     END IF;
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO inherent_app', current_database());
 END
 $$;
+
+-- Start from nothing, in case the role was given more before.
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM inherent_app;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM inherent_app;
+REVOKE ALL ON SCHEMA public FROM inherent_app;
 
 GRANT USAGE ON SCHEMA public TO inherent_app;
 
@@ -38,6 +54,24 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public
 REVOKE INSERT, UPDATE, DELETE ON api_keys FROM inherent_app;
 GRANT UPDATE (status, last_used_at, updated_at) ON api_keys TO inherent_app;
 
+-- A column grant cannot say which values are allowed, and reactivating a
+-- revoked key is as bad as minting one.
+CREATE OR REPLACE FUNCTION inherent_app_may_only_revoke_keys() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_user = 'inherent_app' THEN
+        RAISE EXCEPTION 'permission denied: inherent_app may only revoke API keys'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RETURN NEW;
+END
+$$;
+DROP TRIGGER IF EXISTS trigger_inherent_app_may_only_revoke_keys ON api_keys;
+CREATE TRIGGER trigger_inherent_app_may_only_revoke_keys
+    BEFORE UPDATE ON api_keys FOR EACH ROW
+    WHEN (NEW.status IS DISTINCT FROM OLD.status AND NEW.status IS DISTINCT FROM 'revoked')
+    EXECUTE FUNCTION inherent_app_may_only_revoke_keys();
+
 DO $$
 BEGIN
     -- Migration history belongs to the migration job.
@@ -47,9 +81,11 @@ BEGIN
     END IF;
 
     -- Databases first created on PostgreSQL 14 or older let every role create
-    -- tables in "public". Not changed here: other roles may rely on it.
+    -- tables in "public". Not changed here, because other roles may rely on it,
+    -- but the role would not be what the guide promises.
     IF has_schema_privilege('inherent_app', 'public', 'CREATE') THEN
-        RAISE WARNING 'inherent_app can create tables in schema public. If nothing else relies on it, run: REVOKE CREATE ON SCHEMA public FROM PUBLIC;';
+        RAISE EXCEPTION 'Every role can create tables in schema public, so inherent_app could too'
+            USING HINT = 'Run: REVOKE CREATE ON SCHEMA public FROM PUBLIC; then run this file again. If another role needs it, grant CREATE to that role by name.';
     END IF;
 END
 $$;

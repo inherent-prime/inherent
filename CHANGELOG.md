@@ -7,7 +7,7 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Security
 
-- **Both services can run as a least-privilege PostgreSQL role.** `scripts/postgres/create_app_role.sql` creates `inherent_app`: it reads and writes rows, but cannot change the schema or create API keys. The new Compose variable `APP_DATABASE_URL` points only the two services at it; migrations and bootstrap keep the admin user. **Upgrade:** optional, the default connection is unchanged; see `docs/deploy/production.md`. (#457, #335)
+- **Both services can run as a least-privilege PostgreSQL role.** `scripts/postgres/create_app_role.sql` creates `inherent_app`: it reads and writes rows, but cannot change the schema, and can revoke API keys but not create or reactivate them. The new Compose variable `APP_DATABASE_URL` points only the two services at it; migrations and bootstrap keep the admin user. **Upgrade:** optional, the default connection is unchanged; see `docs/deploy/production.md`. (#457, #335)
 - **Compose no longer publishes internal services on all interfaces.** Temporal and its UI (no authentication), TEI, ingestion and metrics, and in the dev stack the datastores, now bind `127.0.0.1`; only the public API (`18000`) stays reachable off-host. **Upgrade:** remote access to the others now needs an SSH tunnel.
 - **A former workspace owner is no longer re-admitted by upload history.** The PostgreSQL fallback now applies only to workspaces with no Mongo record. **Upgrade:** a workspace whose Mongo record does not name the user as owner or member is no longer accessible to them.
 - **Workspace-scoped keys get `403` from `/v1/admin/*`.**

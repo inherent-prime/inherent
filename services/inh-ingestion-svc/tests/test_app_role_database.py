@@ -11,6 +11,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from psycopg2.errors import RaiseException
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import sessionmaker
@@ -18,6 +19,12 @@ from sqlalchemy.orm import sessionmaker
 from src.services.database import DatabaseService
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "postgres" / "create_app_role.sql"
+
+
+def _run_script(conn: Connection) -> None:
+    # Raw cursor, like psql: the script's '%I' is not a bind parameter.
+    with conn.connection.cursor() as cursor:
+        cursor.execute(SCRIPT.read_text())
 
 
 @pytest.fixture
@@ -29,10 +36,8 @@ def app_role(db_service: DatabaseService) -> Generator[Connection, None, None]:
         conn.execute(
             text("CREATE TABLE IF NOT EXISTS _migrations (id SERIAL PRIMARY KEY, filename TEXT)")
         )
-        # Raw cursor, like psql: the script's '%I' is not a bind parameter.
-        with conn.connection.cursor() as cursor:
-            for _ in range(2):  # running it again must be safe
-                cursor.execute(SCRIPT.read_text())
+        _run_script(conn)
+        _run_script(conn)  # running it again must be safe
         # A table from a later migration, which the script has not seen.
         conn.execute(text("CREATE TABLE test_later_migration (id SERIAL PRIMARY KEY)"))
         conn.execute(
@@ -80,6 +85,61 @@ async def test_services_can_do_their_runtime_work(
     app_role.execute(
         text("UPDATE api_keys SET last_used_at = NOW() WHERE key_hash = 'test_role_hash'")
     )
+
+
+def test_revoking_a_key_is_one_way(app_role: Connection) -> None:
+    update = "UPDATE api_keys SET status = '{}' WHERE key_hash = 'test_role_hash'"
+    app_role.execute(text(update.format("revoked")))
+
+    assert _denied(app_role, update.format("active"))
+    assert _denied(app_role, update.format("expired"))
+
+    # The admin still can.
+    app_role.execute(text("RESET ROLE"))
+    assert app_role.execute(text(update.format("active"))).rowcount == 1
+
+
+@pytest.fixture
+def admin(db_service: DatabaseService) -> Generator[Connection, None, None]:
+    assert db_service.engine is not None
+    with db_service.engine.connect() as conn:
+        if conn.scalar(text("SELECT 1 FROM pg_roles WHERE rolname = 'inherent_app'")):
+            pytest.skip("this server already has an inherent_app role")
+        yield conn
+        conn.rollback()
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        "CREATE ROLE inherent_app LOGIN SUPERUSER",
+        "CREATE ROLE inherent_app LOGIN CREATEROLE",
+        "CREATE ROLE inherent_app LOGIN IN ROLE pg_write_all_data",
+        "CREATE ROLE inherent_app LOGIN; CREATE TABLE test_owned (id int);"
+        "ALTER TABLE test_owned OWNER TO inherent_app",
+    ],
+)
+def test_existing_role_with_other_powers_is_rejected(admin: Connection, existing: str) -> None:
+    admin.execute(text(existing))
+
+    with pytest.raises(RaiseException, match="not a plain role"):
+        _run_script(admin)
+
+
+def test_extra_grants_of_an_existing_role_are_removed(admin: Connection) -> None:
+    admin.execute(text("CREATE ROLE inherent_app LOGIN; GRANT ALL ON api_keys TO inherent_app"))
+    _run_script(admin)
+    admin.execute(text("SET LOCAL ROLE inherent_app"))
+
+    assert _denied(admin, "TRUNCATE api_keys")
+
+
+def test_database_where_every_role_can_create_tables_is_rejected(admin: Connection) -> None:
+    """The default for databases first created on PostgreSQL 14 or older."""
+    admin.execute(text("GRANT CREATE ON SCHEMA public TO PUBLIC"))
+
+    with pytest.raises(RaiseException, match="can create tables"):
+        _run_script(admin)
 
 
 def test_tables_from_later_migrations_are_usable(app_role: Connection) -> None:

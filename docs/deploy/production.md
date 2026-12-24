@@ -88,14 +88,14 @@ databases. Run them as `inherent_app` instead:
 
 | Job | Connects as | Why |
 | --- | --- | --- |
-| `inh-ingestion-svc`, `inh-public-api-svc` | `inherent_app` | Read and write rows. No DDL, no `TRUNCATE` |
+| `inh-ingestion-svc`, `inh-public-api-svc` | `inherent_app` | Read and write rows. No schema changes, no `TRUNCATE` |
 | Migrations (`postgres-init`) | admin | Creates and drops tables |
 | `bootstrap`, `inherent keys create` / `revoke` | admin | Creates API keys |
 | Temporal | admin, or its own role | Owns its own databases |
 
 On `api_keys`, `inherent_app` can read, and can update only `status`,
-`last_used_at` and `updated_at`. It cannot create a key or change what a key
-may access. It has no access to the `_migrations` table.
+`last_used_at` and `updated_at`. It can revoke a key but not reactivate one, and
+it cannot create a key or change what a key may access. It has no access to the `_migrations` table.
 
 1. After the migrations have run, create the role **as the user that runs the
    migrations**. Default grants for future tables apply only to that user's
@@ -113,18 +113,32 @@ may access. It has no access to the `_migrations` table.
      -f create_app_role.sql
    ```
 
+   The script stops without changing anything if an `inherent_app` role with
+   other powers already exists, or if every role may create tables in `public`
+   (databases first created on PostgreSQL 14 or older). The error says what to do.
+
 2. Set its password: open `psql` as the admin and run `\password inherent_app`.
-3. Point both services at the role and restart them. With Compose, set
+3. Point both services at the role and recreate them. With Compose, set
    `APP_DATABASE_URL`; migrations and bootstrap keep the admin user. Elsewhere,
    set `DATABASE_URL` on the two services only. URL-encode special characters
    in the password.
 
    ```bash
+   # .env
    APP_DATABASE_URL=postgresql://inherent_app:<password>@postgres:5432/knowledge_base
    ```
 
+   ```bash
+   # Not `restart`: that keeps the old environment, so the services stay admin.
+   docker compose -f docker-compose.release.yml up -d inh-ingestion-svc inh-public-api-svc
+
+   # Check: the user must be inherent_app.
+   docker exec inherent-oss-postgres psql -U postgres -c \
+     "SELECT DISTINCT usename FROM pg_stat_activity WHERE datname = 'knowledge_base'"
+   ```
+
 Existing volumes and data stay as they are. To go back, unset
-`APP_DATABASE_URL`. Tables added by later upgrades are covered; running the
+`APP_DATABASE_URL` and run the same `up -d`. Tables added by later upgrades are covered; running the
 script again is safe.
 
 ## 2. Set `ENVIRONMENT=production`
