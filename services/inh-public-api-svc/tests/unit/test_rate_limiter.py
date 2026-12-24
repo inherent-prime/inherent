@@ -188,9 +188,10 @@ class TestTokenBucketRateLimiter:
 
 
 class _FakeAsyncRedis:
-    """Minimal async Redis fake supporting the fixed-window counter ops."""
+    """Async Redis fake. Separate commands let other requests run in between."""
 
     def __init__(self) -> None:
+        self.expiry_writes = 0
         self.counters: dict[str, int] = {}
         self.ttls: dict[str, int] = {}
 
@@ -198,10 +199,18 @@ class _FakeAsyncRedis:
         assert transaction
         return _FakePipeline(self)
 
+    async def incr(self, key: str) -> int:
+        await asyncio.sleep(0)
+        self.counters[key] = self.counters.get(key, 0) + 1
+        return self.counters[key]
+
     async def pttl(self, key: str) -> int:
+        await asyncio.sleep(0)
         return self.ttls[key] * 1000 if key in self.ttls else -1
 
     async def expire(self, key: str, seconds: int) -> bool:
+        await asyncio.sleep(0)
+        self.expiry_writes += 1
         self.ttls[key] = seconds
         return True
 
@@ -228,6 +237,7 @@ class _FakePipeline:
         created = key not in self._fake.counters
         if created:
             self._fake.counters[key], self._fake.ttls[key] = value, ex
+            self._fake.expiry_writes += 1
         self._results.append(created or None)
 
     def incr(self, key: str) -> None:
@@ -260,6 +270,19 @@ class TestRedisBackend:
         await backend.check_and_consume("k", limit=5, window_seconds=42)
         # Exactly one key, with the window's expiry applied so it can't count forever.
         assert list(fake.ttls.values()) == [42]
+
+    @pytest.mark.asyncio
+    async def test_concurrent_first_hits_start_the_window_once(self):
+        """A second expiry would push the end of the window back."""
+        fake = _FakeAsyncRedis()
+        backend = RedisBackend(fake)
+
+        results = await asyncio.gather(
+            *(backend.check_and_consume("k", limit=5, window_seconds=42) for _ in range(3))
+        )
+
+        assert sorted(r.info.remaining for r in results) == [2, 3, 4]
+        assert fake.expiry_writes == 1
 
     @pytest.mark.asyncio
     async def test_later_hits_do_not_extend_the_window(self):

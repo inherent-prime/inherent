@@ -189,7 +189,8 @@ def test_key_gets_its_limit_then_429_until_the_window_resets(api: LiveAPI) -> No
 
     # Ask when a bit more than a whole number of seconds is left: there, a wait
     # rounded down or to the nearest second is always too short.
-    while not 200 <= valkey.pttl(counter) % 1000 <= 400:
+    while not 200 <= (left_ms := valkey.pttl(counter)) % 1000 <= 400:
+        assert left_ms > 1000, f"the window ended too early (PTTL {left_ms})"
         time.sleep(0.02)
     blocked = api.call(key)
     answered = time.time()
