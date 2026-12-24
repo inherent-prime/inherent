@@ -41,6 +41,7 @@ with workflow.unsafe.imports_passed_through():
     from src.temporal.activities.tenant import ensure_tenant_ready, update_workspace_stats
     from src.temporal.document_failure import DOCUMENT_INGESTION_FAILED_TYPE
     from src.temporal.models import (
+        PUBLISH_COMPLETION_MAX_ATTEMPTS,
         ChunkTextInput,
         CleanupStagingInput,
         CreatePendingDocumentInput,
@@ -57,7 +58,7 @@ with workflow.unsafe.imports_passed_through():
         UpdateStatsInput,
         WorkflowResult,
     )
-    from src.temporal.task_queues import asr_task_queue
+    from src.temporal.task_queues import asr_task_queue, ocr_task_queue
     from src.temporal.weaviate_store_budget import (
         weaviate_store_heartbeat_timeout,
         weaviate_store_timeout,
@@ -86,6 +87,15 @@ def _is_audio_content_type(content_type: str, filename: str = "") -> bool:
         return True
     spec = get_spec_for_upload(content_type, filename) if filename else None
     return spec is not None and spec.extractor == "audio_asr"
+
+
+def _is_ocr_image(content_type: str, filename: str = "") -> bool:
+    """True for uploads that extract_text sends to image OCR (#446).
+
+    Uses the same lookup as extract_text, so routing and extraction agree.
+    """
+    spec = get_spec_for_upload(content_type, filename)
+    return spec is not None and spec.extractor == "image_ocr"
 
 
 def _extract_timeout_for_content_type(content_type: str, filename: str = "") -> timedelta:
@@ -118,6 +128,8 @@ _ASR_TASK_QUEUE_PATCH_ID = "asr-task-queue-429"
 
 # #370: a dead-letter replay checks its job before it touches the document.
 _REPLAY_CHECK_PATCH_ID = "dead-letter-replay-check-370"
+# #446: same, for image extract_text on the OCR task queue.
+_OCR_TASK_QUEUE_PATCH_ID = "ocr-task-queue-446"
 
 # #429: extract_text heartbeats every ~15s while audio is queued or
 # transcribing; a worker that dies mid-transcription is noticed after this
@@ -380,7 +392,7 @@ class DocumentIngestionWorkflow:
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(
-                    maximum_attempts=3,
+                    maximum_attempts=PUBLISH_COMPLETION_MAX_ATTEMPTS,
                     initial_interval=timedelta(seconds=1),
                     maximum_interval=timedelta(seconds=10),
                     backoff_coefficient=2.0,
@@ -547,9 +559,9 @@ class DocumentIngestionWorkflow:
             self._current_step = "extracting_text"
 
             # #429: audio goes to the dedicated ASR task queue (see
-            # src/temporal/task_queues.py) with a heartbeat_timeout. Only
-            # audio consults the patch marker, so non-audio histories are
-            # unchanged.
+            # src/temporal/task_queues.py) with a heartbeat_timeout. #446:
+            # images go to the OCR one. Each patch marker is consulted only
+            # for its own file type, so other histories are unchanged.
             # None = Temporal's default (the workflow's own task queue, no
             # heartbeat timeout), i.e. exactly the pre-#429 options.
             extract_task_queue: str | None = None
@@ -559,6 +571,10 @@ class DocumentIngestionWorkflow:
             ) and workflow.patched(_ASR_TASK_QUEUE_PATCH_ID):
                 extract_task_queue = asr_task_queue(workflow.info().task_queue)
                 extract_heartbeat_timeout = _AUDIO_EXTRACT_HEARTBEAT_TIMEOUT
+            elif _is_ocr_image(input.content_type, input.original_filename) and workflow.patched(
+                _OCR_TASK_QUEUE_PATCH_ID
+            ):
+                extract_task_queue = ocr_task_queue(workflow.info().task_queue)
 
             extract_output = await workflow.execute_activity(
                 extract_text,

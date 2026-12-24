@@ -28,6 +28,7 @@ from src.temporal.activities import chunk as chunk_mod
 from src.temporal.activities.chunk import (
     _chunk_by_rows,
     _chunk_by_sections,
+    _chunk_by_sentences,
     _chunk_prose,
     _chunk_text_inner,
     _detect_header_block,
@@ -593,6 +594,57 @@ class TestHeaderBlockOverlapInteraction:
             assert (
                 not missing
             ), f"{n} recipients: {len(missing)}/{len(chunks)} chunks missing Subject:"
+
+    def test_long_header_lines_are_fully_searchable(self):
+        """#448: text past the 200-char cut must be in some chunk, exactly at its offsets."""
+        subject = "Subject: " + "status update " * 20 + "ref TICKET-98765"
+        recipients = ", ".join(f"recipient{i}@example.com" for i in range(60))
+        text = f"From: a@example.com\nTo: {recipients}\n{subject}\n\nShort body. " + "More. " * 200
+        chunks = _chunk_prose(text, "doc", 787, 200)
+
+        everything = "\n".join(c.content for c in chunks)
+        assert "TICKET-98765" in everything
+        assert all(f"recipient{i}@example.com" in everything for i in range(60))
+        assert [c.chunk_index for c in chunks] == list(range(len(chunks)))
+        assert all(len(c.content) <= 787 for c in chunks)
+        ticket = next(c for c in chunks if "TICKET-98765" in c.content)
+        assert "TICKET-98765" in text[ticket.start_char : ticket.end_char]
+
+    @pytest.mark.parametrize("start", range(1985, 2003))
+    def test_word_at_the_scan_limit_stays_whole(self, start):
+        subject = "Subject: " + "status update " * 200
+        text = f"From: a@example.com\n{subject}"[: start - 1]
+        text += f" TICKET98765 end of subject\n\nShort body. {'More. ' * 200}"
+        assert text.index("TICKET98765") == start
+        chunks = _chunk_prose(text, "doc", 787, 0)
+        assert any("TICKET98765" in c.content for c in chunks)
+        _assert_no_content_dropped(text, chunks)
+
+    def test_long_header_line_is_indexed_once(self):
+        subject = "Subject: " + " ".join(f"Item{i:03d} is late." for i in range(80))
+        text = f"From: a@example.com\n{subject}\n\nShort body. {'More. ' * 200}"
+        chunks = _chunk_prose(text, "doc", 787, 200)
+        header_copy = chunks[0].content.split("\n\n", 1)[0]
+        for i in range(80):
+            if f"Item{i:03d}" not in header_copy:
+                assert sum(f"Item{i:03d}" in c.content for c in chunks) == 1
+
+    def test_header_without_a_body_is_indexed_once(self):
+        subject = "Subject: " + " ".join(f"Item{i:03d} is late." for i in range(150))
+        text = f"From: a@example.com\n{subject}\n\n"
+        chunks = _chunk_prose(text, "doc", 787, 200)
+        assert len(chunks) > 1
+        assert all(sum(f"Item{i:03d}" in c.content for c in chunks) == 1 for i in range(150))
+
+    def test_short_headers_add_no_chunk(self):
+        text = _eml_shaped_text()
+        chunks = _chunk_prose(text, "doc", max_size=120, overlap=20)
+        header, end = _detect_header_block(text)
+        budget = 120 - len(header) - 2
+        body_only = _chunk_by_sentences(text[end:], "doc", budget, min(20, budget // 2))
+        assert len(chunks) == len(body_only)
+        assert all("...[+" not in c.content for c in chunks)
+        assert "From:" not in chunks[1].content.split("\n\n", 1)[1]
 
     def test_overlap_never_exceeds_half_the_effective_budget(self):
         # Direct check on the clamp itself, independent of chunk-count

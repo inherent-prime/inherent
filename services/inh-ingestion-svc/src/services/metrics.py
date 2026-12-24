@@ -95,6 +95,13 @@ WORKFLOW_START_LATENCY = Histogram(
     buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
 )
 
+# Completion events (core.document.processed.v1) given up on after the last
+# attempt. Downstream services never hear about these documents (#447).
+COMPLETION_PUBLISH_EXHAUSTED_TOTAL = Counter(
+    "ingestion_completion_publish_exhausted_total",
+    "Completion events dropped because every publish attempt failed",
+)
+
 # Number of pending (delivered-but-unACKed) messages on an MQ stream/group.
 # A persistently growing value indicates the consumer is falling behind
 # (backpressure building up). Set best-effort via XPENDING.

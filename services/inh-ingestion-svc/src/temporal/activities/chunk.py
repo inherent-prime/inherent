@@ -1067,7 +1067,10 @@ def _detect_header_block(text: str) -> tuple[str, int]:
     `_chunk_prose` below is a complete no-op for them, byte-for-byte
     identical to the pre-#129 sentence chunker.
     """
-    window = text[:_MAX_HEADER_BLOCK_SCAN_CHARS]
+    # Finish the line the scan limit falls in: cutting it there would split a
+    # word between the header and the body (#448).
+    line_end = text.find("\n", _MAX_HEADER_BLOCK_SCAN_CHARS - 1)
+    window = text if line_end == -1 else text[: line_end + 1]
     matched: list[str] = []
     cursor = 0
     for raw in window.splitlines(keepends=True):
@@ -1109,6 +1112,18 @@ def _bound_header_block(header_block: str) -> str:
         else:
             bounded.append(line)
     return "\n".join(bounded)
+
+
+def _cut_header_lines(text: str, header_block: str) -> list[tuple[int, str]]:
+    """``(offset in text, line)`` for each header line `_bound_header_block` cuts."""
+    cut = []
+    cursor = 0
+    for line in header_block.split("\n"):
+        cursor = text.index(line, cursor)
+        if len(line) > _MAX_HEADER_LINE_CHARS:
+            cut.append((cursor, line))
+        cursor += len(line)
+    return cut
 
 
 def _chunk_prose(
@@ -1155,11 +1170,14 @@ def _chunk_prose(
     if not header_block:
         return _chunk_by_sentences(text, document_id, max_size, overlap)
 
+    full_header_block = header_block
     header_block = _bound_header_block(header_block)
     reserved = len(header_block) + 2  # +2 for the "\n\n" separator
     # Header-only documents and headers leaving a sliver of budget for the body
     # (one chunk per few characters) use plain sentence chunking over the full text (#227).
-    if not text[header_end:].strip() or max_size - reserved < max_size // 8:
+    if not text[header_end:].strip():
+        return _chunk_by_sentences(text, document_id, max_size, 0)  # no body to overlap (#448)
+    if max_size - reserved < max_size // 8:
         return _chunk_by_sentences(text, document_id, max_size, overlap)
     # If the header alone would consume the whole budget (a pathological
     # tiny max_size, or a very long multi-line header), fall back to plain
@@ -1172,12 +1190,20 @@ def _chunk_prose(
     # Chunk only the BODY: the header is re-injected below, and leaving it in
     # the sentence stream would let the oversize splitter (#227) cut the
     # header itself. Offsets are shifted back to full-text positions.
-    chunks = _chunk_by_sentences(
-        text[header_end:], document_id, effective_max_size, effective_overlap
-    )
+    body = (header_end, text[header_end:])
+    # The copy in each chunk cuts long lines (a long Subject, a big To: list).
+    # Index those lines in full once, ahead of the body, so all of the header
+    # is searchable (#448). Overlap is for running text, so only the body has it.
+    parts = [(*line, 0) for line in _cut_header_lines(text, full_header_block)]
+    parts.append((*body, effective_overlap))
+    chunks: list[ChunkData] = []
+    for offset, part, part_overlap in parts:
+        for c in _chunk_by_sentences(part, document_id, effective_max_size, part_overlap):
+            c.start_char += offset
+            c.end_char += offset
+            chunks.append(c)
     for n, c in enumerate(chunks):
-        c.start_char += header_end
-        c.end_char += header_end
+        c.chunk_index = n
         c.content = f"{header_block}\n\n{c.content}".strip()
         if n == 0:
             c.start_char = 0  # first chunk spans the header it now carries

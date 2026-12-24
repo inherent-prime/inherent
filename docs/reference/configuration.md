@@ -181,7 +181,7 @@ only.
 | `OCR_PAGE_TIMEOUT_SECONDS` | `60` | Tesseract time limit per page. A multi-page TIFF keeps its other pages and marks the slow one `[page N skipped: OCR timed out after Ns]`; a single image that times out fails the document (`ImageOcrTimeout`) | no |
 | `OCR_DOCUMENT_TIMEOUT_SECONDS` | `240` | Total OCR time per document. Remaining TIFF pages are dropped with a `[truncated: OCR time budget ...]` notice. Keep it below the 5-minute `extract_text` activity timeout | no |
 | `OCR_MAX_IMAGE_PIXELS` | `50000000` | Largest image or page (width × height) decoded for OCR, checked from the header before decoding. Larger single images fail (`ImageTooLarge`); larger TIFF pages are skipped and marked | no |
-| `OCR_MAX_CONCURRENCY` | `2` | Pages decoded and OCR'd at once per worker process, across all documents | no |
+| `OCR_MAX_CONCURRENCY` | `2` | Images OCR'd at once per worker process. Further images wait on the Temporal task queue `<TEMPORAL_TASK_QUEUE>-ocr`; the wait does not count against any timeout (#446) | no |
 
 A document left with no text because pages timed out or were too large is
 marked `failed`, never indexed as a placeholder (#428).
@@ -364,7 +364,7 @@ docstring (`src/temporal/activities/redact.py`) for the full reasoning.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `TEMPORAL_ENABLED` | `false` | Enable Temporal orchestration |
-| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring. The worker also polls `<TEMPORAL_TASK_QUEUE>-asr` for audio transcription (#429) |
+| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring. The worker also polls `<TEMPORAL_TASK_QUEUE>-asr` for audio transcription (#429) and `<TEMPORAL_TASK_QUEUE>-ocr` for image OCR (#446) |
 | `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` / `TEMPORAL_MAX_CONCURRENT_WORKFLOW_TASKS` | `10` / `10` | Concurrency caps |
 | `TEMPORAL_AUDIT_NAMESPACE` / `TEMPORAL_AUDIT_TASK_QUEUE` | `audit` / `audit-writer-queue` | Audit workflow wiring |
 | `TENANT_IDLE_DAYS` | `30` | Inactivity days before a Weaviate tenant is deactivatable |
