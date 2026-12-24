@@ -79,6 +79,14 @@ def test_stale_lock_fails(tmp_path: Path) -> None:
     assert "services/inh-cli/uv.lock has inherent 1.1.0" in problems[0]
 
 
+def test_lock_without_the_projects_own_entry_fails(tmp_path: Path) -> None:
+    root = _tree(tmp_path)
+    (root / "services/inh-cli/uv.lock").write_text(
+        'version = 1\n[[package]]\nname = "other"\nversion = "1.0"\n'
+    )
+    assert check_release.check_versions(root) == ["services/inh-cli/uv.lock has no inherent entry"]
+
+
 def test_contracts_keep_their_own_version(tmp_path: Path) -> None:
     assert check_release.check_versions(_tree(tmp_path, inh_contracts="7.0.0"), "v1.2.0") == []
 

@@ -7,10 +7,11 @@
     running                   Against a booted stack: both services report the
                               package version of this checkout.
     published [--tag vX.Y.Z]  After publishing: tag, CHANGELOG section, GitHub
-                              Release, both images and the Upgrade list of new
-                              migrations exist and agree. Without --tag, checks
+                              Release, both images (built from the tagged commit)
+                              and the Upgrade list of new migrations exist and
+                              agree. Without --tag, checks
                               the newest CHANGELOG release. Needs full git
-                              history with tags, `gh` and `docker`. Read-only.
+                              history with tags, `gh` and `docker buildx`. Read-only.
 
 Used by .github/workflows/publish.yml and release-consistency.yml, by
 tests/test_package_versions.py and tests/test_release_consistency.py, and by
@@ -72,6 +73,8 @@ def check_versions(root: Path, tag: str | None = None) -> list[str]:
     current = {p["name"]: p["version"] for p in projects.values()}
     for pkg in PACKAGES:
         lock = tomllib.loads((root / "services" / pkg / "uv.lock").read_text())
+        if projects[pkg]["name"] not in {entry["name"] for entry in lock["package"]}:
+            problems.append(f"services/{pkg}/uv.lock has no {projects[pkg]['name']} entry")
         for entry in lock["package"]:
             want = current.get(entry["name"])
             if want and entry.get("version") != want:
@@ -149,6 +152,49 @@ def migrations_in_upgrade(body: str) -> set[int]:
     return found
 
 
+def previous_published(root: Path, repo: str, version: str) -> tuple[str | None, str]:
+    """The newest final version below `version` with a published Release, or why not.
+
+    Not simply the previous tag: a tag whose release failed never reached users,
+    so its migrations are still new to them in the next release.
+    """
+    fields = "tagName,isDraft,isPrerelease"
+    ok, out = run(root, "gh", "release", "list", "--repo", repo, "--limit", "200", "--json", fields)
+    if not ok:
+        return None, out
+    published = [
+        m.group(1)
+        for r in json.loads(out)
+        if not (r["isDraft"] or r["isPrerelease"])
+        and (m := TAG_RE.fullmatch(r["tagName"]))
+        and not m.group(2)
+        and _version_key(m.group(1)) < _version_key(version)
+    ]
+    if not published:
+        return None, "no earlier published release"
+    return max(published, key=_version_key), ""
+
+
+def check_image(root: Path, ref: str, commit: str) -> str | None:
+    """Return a problem unless every platform of `ref` was built from `commit`."""
+    ok, out = run(
+        root, "docker", "buildx", "imagetools", "inspect", ref, "--format", "{{json .Image}}"
+    )
+    if not ok:
+        return f"image {ref} does not resolve: {out}"
+    image = json.loads(out)
+    # One config per platform; a single-platform image is the bare config.
+    platforms = {"image": image} if "config" in image else image
+    label = "org.opencontainers.image.revision"
+    built = {
+        name: ((config.get("config") or {}).get("Labels") or {}).get(label)
+        for name, config in platforms.items()
+    }
+    if not built or (commit and set(built.values()) != {commit}):
+        return f"image {ref} was built from {built}, the tag is at {commit}"
+    return None
+
+
 def check_published(root: Path, tag: str | None, repo: str, allow_draft: bool = False) -> list[str]:
     """Return everything that keeps `tag` from being a complete, consistent release."""
     problems: list[str] = []
@@ -172,21 +218,25 @@ def check_published(root: Path, tag: str | None, repo: str, allow_draft: bool = 
     print(f"checking release {tag} in {repo}")
 
     new_migrations: list[str] = []
+    commit = ""  # stays empty only when the tag is missing, already a problem
     if version not in finals:
         problems.append(f"tag {tag} does not exist, but the release claims it")
     else:
         ok, changelog = run(root, "git", "show", f"refs/tags/{tag}:CHANGELOG.md")
         if not ok or version not in HEADING_RE.findall(changelog):
             problems.append(f"CHANGELOG.md at {tag} has no [{version}] section")
-        earlier = [v for v in finals if _version_key(v) < _version_key(version)]
-        ok, diff = (
-            run(
+        ok, out = run(root, "git", "rev-parse", f"refs/tags/{tag}^{{commit}}")
+        if ok:
+            commit = out.strip()
+        else:
+            problems.append(f"cannot resolve the commit of {tag}: {out}")
+        previous, diff = previous_published(root, repo, version)
+        ok = previous is not None
+        if ok:
+            ok, diff = run(
                 root, "git", "diff", "--name-only", "--no-renames", "--diff-filter=A",
-                f"refs/tags/v{earlier[-1]}", f"refs/tags/{tag}", "--", "*/migrations/*.sql",
-            )
-            if earlier
-            else (False, "no earlier vX.Y.Z tag; the check needs full history with tags")
-        )  # fmt: skip
+                f"refs/tags/v{previous}", f"refs/tags/{tag}", "--", "*/migrations/*.sql",
+            )  # fmt: skip
         if ok:
             new_migrations = [Path(line).name for line in diff.splitlines()]
         else:
@@ -213,9 +263,8 @@ def check_published(root: Path, tag: str | None, repo: str, allow_draft: bool = 
 
     for image in IMAGES:
         ref = f"ghcr.io/{repo.split('/')[0].lower()}/{image}:{version}"
-        ok, out = run(root, "docker", "manifest", "inspect", ref)
-        if not ok:
-            problems.append(f"image {ref} does not resolve: {out}")
+        if problem := check_image(root, ref, commit):
+            problems.append(problem)
     return problems
 
 

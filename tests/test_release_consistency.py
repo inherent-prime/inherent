@@ -56,21 +56,31 @@ def _check(
     *,
     release: dict | None = None,
     missing_image: str = "",
+    stale_arm64: bool = False,
+    published: tuple[str, ...] = ("v1.1.0", "v1.0.0"),
     allow_draft: bool = False,
 ) -> list[str]:
     real_run = check_release.run
     answer = {"isDraft": False, "isPrerelease": False, "body": GOOD_BODY, **(release or {})}
 
+    def image(commit: str) -> dict:
+        return {"config": {"Labels": {"org.opencontainers.image.revision": commit}}}
+
     def fake_run(cwd: Path, *command: str) -> tuple[bool, str]:
+        if command[:3] == ("gh", "release", "list"):
+            rows = [{"tagName": t, "isDraft": False, "isPrerelease": "-" in t} for t in published]
+            return True, json.dumps(rows)
         if command[0] == "gh":
             return (False, "release not found") if release == {} else (True, json.dumps(answer))
         if command[0] == "docker":
-            ref = command[-1]
-            return (
-                (False, "manifest unknown")
-                if missing_image and missing_image in ref
-                else (True, "")
-            )
+            ref = command[4]
+            if missing_image and missing_image in ref:
+                return False, "manifest unknown"
+            commit = real_run(root, "git", "rev-parse", f"v{ref.split(':')[1]}^{{commit}}")[
+                1
+            ].strip()
+            arm64 = image("0" * 40 if stale_arm64 else commit)
+            return True, json.dumps({"linux/amd64": image(commit), "linux/arm64": arm64})
         return real_run(cwd, *command)
 
     monkeypatch.setattr(check_release, "run", fake_run)
@@ -121,8 +131,26 @@ def test_unlisted_migration_fails(monkeypatch, repo: Path) -> None:
     assert len(problems) == 1 and "002_change.sql" in problems[0]
 
 
+def test_migrations_of_a_failed_release_must_still_be_listed(monkeypatch, repo: Path) -> None:
+    # v1.1.0 added 002 but was never published; users go from 1.0.0 to 1.1.1.
+    (repo / "CHANGELOG.md").write_text("## [1.1.1] — 2026-02-01\n")
+    _git(repo, "commit", "-qam", "1.1.1")
+    _git(repo, "tag", "v1.1.1")
+    empty = {"body": "### Upgrade\n- Nothing\n"}
+    problems = _check(monkeypatch, repo, "v1.1.1", release=empty, published=("v1.0.0",))
+    assert len(problems) == 1 and "002_change.sql" in problems[0]
+    # Had v1.1.0 been published, 002 would already be behind its users.
+    both = ("v1.1.0", "v1.0.0")
+    assert _check(monkeypatch, repo, "v1.1.1", release=empty, published=both) == []
+
+
+def test_image_built_from_another_commit_fails(monkeypatch, repo: Path) -> None:
+    problems = _check(monkeypatch, repo, stale_arm64=True)
+    assert len(problems) == 2 and all("linux/arm64': '0000" in p for p in problems)
+
+
 def test_first_tag_cannot_prove_its_migrations(monkeypatch, repo: Path) -> None:
-    # Also what a checkout without history looks like: fail, don't assume none.
+    # Nothing published before it: fail, don't assume there are none.
     assert "no earlier" in _check(monkeypatch, repo, "v1.0.0")[0]
 
 
