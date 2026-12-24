@@ -194,9 +194,10 @@ require-stack:
 
 # The ingestion tests delete rows, so full runs get their own database next to
 # the `make dev` one, never knowledge_base itself. Only the server is
-# configurable; an exported TEST_DATABASE_URL is ignored on purpose (#375).
+# configurable; TEST_DATABASE_URL from the shell or the make command line is
+# ignored on purpose (#375).
 TEST_DB_SERVER       ?= postgresql://postgres:postgres@localhost:15432
-test-db release-check: export TEST_DATABASE_URL = $(TEST_DB_SERVER)/inherent_test
+test-db release-check: override export TEST_DATABASE_URL = $(TEST_DB_SERVER)/inherent_test
 
 ## test-db: Recreate the throwaway test database, with all migrations applied.
 ##          Uses the Compose PostgreSQL; override with TEST_DB_SERVER.
@@ -242,8 +243,13 @@ test-retrieval-eval: require-stack
 # Target-specific, so the values also reach `check` and `test` below. The
 # public-api tests connect to DATABASE_URL: pin it to the same test database so
 # a value from the caller's shell can never point them somewhere else.
-release-check: export DATABASE_URL = $(TEST_DATABASE_URL)
+release-check: override export DATABASE_URL = $(TEST_DATABASE_URL)
 release-check: export SUITE_MAX_SKIP_PCT = 5
+# The tests wait for the database, also under `make -j`, and are not run when it
+# could not be prepared, also under `make -k`.
+ifneq ($(filter release-check,$(MAKECMDGOALS)),)
+test: | test-db
+endif
 release-check: test-db check
 	@echo "==> public-api contract suite"
 	@$(RUN_SUITE) $(PUBLIC_API_DIR) public-api-contract 375 uv run pytest -m contract

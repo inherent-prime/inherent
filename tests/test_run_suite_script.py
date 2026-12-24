@@ -118,3 +118,52 @@ def test_release_check_stops_when_the_database_check_fails(tmp_path: Path) -> No
     assert "needs PostgreSQL" in proc.stderr
     database = "postgresql://test-server/inherent_test"
     assert calls.read_text().splitlines() == [f"run python - {database} {database}"]
+
+
+@pytest.mark.parametrize("flags", [["-k"], ["-j8"], ["-k", "-j8"]])
+def test_release_check_never_tests_another_database(tmp_path: Path, flags: list[str]) -> None:
+    # Everything fails except lint tools: with -k or -j make goes on after the
+    # failed database step, and command-line variables beat plain assignments.
+    calls = tmp_path / "calls"
+    for tool in ("uv", "uvx"):
+        stub = tmp_path / tool
+        stub.write_text(
+            f'#!/usr/bin/env bash\necho "$* $TEST_DATABASE_URL $DATABASE_URL" >> {calls}\n'
+            '[ "$2" != python ] || { sleep 0.5; exit 1; }\n'
+        )
+        stub.chmod(0o755)
+    other = "postgresql://test-server/knowledge_base"
+    proc = subprocess.run(
+        ["make", *flags, "release-check", f"TEST_DATABASE_URL={other}", f"DATABASE_URL={other}"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "MAKEFLAGS": "",
+            "TEST_DB_SERVER": "postgresql://test-server",
+        },
+    )
+    assert proc.returncode != 0
+    ran = calls.read_text()
+    assert "run python - postgresql://test-server/inherent_test" in ran
+    assert "knowledge_base" not in ran
+    assert "pytest" not in ran
+
+
+def test_prepare_test_db_ignores_an_exported_migrations_dir(tmp_path: Path) -> None:
+    uv = tmp_path / "uv"
+    uv.write_text('#!/usr/bin/env bash\necho "dir=[$MIGRATIONS_DIR]"\n')
+    uv.chmod(0o755)
+    proc = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts/dev/prepare-test-db.sh")],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "MIGRATIONS_DIR": "/old",
+        },
+    )
+    assert proc.stdout.strip() == "dir=[]"

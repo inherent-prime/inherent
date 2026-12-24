@@ -16,6 +16,9 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
+# An exported MIGRATIONS_DIR could name an outdated or partial set.
+unset MIGRATIONS_DIR
+
 # Prints the reason on stderr; never the URL, which carries a password.
 if ( cd "$REPO_ROOT/services/inh-ingestion-svc" && uv run python - <<'PY'
 import logging
