@@ -563,6 +563,7 @@ class DatabaseService:
         metadata: dict | None = None,
         uploaded_by: str | None = None,
         chunking_strategy: str | None = None,
+        keep_metadata: bool = False,
     ) -> None:
         """Persist (or reset) a 'pending' row in processed_documents.
 
@@ -587,6 +588,11 @@ class DatabaseService:
         ``chunking_strategy`` is the per-document override (#198), stored so
         refresh can replay it. It is overwritten (not COALESCEd): callers pass
         the stored value on refresh and the new request's value on re-upload.
+
+        ``keep_metadata`` is for refresh, which re-reads the same stored file:
+        the row keeps its metadata, and ingestion then replaces only the keys
+        it extracts again (#191). A re-upload is a new file, so by default the
+        old metadata is replaced.
         """
         import json
 
@@ -627,7 +633,9 @@ class DatabaseService:
                         status = 'pending',
                         error_message = NULL,
                         chunk_count = 0,
-                        metadata = EXCLUDED.metadata,
+                        metadata = CASE WHEN CAST(:keep_metadata AS BOOLEAN)
+                            THEN processed_documents.metadata
+                            ELSE EXCLUDED.metadata END,
                         chunking_strategy = EXCLUDED.chunking_strategy,
                         updated_at = NOW()
                     """
@@ -648,6 +656,7 @@ class DatabaseService:
                     "storage_url": storage_url,
                     "content_hash": content_hash,
                     "metadata": json.dumps(metadata) if metadata is not None else None,
+                    "keep_metadata": keep_metadata,
                 },
             )
             await session.commit()

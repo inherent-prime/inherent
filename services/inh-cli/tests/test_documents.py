@@ -206,6 +206,28 @@ def test_upload_explicitly_unsupported_doc(api_env, inherent_home, runner, monke
     assert seen == []
 
 
+def test_upload_junk_file_refused_before_sending(
+    api_env, inherent_home, runner, monkeypatch
+) -> None:
+    """#162: one junk file stops the batch before anything is sent."""
+    good = inherent_home / "report.md"
+    junk = inherent_home / "~$report.docx"
+    good.write_text("hello")
+    junk.write_bytes(b"lock")
+    seen = []
+    monkeypatch.setattr(
+        client_mod,
+        "_transport",
+        httpx.MockTransport(
+            lambda req: seen.append(req) or httpx.Response(201, json={}, request=req)
+        ),
+    )
+    result = runner.invoke(app, ["docs", "upload", str(good), str(junk)])
+    assert result.exit_code == 1
+    assert "not a document" in result.output
+    assert seen == []
+
+
 def test_docs_show_json(api_env, inherent_home, runner, monkeypatch) -> None:
     payload = {"id": "doc_1", "status": "processed"}
 

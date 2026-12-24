@@ -51,6 +51,7 @@ the build if this table and the registry ever disagree.
 | mp3 | `.mp3` | `audio/mpeg`, `audio/mp3` | rest | prose | `asr` |
 | wav | `.wav` | `audio/wav`, `audio/x-wav` | rest | prose | `asr` |
 | m4a | `.m4a` | `audio/mp4`, `audio/x-m4a` | rest | prose | `asr` |
+| ipynb | `.ipynb` | `application/x-ipynb+json` | rest + mcp | structured | — |
 
 <!-- END GENERATED FILE TYPES TABLE -->
 
@@ -130,6 +131,44 @@ motivating case, but neither change is contract-specific: any DOCX using
 built-in heading styles, automatic numbering, or tables, and any PDF with
 numbered or lettered lines, benefits the same way.
 
+## Email attachments (#191)
+
+`.eml` attachments are not extracted. The indexed text ends with their count
+(`[2 attachment(s) not extracted]`); the names are in the document's
+`metadata`, returned by `GET /v1/documents/{id}` and MCP `get_document`:
+
+```json
+{"attachments": {"count": 2, "names": ["invoice.pdf", "notes.txt"]}}
+```
+
+The sender chooses these names, so treat them as untrusted text. At most 100
+names of 255 characters are kept; `count` is the full number. Attachments are
+counted at any nesting depth; a forwarded email counts as one, and images shown
+inside an HTML body are not counted.
+
+An `.eml` declared `text/plain` is still read as an email on REST. MCP refuses
+`.eml` files, because it can only carry text. An email saved under another
+extension, or declared as another text type, is indexed as given, attachment
+names included.
+
+## Jupyter notebooks (#123)
+
+`.ipynb` files (nbformat 4, and the older nbformat 2/3 `worksheets` layout)
+are read cell by cell. Each cell becomes its own section, so two cells never
+share a chunk, unless the upload sets `chunking_strategy`, which ignores cells.
+
+| Kept | Dropped |
+| --- | --- |
+| Markdown and raw cells, as written | Images, HTML, widgets and other rich output |
+| Code cells, fenced with the notebook's language | Error tracebacks (the error name and message stay) |
+| Printed output and `text/plain` results, up to 2,000 characters each | Base64 data anywhere: `data:` URIs, unbroken runs of 200+ characters, or three or more lines wrapped at 64/76 columns, replaced with `[base64 data removed]`. A short last line that could be ordinary text is kept |
+
+An `.ipynb` uploaded as `application/json` is still treated as a notebook on
+REST and MCP, and stored as `application/x-ipynb+json`. Any other declared type,
+such as `text/plain`, is honored as given and indexes the raw JSON. A file that
+is not a valid notebook, or has no text in any cell, ends as `status=failed`
+with the reason, without retries.
+
 ## Validation at upload
 
 An upload carries three independent signals: the declared `Content-Type`,
@@ -165,8 +204,17 @@ before anything is stored:
 Between the two checks, any pairwise disagreement among {declared type,
 filename, bytes} is caught by at least one of them.
 
+**Junk file names (#162).** Files an operating system or Office creates on its
+own are refused by name on REST (`400`), MCP and the CLI, with the same reason:
+`.DS_Store`, `Thumbs.db`, `desktop.ini` (any letter case), and names starting
+with `._` (macOS metadata) or `~$` (Office lock files). Nothing is stored. The
+list is fixed; there are no per-workspace rules.
+
 **Stored `content_type` label (#211).** A validated upload's `content_type`
-is normally stored exactly as the client declared it. The one exception is a
+is normally stored exactly as the client declared it. Exceptions are an
+`.ipynb` file declared `application/json` (see
+[Jupyter notebooks](#jupyter-notebooks-123)), an `.eml` file declared
+`text/plain` (see [Email attachments](#email-attachments-191)), and a
 GENERIC or absent declared type (`application/octet-stream`, or no header at
 all) that only validated because the filename extension resolved it via the
 fallback above: that carries no real information from the client, so the

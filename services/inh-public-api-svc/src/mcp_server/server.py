@@ -113,7 +113,9 @@ from inh_contracts.events import CHUNKING_STRATEGIES
 from inh_contracts.file_types import (
     explicitly_unsupported_message_for_extension,
     explicitly_unsupported_message_for_mime,
+    get_narrower_spec,
     get_spec_for_extension,
+    junk_file_message,
     legacy_format_hint_for_mime,
     mcp_mime_types,
     mime_type_for_extension,
@@ -1115,6 +1117,7 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         storage_bucket=fields.get("storage_bucket"),
         storage_url=fields.get("storage_url"),
         chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
+        keep_metadata=True,
     )
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1605,13 +1608,26 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
     # outcome both issues forbid. Sourced from the SAME
     # inh_contracts.EXPLICITLY_UNSUPPORTED table REST's intake_document
     # reads, so the two surfaces cannot drift on which formats this covers.
+    # Junk names (#162) go first, as in intake_document, so both surfaces give
+    # the same reason whatever content_type was declared.
     rejection_message = (
-        declared_content_type and explicitly_unsupported_message_for_mime(declared_content_type)
-    ) or explicitly_unsupported_message_for_extension(filename)
+        junk_file_message(filename)
+        or (
+            declared_content_type and explicitly_unsupported_message_for_mime(declared_content_type)
+        )
+        or explicitly_unsupported_message_for_extension(filename)
+    )
     if rejection_message is not None:
         return [TextContent(type="text", text=f"Error: {rejection_message}")]
 
     content_type = declared_content_type or _default_upload_content_type(filename)
+    # A notebook declared as plain JSON is still a notebook (#123), and an email
+    # declared as plain text is still an email, which only REST accepts (#191).
+    # Same rule REST applies in resolve_upload_spec; applied here so the check
+    # below judges the real type.
+    narrower_spec = get_narrower_spec(content_type, filename)
+    if narrower_spec is not None:
+        content_type = narrower_spec.mime_types[0]
 
     if content_type not in SUPPORTED_TEXT_MIME_TYPES:
         message = (
@@ -2405,7 +2421,9 @@ _TOOLS: dict[str, ToolDef] = {
                     "would turn every filename-based derivation into the same fixed "
                     "value regardless of the real extension. A value YOU declare "
                     "explicitly is always honored as-is and never re-derived from "
-                    "the filename.",
+                    "the filename, except application/json for an .ipynb file, "
+                    "which is stored as a notebook, and text/plain for an .eml "
+                    "file, which is refused (email is REST-only).",
                 },
                 "workspace_id": {
                     "type": "string",

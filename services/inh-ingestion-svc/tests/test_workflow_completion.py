@@ -279,6 +279,24 @@ class TestWeaviateStoreBudgetWiring:
         assert wv_kwargs["heartbeat_timeout"] < wv_kwargs["start_to_close_timeout"]
 
 
+class TestExtractionMetadataWiring:
+    """#191: what the extractor recorded about the file reaches the store step."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("metadata", [{"attachments": {"count": 1, "names": ["a"]}}, None])
+    async def test_extract_metadata_is_passed_to_store(self, metadata):
+        from src.temporal.workflows import document_ingestion
+
+        outputs = dict(HAPPY_OUTPUTS)
+        outputs["extract_text"] = ExtractTextOutput(text_length=100, metadata=metadata)
+        fake = FakeWorkflowModule(outputs)
+        with patch.object(document_ingestion, "workflow", fake):
+            result = await document_ingestion.DocumentIngestionWorkflow().run(make_workflow_input())
+
+        assert result.success is True
+        assert fake.calls_for("store_in_postgresql")[0].metadata == metadata
+
+
 class TestWorkflowPublishesCompletion:
     @pytest.mark.asyncio
     async def test_success_publishes_exactly_one_processed_event(self):

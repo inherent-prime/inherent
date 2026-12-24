@@ -362,6 +362,7 @@ async def refresh_document(
             storage_bucket=fields.get("storage_bucket"),
             storage_url=fields.get("storage_url"),
             chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
+            keep_metadata=True,
         )
     except Exception as exc:
         logger.error(
