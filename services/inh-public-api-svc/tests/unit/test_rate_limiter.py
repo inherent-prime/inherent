@@ -121,6 +121,34 @@ class TestInMemoryBackend:
 
         assert info1.remaining == info2.remaining
 
+    @pytest.mark.asyncio
+    async def test_waiting_as_told_is_enough(self, backend, monkeypatch):
+        """Under steady use the reset time went into the past: Retry-After was 0."""
+        clock = 1_000_000.0
+        monkeypatch.setattr("src.core.rate_limiter.time.time", lambda: clock)
+
+        async def hit():
+            return await backend.check_and_consume("k", limit=2, window_seconds=10)
+
+        for at in (0, 0, 5, 10):
+            clock = 1_000_000.0 + at
+            assert (await hit()).allowed
+        clock += 0.1
+
+        blocked = await hit()
+        assert not blocked.allowed
+        assert blocked.info.reset_in_seconds == 5
+        assert (await backend.get_info("k", 2, 10)).reset_in_seconds == 5
+
+        clock += blocked.info.reset_in_seconds
+        assert (await hit()).allowed
+
+    @pytest.mark.asyncio
+    async def test_limit_zero_blocks(self, backend: InMemoryBackend):
+        result = await backend.check_and_consume("k", limit=0, window_seconds=10)
+        assert not result.allowed
+        assert result.info.reset_in_seconds == 10
+
 
 class TestTokenBucketRateLimiter:
     """Tests for TokenBucketRateLimiter."""
@@ -166,9 +194,9 @@ class _FakeAsyncRedis:
         self.counters: dict[str, int] = {}
         self.ttls: dict[str, int] = {}
 
-    async def incr(self, key: str) -> int:
-        self.counters[key] = self.counters.get(key, 0) + 1
-        return self.counters[key]
+    def pipeline(self, transaction: bool):
+        assert transaction
+        return _FakePipeline(self)
 
     async def pttl(self, key: str) -> int:
         return self.ttls[key] * 1000 if key in self.ttls else -1
@@ -180,6 +208,37 @@ class _FakeAsyncRedis:
     async def get(self, key: str):
         val = self.counters.get(key)
         return None if val is None else str(val)
+
+
+class _FakePipeline:
+    """Applies its queued commands together, like MULTI/EXEC."""
+
+    def __init__(self, fake: _FakeAsyncRedis) -> None:
+        self._fake = fake
+        self._results: list = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        pass
+
+    def set(self, key: str, value: int, *, ex: int, nx: bool) -> None:
+        assert nx
+        created = key not in self._fake.counters
+        if created:
+            self._fake.counters[key], self._fake.ttls[key] = value, ex
+        self._results.append(created or None)
+
+    def incr(self, key: str) -> None:
+        self._fake.counters[key] += 1
+        self._results.append(self._fake.counters[key])
+
+    def pttl(self, key: str) -> None:
+        self._results.append(self._fake.ttls[key] * 1000 if key in self._fake.ttls else -1)
+
+    async def execute(self) -> list:
+        return self._results
 
 
 class TestRedisBackend:
@@ -201,6 +260,28 @@ class TestRedisBackend:
         await backend.check_and_consume("k", limit=5, window_seconds=42)
         # Exactly one key, with the window's expiry applied so it can't count forever.
         assert list(fake.ttls.values()) == [42]
+
+    @pytest.mark.asyncio
+    async def test_later_hits_do_not_extend_the_window(self):
+        fake = _FakeAsyncRedis()
+        backend = RedisBackend(fake)
+        await backend.check_and_consume("k", limit=5, window_seconds=42)
+        fake.ttls = dict.fromkeys(fake.ttls, 7)  # time passes
+
+        result = await backend.check_and_consume("k", limit=5, window_seconds=42)
+
+        assert list(fake.ttls.values()) == [7]
+        assert result.info.reset_in_seconds == 7
+
+    @pytest.mark.asyncio
+    async def test_counter_without_expiry_gets_one(self):
+        """Left behind by an older version; it would block the key forever."""
+        fake = _FakeAsyncRedis()
+        fake.counters["ratelimit:k:42"] = 99
+
+        await RedisBackend(fake).check_and_consume("k", limit=5, window_seconds=42)
+
+        assert fake.ttls == {"ratelimit:k:42": 42}
 
     @pytest.mark.asyncio
     async def test_distinct_keys_are_independent(self):
