@@ -22,7 +22,6 @@ from temporalio.worker import Worker
 from src.config.settings import Settings
 from src.temporal.activities import (
     cancel_inflight_ingestion,
-    check_dead_letter_replay,
     chunk_conversation,
     chunk_text,
     cleanup_staging,
@@ -57,6 +56,7 @@ from src.temporal.activities.audit_activities import (
     validate_audit_event,
     write_audit_log_to_mongo,
 )
+from src.temporal.activities.dead_letter import check_dead_letter_replay
 from src.temporal.task_queues import ASR_WORKER_MAX_CONCURRENT_ACTIVITIES, asr_task_queue
 from src.temporal.workflows import (
     ChunkEditWorkflow,

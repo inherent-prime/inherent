@@ -13,11 +13,7 @@ from src.temporal.activities.chunk_edit import (
 from src.temporal.activities.cleanup import cleanup_staging
 from src.temporal.activities.completion import publish_completion
 from src.temporal.activities.conversation_chunk import chunk_conversation
-from src.temporal.activities.dead_letter import (
-    check_dead_letter_replay,
-    record_dead_letter,
-    resolve_dead_letter_jobs,
-)
+from src.temporal.activities.dead_letter import record_dead_letter, resolve_dead_letter_jobs
 from src.temporal.activities.extract import extract_text
 from src.temporal.activities.fetch import fetch_document
 from src.temporal.activities.purge import (
@@ -50,7 +46,6 @@ __all__ = [
     "set_document_status",
     "update_workspace_stats",
     "cleanup_staging",
-    "check_dead_letter_replay",
     "record_dead_letter",
     "resolve_dead_letter_jobs",
     "publish_completion",
