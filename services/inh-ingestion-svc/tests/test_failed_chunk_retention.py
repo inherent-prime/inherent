@@ -23,6 +23,7 @@ from src.models.document import DocumentChunk, DocumentUploadMessage
 from src.services.database import DatabaseService, DocumentStatus
 from src.services.migrations import run_migrations
 from src.services.reindex_from_postgres import reindex_document_from_postgres
+from src.services.weaviate import WeaviateService
 from src.temporal.worker import _delete_expired_failed_chunks
 
 WS = "test_ws_retention"
@@ -194,6 +195,18 @@ class TestDeletes:
 
         assert await store.chunks(doc) == 0
 
+    async def test_chunks_that_a_retry_of_the_same_run_wrote_again(self, store, sweep):
+        doc = f"test_{uuid.uuid4().hex}"
+        run = await store.start(doc)
+        await store.write_chunks(doc, run)
+        await store.write_chunks(doc, run)
+        await store.fail(doc, run)
+        store.age(doc)
+
+        await sweep()
+
+        assert await store.chunks(doc) == 0
+
     async def test_run_that_temporal_no_longer_knows(self, store, sweep):
         doc = await store.failed_document()
         sweep.describe.side_effect = RPCError("not found", RPCStatusCode.NOT_FOUND, b"")
@@ -234,6 +247,32 @@ class TestKeeps:
         await store.write_chunks(doc, good)
         await store.db.update_workspace_stats(WS, 1, 2, 10, workflow_run_id=good)
         await store.fail(doc, await store.start(doc))
+        store.age(doc)
+
+        await sweep()
+
+        assert await store.chunks(doc) == 2
+
+    async def test_run_that_stored_vectors_but_failed_afterwards(self, store, sweep):
+        doc = f"test_{uuid.uuid4().hex}"
+        run = await store.start(doc)
+        await store.write_chunks(doc, run)
+        await store.db.record_ingestion_event(run, doc, WS, "stored_weaviate", "succeeded")
+        await store.fail(doc, run)
+        store.age(doc)
+
+        await sweep()
+
+        assert await store.chunks(doc) == 2
+
+    async def test_replaced_version_whose_success_left_no_trace(self, store, sweep):
+        """Neither the lineage event nor the ledger row of the good run was written."""
+        doc = f"test_{uuid.uuid4().hex}"
+        await store.write_chunks(doc, await store.start(doc))
+        refresh = await store.start(doc)
+        await store.write_chunks(doc, refresh)
+        await store.write_chunks(doc, refresh)  # an activity retry must not hide it
+        await store.fail(doc, refresh)
         store.age(doc)
 
         await sweep()
@@ -366,6 +405,36 @@ class TestKeeps:
             )
             await sweep()  # must neither wait nor delete
         assert await store.chunks(doc) == 2
+
+
+class TestVectorCount:
+    """The count decides about a delete, so it must never read too low."""
+
+    def _service(self, counts: dict[str, int | None | Exception]):
+        service = WeaviateService(MagicMock())
+        service.client = MagicMock()
+        collection = service.client.collections.get.return_value
+        collection.tenants.get.return_value = dict.fromkeys(counts)
+
+        def tenant(name: str) -> MagicMock:
+            value, scoped = counts[name], MagicMock()
+            scoped.aggregate.over_all.side_effect = (
+                value if isinstance(value, Exception) else [SimpleNamespace(total_count=value)]
+            )
+            return scoped
+
+        collection.with_tenant.side_effect = tenant
+        return service
+
+    def test_vectors_in_a_previous_owners_tenant_are_counted(self):
+        service = self._service({"User_current": 0, "User_previous": 3})
+        assert service.count_document_chunks(workspace_id=WS, document_id="d") == 3
+
+    @pytest.mark.parametrize("answer", [None, RuntimeError("tenant offloaded")])
+    def test_a_tenant_that_cannot_be_counted_is_an_error(self, answer):
+        service = self._service({"User_current": 0, "User_previous": answer})
+        with pytest.raises(RuntimeError):
+            service.count_document_chunks(workspace_id=WS, document_id="d")
 
 
 def test_migration_upgrades_a_database_with_existing_chunks(

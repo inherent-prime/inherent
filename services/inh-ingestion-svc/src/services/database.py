@@ -305,6 +305,9 @@ class DatabaseService:
             # "unclaimed OR existing claim's start time <= mine" makes the
             # claim monotonic in START order, not commit order.
             Column("active_run_claimed_at", DateTime(timezone=True), nullable=True),
+            # TRUE once a run replaced chunks stored by another run (#454, migration
+            # 027). Retention then never deletes this document's chunks.
+            Column("chunks_replaced", Boolean, nullable=False, server_default=text("FALSE")),
             # Conversation ingestion (#306, migration 020). document_type
             # defaults to 'file' so every pre-existing row (and every write
             # from DocumentIngestionWorkflow, which never sets it) is
@@ -1305,6 +1308,23 @@ class DatabaseService:
                             workflow_run_id=workflow_run_id,
                             manual_chunk_count=manual_chunks,
                         )
+
+                    # The chunks deleted below may be the last good version, and
+                    # nothing else records for certain that it existed (#454).
+                    # A retry of this same run replaces its own chunks.
+                    session.execute(
+                        self.processed_documents.update()
+                        .where(
+                            self.processed_documents.c.id == doc_id,
+                            exists().where(
+                                self.document_chunks.c.processed_document_id == doc_id,
+                                self.document_chunks.c.workflow_run_id.is_distinct_from(
+                                    workflow_run_id
+                                ),
+                            ),
+                        )
+                        .values(chunks_replaced=True)
+                    )
 
                     # Delete existing chunks for this document (for re-processing)
                     session.execute(
@@ -2985,9 +3005,10 @@ class DatabaseService:
         the chunks:
 
         * a file document that is 'failed' and was not changed for that long;
-        * it was never indexed: no run of it ever stored vectors, and no run that
-          wrote its chunks succeeded. After a failed refresh the stored chunks are
-          the only text left of a document that used to work, so they stay;
+        * it was never indexed: no run is known to have succeeded, and its chunks
+          never replaced those of another run, which may have been a good version.
+          After a failed refresh the stored chunks are the only text left of a
+          document that used to work, so they stay;
         * every chunk has a known run and was not edited (an edit moves
           ingested_at away from created_at). Chunks added by hand have no run;
         * no dead-letter job is waiting: someone may still repair the document.
@@ -3000,6 +3021,7 @@ class DatabaseService:
         return and_(
             docs.status == DocumentStatus.FAILED.value,
             docs.document_type == "file",
+            docs.chunks_replaced.is_(False),
             docs.updated_at < func.now() - timedelta(days=retention_days),
             exists().where(chunks.processed_document_id == docs.id),
             ~exists().where(
@@ -3029,7 +3051,7 @@ class DatabaseService:
         docs = self.processed_documents.c
         with self.get_session() as session:
             rows = session.execute(
-                select(docs.document_id, docs.workspace_id, docs.user_id)
+                select(docs.document_id, docs.workspace_id)
                 .where(self._failed_chunks_expired(retention_days))
                 .order_by(docs.id)
             ).fetchall()

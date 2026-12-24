@@ -697,7 +697,7 @@ from src.config.settings import Settings
 from src.temporal import shared_services
 from src.temporal.worker import _delete_expired_failed_chunks
 
-async def main(document_id):
+async def main(document_id, drop_vectors):
     settings = Settings(FAILED_CHUNK_RETENTION_DAYS=3650)
     shared_services.initialize(settings)
     db = shared_services.get_db_service()
@@ -711,18 +711,24 @@ async def main(document_id):
             ),
             {"d": document_id},
         )
+    if drop_vectors:
+        doc = await db.get_document_status(document_id)
+        ok, _ = await shared_services.get_weaviate_service().delete_document_chunks_graceful(
+            doc["workspace_id"], document_id, doc["user_id"]
+        )
+        assert ok, "could not delete the vectors"
     client = await shared_services.get_temporal_client()
     await _delete_expired_failed_chunks(settings, client)
     print("CHUNKS_LEFT", len(await db.get_document_chunks(document_id)))
     shared_services.shutdown()
 
-asyncio.run(main(sys.argv[1]))
+asyncio.run(main(sys.argv[1], "--drop-vectors" in sys.argv))
 """
 
 
-def _chunks_left_after_retention(document_id: str) -> int:
+def _chunks_left_after_retention(document_id: str, *options: str) -> int:
     result = _docker_compose(
-        "exec", "-T", "inh-ingestion-svc", "python", "-c", _RETENTION_PASS, document_id
+        "exec", "-T", "inh-ingestion-svc", "python", "-c", _RETENTION_PASS, document_id, *options
     )
     assert result.returncode == 0, f"retention pass failed: {result.stderr}"
     lines = [line for line in result.stdout.splitlines() if line.startswith("CHUNKS_LEFT")]
@@ -742,7 +748,8 @@ def test_retention_deletes_chunks_only_after_the_dead_letter_job_is_closed() -> 
         filename = f"retention-refresh-{uuid.uuid4().hex}.md"
         good_marker = f"GOOD-{uuid.uuid4().hex}"
         indexed_id = _upload_bytes(client, f"Sentinel token {good_marker}.".encode(), filename)
-        _wait_document_processed(client, indexed_id, timeout=TIMEOUT)
+        # Not only 'processed': that is set before the vectors are written.
+        _wait_searchable(client, indexed_id, good_marker, timeout=TIMEOUT)
 
         stop = _docker_compose("stop", "weaviate")
         assert stop.returncode == 0, f"docker compose stop weaviate failed: {stop.stderr}"
@@ -773,7 +780,8 @@ def test_retention_deletes_chunks_only_after_the_dead_letter_job_is_closed() -> 
             assert resp.status_code == 200, f"abandon failed: {resp.status_code} {resp.text}"
 
         assert _chunks_left_after_retention(never_indexed_id) == 0
-        assert _chunks_left_after_retention(indexed_id) > 0
+        # Without its vectors, only the record of the earlier version protects it.
+        assert _chunks_left_after_retention(indexed_id, "--drop-vectors") > 0
     finally:
         # Never leave the shared stack with Weaviate down.
         _restore_weaviate(client)

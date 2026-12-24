@@ -13,3 +13,10 @@
 
 ALTER TABLE document_chunks
     ADD COLUMN IF NOT EXISTS workflow_run_id VARCHAR(255);
+
+-- TRUE once a run replaced chunks that another run had stored. Those may have
+-- been a good version, so retention then keeps the document's chunks for good.
+-- Written together with the new chunks, so unlike the lineage events it cannot
+-- get lost. A constant default does not rewrite the table.
+ALTER TABLE processed_documents
+    ADD COLUMN IF NOT EXISTS chunks_replaced BOOLEAN NOT NULL DEFAULT FALSE;

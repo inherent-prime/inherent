@@ -159,14 +159,17 @@ true:
 
 - The document is `failed` and is not a conversation.
 - It was never indexed. A document that worked before a failed refresh keeps its
-  chunks, even if the refresh had already replaced them.
+  chunks, even if the refresh had already replaced them. When a later run has
+  replaced stored chunks, it is not certain that the earlier run failed, so those
+  chunks are kept too, also after several failed retries.
 - Every chunk records the run that wrote it, and none was edited or added by
   hand. Chunks from before migration 027 have no recorded run and are never
   deleted, so an existing backlog does not shrink.
 - It has no `pending` or `retrying` dead-letter job. Retry or abandon those jobs
   first ([Readme](https://github.com/inherent-prime/inherent/blob/main/services/inh-ingestion-svc/Readme.md)).
-- It has no open ingestion run and no vectors in Weaviate. If Temporal or
-  Weaviate cannot be asked, the chunks are kept until a later check.
+- It has no open ingestion run and no vectors in Weaviate, in any tenant of the
+  workspace. If Temporal or Weaviate cannot be asked, the chunks are kept until a
+  later check.
 
 ### Image OCR limits (#432)
 
