@@ -35,7 +35,8 @@ off-topic queries still come back as `sufficient`. A question on a covered
 subject whose specific fact is missing scores like an answerable one and is not
 detected either.
 
-To remove weak results as well, pass `min_score`. It is off by default because
+To remove weak results as well, pass `min_score`. No result below it is
+returned, also when REST retries a search that found too little. It is off by default because
 it also removes relevant results (semantic, top 5, same model):
 
 | `min_score` | Precision | recall@5 | Answerable queries left with no result |

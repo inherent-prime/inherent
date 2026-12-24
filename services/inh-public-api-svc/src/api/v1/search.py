@@ -284,8 +284,9 @@ def _build_fallback_request(
     - low_confidence        → retry in keyword (BM25) mode. A weak top score in
                               semantic/hybrid mode often means a lexical match is
                               the better signal for this query.
-    - insufficient_evidence → broaden the query: drop ``min_score`` to 0 and
-                              widen ``limit`` so more candidates can surface.
+    - insufficient_evidence → broaden the query: widen ``limit`` so more
+                              candidates can surface. The caller's ``min_score``
+                              still applies.
 
     Returns the modified request, or ``None`` when no meaningful fallback applies
     (e.g. low_confidence already in keyword mode, or a broaden that changes
@@ -299,9 +300,9 @@ def _build_fallback_request(
 
     if verdict.verdict == "insufficient_evidence":
         broadened_limit = min(max(request.limit * 2, request.limit), 100)
-        if request.min_score <= 0.0 and broadened_limit == request.limit:
+        if broadened_limit == request.limit:
             return None  # nothing left to broaden
-        return request.model_copy(update={"min_score": 0.0, "limit": broadened_limit})
+        return request.model_copy(update={"limit": broadened_limit})
 
     return None
 

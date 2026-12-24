@@ -73,7 +73,7 @@ sequenceDiagram
         alt low_confidence (and mode ≠ keyword)
             EP->>SS: retry with search_mode="keyword" (keyword_retry)
         else insufficient_evidence (no_relevant_results alone never causes a retry)
-            EP->>SS: retry with min_score=0, limit×2 capped at 100 (broadened_query)
+            EP->>SS: retry with limit×2 capped at 100, same min_score (broadened_query)
         end
         EP->>QG: re-evaluate retry results (final verdict — never loops)
         EP->>EP: replace results, performed_fallback=true,<br/>fallback_strategy set, processing_time_ms += retry ms

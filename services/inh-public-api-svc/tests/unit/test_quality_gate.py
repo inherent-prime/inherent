@@ -100,8 +100,17 @@ def test_insufficient_evidence_broadens_query():
     )
     fb = _build_fallback_request(req, verdict)
     assert fb is not None
-    assert fb.min_score == 0.0
     assert fb.limit == 20
+    # The caller asked for this floor: a retry must not return what it excludes.
+    assert fb.min_score == 0.4
+
+
+def test_nothing_left_to_broaden_at_the_maximum_limit():
+    req = SearchRequest(query="q", min_score=0.4, limit=100)
+    verdict = QualityVerdict(
+        verdict="insufficient_evidence", reason_code="low_result_count", confidence=0.6
+    )
+    assert _build_fallback_request(req, verdict) is None
 
 
 # --- _apply_quality_gate_and_fallback: fallback fires once, no loop --------
