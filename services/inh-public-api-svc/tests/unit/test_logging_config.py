@@ -55,3 +55,27 @@ def test_console_tracebacks_do_not_print_local_variables():
     assert "some.module" in output
     assert "RuntimeError: database down" in output
     assert "ink_secret" not in output
+
+
+def test_production_library_logs_are_json_too():
+    """Uvicorn logs through the standard library, including unhandled errors."""
+    script = """
+import logging
+from src.utils.logger import configure_logging
+
+configure_logging("INFO", json_format=True)
+logging.getLogger("uvicorn.error").info("Started server process [%d]", 7)
+try:
+    raise RuntimeError("boom")
+except RuntimeError:
+    logging.getLogger("uvicorn.error").exception("Exception in ASGI application")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    started, failed = map(json.loads, result.stdout.splitlines())
+
+    assert (started["message"], started["severity"]) == ("Started server process [7]", "INFO")
+    assert started["logger"] == "uvicorn.error"
+    assert failed["severity"] == "ERROR"
+    assert "RuntimeError: boom" in failed["exception"]

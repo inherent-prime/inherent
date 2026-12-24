@@ -55,6 +55,25 @@ def _format_for_gcp(logger: Any, method_name: str, event_dict: dict[str, Any]) -
     return event_dict
 
 
+def _json_formatter() -> logging.Formatter:
+    """Give log lines of libraries (uvicorn, httpx) the same JSON shape as ours."""
+    return structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=[
+            structlog.contextvars.merge_contextvars,
+            structlog.stdlib.add_log_level,
+            structlog.stdlib.add_logger_name,
+            structlog.processors.TimeStamper(fmt="iso"),
+        ],
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.format_exc_info,
+            _add_service_context,
+            _format_for_gcp,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+
+
 def configure_logging(log_level: str = "INFO", json_format: bool = False) -> None:
     """Configure structlog with appropriate processors.
 
@@ -68,6 +87,10 @@ def configure_logging(log_level: str = "INFO", json_format: bool = False) -> Non
         stream=sys.stdout,
         level=getattr(logging, log_level.upper()),
     )
+
+    if json_format:
+        for handler in logging.getLogger().handlers:
+            handler.setFormatter(_json_formatter())
 
     # Silence noisy loggers
     logging.getLogger("httpx").setLevel(logging.WARNING)

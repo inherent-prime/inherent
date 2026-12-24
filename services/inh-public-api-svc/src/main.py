@@ -172,8 +172,12 @@ async def run_api_server() -> None:
 
         start_http_server(settings.metrics_port)
         logger.info("Prometheus metrics server started", port=settings.metrics_port)
+    # In production uvicorn must not install its own text handlers: its lines then
+    # reach the JSON handler from configure_logging.
+    log_config = None if settings.is_production else uvicorn.config.LOGGING_CONFIG
     config = uvicorn.Config(
         app,
+        log_config=log_config,
         host="0.0.0.0",  # nosec B104
         port=settings.effective_api_port,
         log_level=settings.log_level.lower(),
