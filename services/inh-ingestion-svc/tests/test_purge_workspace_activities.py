@@ -7,6 +7,7 @@ test_temporal_activities.py) and assert that behavior directly, plus that
 `verify_purge` genuinely reports residue rather than always-zero.
 """
 
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -508,7 +509,7 @@ class TestRecordPurgeReceipt:
         recorded_values = {
             k: v
             for k, v in kwargs.items()
-            if k not in ("purge_workflow_id", "workspace_id", "operator")
+            if k not in ("purge_workflow_id", "workspace_id", "operator", "uploaded_files_bucket")
         }
         for value in recorded_values.values():
             # Every remaining field is an int, dict-of-ints, or bool -- no strings
@@ -524,9 +525,11 @@ class TestRecordPurgeReceipt:
         mock_db.record_purge_receipt = AsyncMock(return_value=None)
         mock_get_db.return_value = mock_db
 
-        await record_purge_receipt(_input(), "purge-ws_purge_1", {"a": 1}, {"a": 0, "b": 0})
+        input = replace(_input(), uploaded_files_bucket="up")
+        await record_purge_receipt(input, "purge-ws_purge_1", {"a": 1}, {"a": 0, "b": 0})
 
         _, kwargs = mock_db.record_purge_receipt.call_args
+        assert kwargs["uploaded_files_bucket"] == "up"
         assert kwargs["verified"] is True
 
     @patch("src.temporal.shared_services.get_db_service")

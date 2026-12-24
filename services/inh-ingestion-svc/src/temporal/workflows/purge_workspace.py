@@ -1,6 +1,5 @@
 """PurgeWorkspaceWorkflow (inherent#395): purge a workspace's data from every store
-the engine writes to, except uploaded files in object storage, which are neither
-deleted nor checked.
+the engine writes to.
 
 Operator-triggered, idempotent. Steps run in a fixed order that matters:
 
@@ -12,15 +11,16 @@ Operator-triggered, idempotent. Steps run in a fixed order that matters:
    ingestion and conversations alike, so no
    in-flight run can still write AFTER step 3+ below have already counted
    this workspace as empty.
-3. Delete everything: Postgres (documents+chunks, dead-letters, ingestion
-   events, redaction audit, eval rows, stats ledger, workspace_metadata
+3. Delete everything: the uploaded files in object storage, Postgres
+   (documents+chunks, dead-letters, ingestion events, redaction audit, eval
+   rows, stats ledger, workspace_metadata
    itself), Weaviate (the whole collection), and Mongo audit logs (unless
    `retain_audit_logs` opted out -- see PurgeWorkspaceInput's docstring for
    why the default is to purge).
 4. Revoke (not delete) API keys scoped to the workspace.
-5. `verify_purge` -- count residue per store. This is the purge
-   report. A store that cannot be checked fails the
-   purge; it is never counted as empty.
+5. `verify_purge` and `count_uploaded_files` -- count residue per store. This is
+   the purge report. A store that cannot be checked fails the purge; it is never
+   counted as empty.
 6. `record_purge_receipt` -- durable, content-free record of the whole run.
 7. `mark_workspace_purged` -- terminal state, only when nothing is left.
 8. `publish_workspace_purged` -- tell downstream mirrors to drop the workspace
@@ -36,6 +36,7 @@ partial failure, every already-completed delete just deletes zero rows the
 second time and the workflow still ends in the same verified state.
 """
 
+from dataclasses import replace
 from datetime import timedelta
 
 from temporalio import workflow
@@ -43,9 +44,17 @@ from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError
 
 with workflow.unsafe.imports_passed_through():
-    from src.temporal.models import PurgeWorkspaceInput, PurgeWorkspaceResult
+    from src.temporal.models import (
+        PurgeWorkspaceInput,
+        PurgeWorkspaceResult,
+        UploadedFilesCheck,
+    )
 
 _DEFAULT_RETRY = RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=2))
+
+# Object storage is listed and deleted 1000 keys at a time, with a heartbeat after each.
+_FILES_TIMEOUT = timedelta(hours=2)
+_FILES_HEARTBEAT = timedelta(minutes=2)
 
 
 @workflow.defn
@@ -55,6 +64,12 @@ class PurgeWorkspaceWorkflow:
     @workflow.run
     async def run(self, input: PurgeWorkspaceInput) -> PurgeWorkspaceResult:
         purge_workflow_id = workflow.info().workflow_id
+
+        # Purges started before #464 neither delete nor count uploaded files.
+        # Asked before the first step: any later, a purge that was still in that
+        # step during the upgrade would start deleting files.
+        self._covers_files = workflow.patched("purge-uploaded-files-464")
+        self._files_bucket: str | None = None
 
         # 1. Stop new writes first.
         await workflow.execute_activity(
@@ -85,7 +100,16 @@ class PurgeWorkspaceWorkflow:
         if new_order:
             counts_before = await self._count_residue(input)
 
-        # 3. Delete everything, store by store.
+        # 3. Delete everything, store by store. Uploaded files go first: the
+        # activity needs the document rows (see its docstring).
+        if self._covers_files:
+            await workflow.execute_activity(
+                "purge_uploaded_files",
+                input,
+                start_to_close_timeout=_FILES_TIMEOUT,
+                heartbeat_timeout=_FILES_HEARTBEAT,
+                retry_policy=_DEFAULT_RETRY,
+            )
         await workflow.execute_activity(
             "purge_postgres_documents",
             input,
@@ -129,7 +153,12 @@ class PurgeWorkspaceWorkflow:
         # 6. Durable, content-free receipt.
         await workflow.execute_activity(
             "record_purge_receipt",
-            args=[input, purge_workflow_id, counts_before, counts_after],
+            args=[
+                replace(input, uploaded_files_bucket=self._files_bucket),
+                purge_workflow_id,
+                counts_before,
+                counts_after,
+            ],
             start_to_close_timeout=timedelta(seconds=30),
             retry_policy=_DEFAULT_RETRY,
         )
@@ -167,6 +196,7 @@ class PurgeWorkspaceWorkflow:
             # would skip) -- not "found rows to delete", which would read
             # False for an already-empty workspace re-run.
             audit_logs_purged=not input.retain_audit_logs,
+            uploaded_files_bucket=self._files_bucket,
         )
 
     async def _mark_purged(self, input: PurgeWorkspaceInput) -> None:
@@ -184,4 +214,16 @@ class PurgeWorkspaceWorkflow:
             start_to_close_timeout=timedelta(seconds=60),
             retry_policy=_DEFAULT_RETRY,
         )
+        if self._covers_files:
+            files = await workflow.execute_activity(
+                "count_uploaded_files",
+                input,
+                result_type=UploadedFilesCheck,
+                start_to_close_timeout=_FILES_TIMEOUT,
+                heartbeat_timeout=_FILES_HEARTBEAT,
+                retry_policy=_DEFAULT_RETRY,
+            )
+            self._files_bucket = files.bucket
+            if files.bucket is not None:
+                counts = {**counts, "uploaded_files": files.left}
         return counts

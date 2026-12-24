@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import uuid
 from datetime import UTC, datetime
 
 import pytest
@@ -74,6 +75,43 @@ async def _store(db: DatabaseService, workspace_id: str) -> int | None:
     return await db.store_processed_document(
         _message(workspace_id), [], 1, 1, "test_run", tenant_id=tenant_id
     )
+
+
+class TestUploadsOutsideBucket:
+    @pytest.mark.asyncio
+    async def test_counts_only_public_api_uploads_in_another_bucket(
+        self, db_service: DatabaseService
+    ):
+        ws, upload = _ws("bucket"), f"{uuid.uuid4()}/f.txt"
+
+        async def add(name: str, bucket: str | None, path: str, backend: str = "s3") -> None:
+            await db_service.create_pending_document(
+                document_id=f"test_doc_bucket_{name}",
+                workspace_id=ws,
+                user_id="test_user",
+                filename="f.txt",
+                original_filename="f.txt",
+                content_type="text/plain",
+                size_bytes=1,
+                storage_backend=backend,
+                storage_bucket=bucket,
+                storage_path=path,
+                workflow_run_id="test_run",
+                workflow_start_time=datetime.now(UTC),
+            )
+
+        await add("ours", "main", f"{ws}/{upload}")
+        await add("no_bucket", None, f"{ws}/{upload}")
+        # Files of a connector or customer: not the purge's business.
+        await add("connector", "theirs", f"workspaces/{ws}/1-f.txt")
+        await add("customer", "theirs", f"{ws}/reports/2026/f.txt")
+        await add("unsanitised", "theirs", f"{ws}/{uuid.uuid4()}/Q1 report.pdf")
+        await add("local", "theirs", f"{ws}/{upload}", backend="local")
+        assert await db_service.count_uploads_outside_bucket(ws, "main") == 0
+
+        await add("moved", "old", f"{ws}/{upload}")
+        await add("moved_long", "old", f"{ws}/{uuid.uuid4()}/{'a' * 255}")
+        assert await db_service.count_uploads_outside_bucket(ws, "main") == 2
 
 
 class TestWritesAfterAPurgeStarted:
@@ -313,11 +351,35 @@ class TestPurgeReceipt:
         assert receipt["requested_at"] > first["requested_at"]
         assert receipt["completed_at"] > first["completed_at"]
 
+    @pytest.mark.asyncio
+    async def test_receipt_names_the_checked_bucket_beside_the_counts(
+        self, db_service: DatabaseService
+    ):
+        workspace_id = _ws("receipt_bucket")
+        for bucket in ("uploads", None):  # None: a rerun that did not check files
+            await db_service.record_purge_receipt(
+                purge_workflow_id=f"purge-{workspace_id}",
+                workspace_id=workspace_id,
+                operator="op",
+                retain_audit_logs=False,
+                counts_before={},
+                counts_after={"uploaded_files": 0},
+                verified=True,
+                uploaded_files_bucket=bucket,
+            )
+
+            receipt = await db_service.get_purge_receipt(workspace_id)
+            assert receipt["uploaded_files_bucket"] == bucket
+            assert receipt["counts_after"] == {"uploaded_files": 0}
+            assert receipt["checked_stores"] == ["uploaded_files"]
+
     @pytest.mark.parametrize(
         ("counts_after", "not_checked"),
         [
+            ({"audit_logs": 0, "uploaded_files": 0, "weaviate_objects": 0}, []),
+            ({"uploaded_files": 0, "weaviate_objects": 0}, ["audit_logs"]),
+            # Written before #464, or with a storage backend other than S3.
             ({"audit_logs": 0, "weaviate_objects": 0}, ["uploaded_files"]),
-            ({"weaviate_objects": 0}, ["uploaded_files", "audit_logs"]),
         ],
     )
     @pytest.mark.asyncio

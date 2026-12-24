@@ -54,8 +54,7 @@ Redis/Valkey (or Pub/Sub):
   `workspace_id`, `purged_at`. A consumer must drop everything it holds for
   that workspace: documents, conversations and counters. Best-effort after 5
   attempts, and a retry or a rerun can deliver it twice, so handle it
-  idempotently. The purge does not cover uploaded files. No consumer inside
-  this repo.
+  idempotently. No consumer inside this repo.
 
 Every message is versioned (`contract_version`, default `"1.0.0"`) so a
 schema change is visible, not silent. Every message also carries an optional

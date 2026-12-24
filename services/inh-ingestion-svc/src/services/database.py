@@ -2,6 +2,7 @@
 
 import enum
 import hashlib
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -89,10 +90,27 @@ def purge_coverage(counts_after: dict[str, int]) -> dict[str, list[str]]:
 
     `verified` speaks only for `checked_stores`.
     """
+    # Uploads: receipts from before #464, and backends other than S3.
     known_gaps = ("uploaded_files", "audit_logs")
     return {
         "checked_stores": sorted(counts_after),
         "not_checked": [store for store in known_gaps if store not in counts_after],
+    }
+
+
+# Kept inside the receipt's `counts_after` JSON, which saves a migration.
+_FILES_BUCKET = "uploaded_files_bucket"
+
+
+def _purge_receipt(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A receipt row as callers see it: `counts_after` holds only counts."""
+    counts_after = dict(row["counts_after"])
+    bucket = counts_after.pop(_FILES_BUCKET, None)
+    return {
+        **row,
+        "counts_after": counts_after,
+        _FILES_BUCKET: bucket,
+        **purge_coverage(counts_after),
     }
 
 
@@ -2361,6 +2379,28 @@ class DatabaseService:
             ).all()
             return [r[0] for r in rows]
 
+    async def count_uploads_outside_bucket(self, workspace_id: str, bucket: str) -> int:
+        """Documents that public-api uploaded to another bucket than this one (#464)."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        from src.services.uploaded_files import UPLOAD_KEY_REST
+
+        documents = self.processed_documents.c
+        with self.get_session() as session:
+            count: int = session.execute(
+                select(func.count())
+                .select_from(self.processed_documents)
+                .where(
+                    documents.workspace_id == workspace_id,
+                    documents.storage_backend == StorageBackendType.S3.value,
+                    documents.storage_bucket != bucket,
+                    func.split_part(documents.storage_path, "/", 1) == workspace_id,
+                    documents.storage_path.regexp_match(f"^[^/]*/{UPLOAD_KEY_REST}$"),
+                )
+            ).scalar_one()
+            return count
+
     async def delete_workspace_side_tables(self, workspace_id: str) -> dict[str, int]:
         """Delete the per-workspace Postgres rows outside processed_documents/chunks.
 
@@ -2507,6 +2547,7 @@ class DatabaseService:
         counts_before: dict[str, int],
         counts_after: dict[str, int],
         verified: bool,
+        uploaded_files_bucket: str | None = None,
     ) -> None:
         """Upsert the durable purge receipt for one purge run (idempotent by purge_workflow_id).
 
@@ -2516,6 +2557,10 @@ class DatabaseService:
         if not self.engine:
             raise RuntimeError("Database not connected")
 
+        stored_after: dict[str, Any] = dict(counts_after)
+        if uploaded_files_bucket is not None:
+            stored_after[_FILES_BUCKET] = uploaded_files_bucket
+
         with self.get_session() as session:
             stmt = pg_insert(self.workspace_purge_receipts).values(
                 purge_workflow_id=purge_workflow_id,
@@ -2523,7 +2568,7 @@ class DatabaseService:
                 operator=operator,
                 retain_audit_logs=retain_audit_logs,
                 counts_before=counts_before,
-                counts_after=counts_after,
+                counts_after=stored_after,
                 verified=verified,
                 completed_at=func.now(),
             )
@@ -2535,7 +2580,7 @@ class DatabaseService:
                     "operator": operator,
                     "retain_audit_logs": retain_audit_logs,
                     "counts_before": counts_before,
-                    "counts_after": counts_after,
+                    "counts_after": stored_after,
                     "verified": verified,
                     "requested_at": func.now(),
                     "completed_at": func.now(),
@@ -2548,6 +2593,7 @@ class DatabaseService:
             purge_workflow_id=purge_workflow_id,
             workspace_id=workspace_id,
             verified=verified,
+            uploaded_files_bucket=uploaded_files_bucket,
         )
 
     async def get_purge_receipt(self, workspace_id: str) -> dict[str, Any] | None:
@@ -2566,7 +2612,7 @@ class DatabaseService:
                 .mappings()
                 .first()
             )
-            return {**row, **purge_coverage(row["counts_after"])} if row else None
+            return _purge_receipt(row) if row else None
 
     async def get_purge_receipt_by_workflow_id(
         self, purge_workflow_id: str
@@ -2585,7 +2631,7 @@ class DatabaseService:
                 .mappings()
                 .first()
             )
-            return {**row, **purge_coverage(row["counts_after"])} if row else None
+            return _purge_receipt(row) if row else None
 
     async def get_processing_stats(self, workspace_id: str) -> dict[str, Any]:
         """Get processing statistics, always scoped to a workspace.

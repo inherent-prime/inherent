@@ -22,12 +22,14 @@ from src.temporal.activities.extract import extract_text
 from src.temporal.activities.fetch import fetch_document
 from src.temporal.activities.purge import (
     cancel_inflight_ingestion,
+    count_uploaded_files,
     mark_workspace_purged,
     mark_workspace_purging,
     publish_workspace_purged,
     purge_audit_logs,
     purge_postgres_documents,
     purge_postgres_side_tables,
+    purge_uploaded_files,
     purge_weaviate_collection,
     record_purge_receipt,
     revoke_workspace_api_keys,
@@ -74,6 +76,8 @@ __all__ = [
     "revoke_workspace_api_keys",
     "purge_weaviate_collection",
     "purge_audit_logs",
+    "purge_uploaded_files",
+    "count_uploaded_files",
     "verify_purge",
     "record_purge_receipt",
     "publish_workspace_purged",

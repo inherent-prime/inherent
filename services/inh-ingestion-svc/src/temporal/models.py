@@ -840,6 +840,18 @@ class PurgeWorkspaceInput:
     workspace_id: str
     operator: str
     retain_audit_logs: bool = False
+    # Set by the workflow for `record_purge_receipt` only. That activity cannot
+    # take one more argument: Temporal decodes none of them to its type when a
+    # purge from an older version sends fewer.
+    uploaded_files_bucket: str | None = None
+
+
+@dataclass
+class UploadedFilesCheck:
+    """What a purge found in object storage. No bucket: it could not check (#464)."""
+
+    bucket: str | None = None
+    left: int = 0
 
 
 @dataclass
@@ -851,6 +863,8 @@ class PurgeWorkspaceResult:
     exists to produce. A non-zero entry means that store still has rows for
     this workspace and the operator should re-run the purge (every step is
     idempotent, so re-running is always safe).
+
+    `uploaded_files_bucket` is the only bucket that `residue` speaks for.
     """
 
     workspace_id: str
@@ -860,3 +874,4 @@ class PurgeWorkspaceResult:
     revoked_api_keys: int
     cancelled_ingestion_workflows: int
     audit_logs_purged: bool
+    uploaded_files_bucket: str | None = None

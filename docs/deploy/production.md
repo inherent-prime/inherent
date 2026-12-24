@@ -131,6 +131,20 @@ storage:
    ingestion-svc (uncommon), set `AWS_S3_REGION` as well — it takes
    precedence over `AWS_REGION` for that service only.
 
+4. Give the credentials these permissions. A workspace purge deletes the
+   workspace's uploads, and fails if one is missing:
+
+   | Permission | On | Used by |
+   | --- | --- | --- |
+   | `s3:PutObject`, `s3:DeleteObject` | `<bucket>/*` | public-api: upload, delete a document |
+   | `s3:GetObject` | `<bucket>/*` | ingestion: read uploads |
+   | `s3:ListBucket`, `s3:GetBucketVersioning` | `<bucket>` | ingestion: workspace purge |
+   | `s3:DeleteObject` | `<bucket>/*` | ingestion: workspace purge |
+   | `s3:ListBucketVersions` on `<bucket>`, `s3:DeleteObjectVersion` on `<bucket>/*` | | ingestion: workspace purge, if the bucket has (or had) versioning |
+
+   Object Lock or a retention rule on the bucket makes the purge fail until it
+   expires.
+
 ## 4. Enable MongoDB authentication
 
 The bundled Mongo runs with no authentication, and the connection strings carry

@@ -239,8 +239,14 @@ class PurgeWorkspaceReportResponse(BaseModel):
     checked_stores: list[str] | None = None
     not_checked: list[str] | None = Field(
         default=None,
-        description="Stores that may still hold this workspace's data: always "
-        "`uploaded_files`, and `audit_logs` when they were retained.",
+        description="Stores that may still hold this workspace's data: `audit_logs` when "
+        "they were retained, and `uploaded_files` when `STORAGE_BACKEND` is not `s3` or the "
+        "purge ran on an older version.",
+    )
+    uploaded_files_bucket: str | None = Field(
+        default=None,
+        description="The only bucket in which uploaded files were checked. Files in a "
+        "bucket used earlier are not noticed.",
     )
     receipt: dict[str, object] | None = None
 
@@ -1214,6 +1220,7 @@ def create_app(settings: Settings) -> FastAPI:
             verified=result.verified,
             checked_stores=coverage["checked_stores"],
             not_checked=coverage["not_checked"],
+            uploaded_files_bucket=result.uploaded_files_bucket,
             receipt=receipt,
         )
 

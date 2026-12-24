@@ -6,10 +6,9 @@ search:
 # Runbook: Full Workspace Purge (#395)
 
 An operator-triggered, idempotent purge of a workspace's data in PostgreSQL,
-Weaviate and the MongoDB audit logs — for data-deletion commitments (a pilot
-ending, a customer's deletion request). It hands back a report of what is left
-in those stores. **It does not delete uploaded files**: a full deletion also
-needs the manual step below.
+Weaviate, the MongoDB audit logs and the uploaded files in object storage — for
+data-deletion commitments (a pilot ending, a customer's deletion request). It
+hands back a report of what is left in those stores. **It cannot be undone.**
 
 ## What gets purged
 
@@ -20,12 +19,8 @@ needs the manual step below.
 | PostgreSQL | `eval_query_events`, `eval_feedback`, `eval_cases`, `eval_runs` (+ cascaded `eval_run_results`) | `DatabaseService.delete_workspace_eval_data` (these tables are written by `inh-public-api-svc`'s eval capture, but live in the same database ingestion already connects to) |
 | Weaviate | the workspace's whole collection | reuses the existing `WeaviateService.delete_workspace_collection` |
 | MongoDB | `audit_logs` referencing the workspace | **purged by default** — see "Audit log retention" below |
+| Object storage | the original uploads: every key of the form `<workspace_id>/<uuid>/<file name>` in `STORAGE_BUCKET`, with old versions and delete markers if the bucket has versioning | see "Uploaded files" below |
 | API keys | every active key scoped to the workspace | **revoked, not deleted** — see "Why revoke, not delete" below |
-
-**Not purged: the original uploaded files.** public-api stores every upload in
-the S3 bucket under `<workspace_id>/`. The purge neither deletes nor counts
-them, and `verified` does not cover them. Delete that prefix yourself, for
-example `aws s3 rm --recursive s3://<bucket>/<workspace_id>/`.
 
 Nothing to purge for Redis/Valkey (the message
 queue is a transient, topic-scoped stream with no per-workspace keys).
@@ -58,6 +53,58 @@ already self-cleans on workflow completion; cancelling in-flight ingestion
 
 Every step is idempotent — re-running the whole purge after a partial
 failure just deletes zero rows for the steps that already ran.
+
+## Uploaded files
+
+public-api stores every upload under `<workspace_id>/` in its bucket. The purge
+deletes them only from the bucket in ingestion's own `STORAGE_BUCKET`, never from
+a bucket that a document names.
+
+**Check `STORAGE_BUCKET` before every purge.** `verified` covers only the bucket
+that is configured at that moment. The report and the receipt name it as
+`uploaded_files_bucket`.
+
+- **Permissions.** Ingestion's storage credentials must be able to list and
+  delete. The production guide lists the exact ones.
+- **Another bucket.** If some of the workspace's uploads went to a different
+  bucket, the purge fails before it deletes anything. Set `STORAGE_BUCKET` to the
+  bucket public-api uses (`AWS_S3_BUCKET`) and run it again. If the files are in
+  an old bucket that is no longer used, delete them there by hand as the next
+  point describes, then delete those documents (`DELETE /v1/documents/{id}`), then
+  run the purge again.
+- **Files in an old bucket that the purge cannot notice.** The check above reads
+  the document rows, and a row names only the latest bucket. If a document was
+  uploaded again after the bucket changed, or the workspace was already purged,
+  the purge finds 0 files and reports `verified: true` while files remain in the
+  old bucket. If the bucket ever changed, list `<workspace_id>/` in each old one
+  and look through the list first. Then delete by hand only the keys that fit the
+  rule in "What counts as an upload", with their old versions; do not delete the whole prefix, because
+  other systems may keep files there.
+- **What counts as an upload.** The purge deletes a file in this bucket when its
+  key is `<workspace_id>/<uuid>/<file name>`, with a lowercase UUID and a name of
+  1 to 255 characters from `a-z A-Z 0-9 . _ -`. That is exactly what public-api
+  writes. A file that another system stored under such a key **is deleted too**,
+  because the key does not tell who wrote it.
+- **Everything else under `<workspace_id>/`**, such as `<workspace_id>/report.pdf`
+  or a name with a space, stays. It is counted, so the purge ends with
+  `verified: false`. List the prefix, delete or move the file by hand, and run
+  the purge again.
+- **Files elsewhere.** A document registered through `POST /ingest` can point at a
+  file outside `<workspace_id>/` or in another bucket. The purge does not delete or
+  count it. Delete it in the system that stored it.
+- **Refused ids.** A workspace id that is empty, contains `/`, `..` or
+  unprintable characters, or starts or ends with a space cannot be purged: its
+  prefix could cover other files. Neither can a workspace called `workspaces`,
+  because `workspaces/<id>/` can hold files of the workspace `<id>`. The purge
+  fails.
+- **Other storage backends.** With `STORAGE_BACKEND` other than `s3`, files are
+  not deleted and the receipt lists `uploaded_files` under `not_checked`.
+- **Not reached by the purge:** backups, replicas in other buckets, and copies
+  kept by a storage provider.
+
+A workspace purged by an older version still has its files. Check
+`STORAGE_BUCKET`, then run the purge again to delete them. Its document rows are
+gone, so a wrong bucket is not noticed.
 
 ## How to trigger a purge
 
@@ -112,23 +159,27 @@ rerun sends a new one. Consumers must handle duplicates.
 - Uploads through public-api are not checked against the marker. A user-scoped
   API key, which the purge does not revoke, can still create a `pending`
   document row and store its file while its user still has access to the
-  workspace. Remove that access before you purge.
+  workspace. A file that arrives in the configured bucket before the final count
+  makes the purge end with `verified: false`. One that arrives after it, or in
+  another bucket while the purge runs, stays unnoticed. Remove that access before
+  you purge, or run the purge again afterwards.
 - Temporal keeps the history of closed workflows, which includes conversation
   turns as they were sent, until the namespace retention period ends. The
   purge does not delete it, and `verified` does not cover it.
 
 ## When a store is unreachable
 
-If PostgreSQL, Weaviate or MongoDB cannot be reached, the step is tried 3
-times and then the purge fails: `GET .../purge/<purge_workflow_id>` returns
-`"status": "failed"` and no event is sent. Bring the store back and run the
+If PostgreSQL, Weaviate, MongoDB or object storage cannot be reached, or refuses
+to list or delete files, the step is tried 3 times and then the purge fails:
+`GET .../purge/<purge_workflow_id>` returns `"status": "failed"` and no event is
+sent. The worker's log has the reason. Bring the store back and run the
 purge again (the same `POST`); it finishes what is left.
 
 - The workspace stays `purging` and refuses new documents. The one exception:
   if PostgreSQL was down from the start, the marker was never written and the
   workspace is still open.
-- Running workflows are stopped before the first step that needs Weaviate or
-  MongoDB, so an outage there does not leave conversations running.
+- Running workflows are stopped before the first step that needs Weaviate,
+  MongoDB or object storage, so an outage there does not leave conversations running.
 - No receipt is written, except when PostgreSQL fails after verification, at
   the final marker. The receipt is then correct, but the purge still needs a
   rerun.
@@ -173,18 +224,21 @@ purge has completed:
   "counts_before": {"processed_documents": 42, "...": "..."},
   "counts_after": {"processed_documents": 0, "...": "..."},
   "verified": true,
-  "checked_stores": ["audit_logs", "document_chunks", "..."],
-  "not_checked": ["uploaded_files"],
+  "checked_stores": ["audit_logs", "document_chunks", "uploaded_files", "..."],
+  "not_checked": [],
+  "uploaded_files_bucket": "inherent-documents",
   "requested_at": "...",
   "completed_at": "..."
 }
 ```
 
 `verified: true` means every "after" count was zero in the stores listed in
-`checked_stores`. It is **not** proof of full deletion: `not_checked` lists
-stores that may still hold the workspace's data. That is always
-`uploaded_files`, and also `audit_logs` when they were retained. If you show the
-receipt to a customer or auditor, add your own record of deleting the files.
+`checked_stores`. `not_checked` lists stores that may still hold the workspace's
+data: `audit_logs` when they were retained, and `uploaded_files` when
+`STORAGE_BACKEND` is not `s3` or the purge ran on a version that did not cover
+them yet. `uploaded_files_bucket` is the only bucket that was checked; it is
+`null` when none was. The receipt says nothing about what "Uploaded files" and "Limits" name
+as not covered.
 A rerun replaces the receipt, including its times, the operator and
 the audit-log choice.
 

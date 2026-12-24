@@ -359,10 +359,10 @@ class WorkspacePurgedMessage(BaseModel):
     """Schema for a full workspace purge, published to core.workspace.purged.v1 (#450).
 
     Ingestion publishes this after an operator's purge emptied PostgreSQL,
-    Weaviate and (unless retained) the audit logs for the workspace. Uploaded
-    files in object storage are not part of the purge. No ``document.deleted`` is sent for the purged
-    documents, so a consumer that mirrors documents, usage or conversations
-    must drop EVERYTHING it holds for ``workspace_id``.
+    Weaviate, the uploaded files in S3 and (unless retained) the audit logs for
+    the workspace. No ``document.deleted`` is sent for the purged documents, so
+    a consumer that mirrors documents, usage or conversations must drop
+    EVERYTHING it holds for ``workspace_id``.
 
     Delivery is best-effort: the purge does not fail when publishing does. A
     retry or a rerun of the purge can deliver the event more than once, so

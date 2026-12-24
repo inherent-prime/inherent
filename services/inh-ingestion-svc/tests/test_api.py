@@ -849,6 +849,7 @@ class TestAdminPurgeWorkspace:
                 revoked_api_keys=1,
                 cancelled_ingestion_workflows=0,
                 audit_logs_purged=True,
+                uploaded_files_bucket="uploads",
             )
         )
 
@@ -870,7 +871,8 @@ class TestAdminPurgeWorkspace:
         assert body["verified"] is True
         assert body["residue"] == {"processed_documents": 0}
         assert body["checked_stores"] == ["processed_documents"]
-        assert "uploaded_files" in body["not_checked"]
+        assert body["uploaded_files_bucket"] == "uploads"
+        assert "uploaded_files" in body["not_checked"]  # a result from before #464
         # Receipt surfaced verbatim -- content-free by construction (see
         # DatabaseService.record_purge_receipt), never document text.
         assert body["receipt"]["operator"] == "op@example.com"

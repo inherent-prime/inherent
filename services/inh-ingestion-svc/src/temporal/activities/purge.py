@@ -15,10 +15,13 @@ Store coverage (see the workflow module docstring for ordering):
   - Weaviate: the workspace's whole collection.
   - Mongo: audit_logs referencing the workspace (default; skippable via
     `retain_audit_logs`).
+  - Object storage: the original files that inh-public-api-svc uploads under
+    ``<workspace_id>/`` (see uploaded_files.py).
   - API keys: revoked, not deleted (see `revoke_api_keys`'s docstring).
 
-NOT covered: the original files that inh-public-api-svc uploads to object
-storage under ``<workspace_id>/``. Nothing here deletes or counts them.
+NOT covered: files whose key public-api could not have written (they stay, and
+are counted if they are under ``<workspace_id>/``), and files in any bucket but
+the configured one.
 
 Explicitly OUT of scope, and why (see also CHANGELOG/docs): there is no
 per-workspace Redis/Valkey state to purge, the ingestion_staging table is keyed by
@@ -32,6 +35,8 @@ processed_documents/chunks for this workspace.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
 import structlog
@@ -40,9 +45,14 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowExecutionStatus
 from temporalio.service import RPCError, RPCStatusCode
 
-from src.temporal.models import ConversationMemoryInput, PurgeWorkspaceInput
+from src.temporal.models import (
+    ConversationMemoryInput,
+    PurgeWorkspaceInput,
+    UploadedFilesCheck,
+)
 
 if TYPE_CHECKING:
+    from src.services.uploaded_files import UploadedFiles
     from src.services.weaviate import WeaviateService
 
 logger = structlog.get_logger(__name__)
@@ -249,6 +259,94 @@ async def purge_weaviate_collection(input: PurgeWorkspaceInput) -> bool:
     return deleted_collection
 
 
+def _uploaded_files(workspace_id: str) -> UploadedFiles | None:
+    """This workspace's uploads, or None when STORAGE_BACKEND is not S3 (#464).
+
+    public-api can only store uploads in S3. With another backend this service
+    has no access to them, so the report lists them as not checked.
+    """
+    from src.config.settings import get_settings
+    from src.services.storage import S3StorageBackend
+    from src.services.uploaded_files import UploadedFiles
+    from src.temporal.shared_services import get_storage_service
+
+    settings = get_settings()
+    if settings.storage_backend != "s3":
+        logger.warning(
+            "Uploaded files are not purged: STORAGE_BACKEND is not s3",
+            workspace_id=workspace_id,
+            storage_backend=settings.storage_backend,
+        )
+        return None
+    backend: S3StorageBackend = get_storage_service().get_backend("s3")
+    return UploadedFiles(backend.client, settings.storage_bucket, workspace_id)
+
+
+async def _pages(files: UploadedFiles) -> AsyncIterator[list[dict[str, str]]]:
+    """List page by page in a thread, with a heartbeat after each."""
+    pages = files.pages()
+    while (page := await asyncio.to_thread(next, pages, None)) is not None:
+        activity.heartbeat()
+        yield page
+
+
+@activity.defn
+async def purge_uploaded_files(input: PurgeWorkspaceInput) -> int:
+    """Delete the workspace's original uploads from object storage (#464).
+
+    Must run before the documents are deleted: their rows tell whether some
+    uploads went to a bucket this service is not configured for. Those cannot be
+    deleted here, and the count, which looks only at the configured bucket,
+    would not see them.
+    """
+    from src.temporal.shared_services import get_db_service
+
+    files = _uploaded_files(input.workspace_id)
+    if files is None:
+        return 0
+
+    elsewhere = await get_db_service().count_uploads_outside_bucket(
+        input.workspace_id, files.bucket
+    )
+    if elsewhere:
+        raise RuntimeError(
+            f"{elsewhere} uploads of this workspace are not in the configured bucket "
+            f"{files.bucket!r}. Set STORAGE_BUCKET to the bucket that public-api uses "
+            "(AWS_S3_BUCKET), or see the purge runbook."
+        )
+
+    # List everything first. Deleting between pages can make a server skip some,
+    # because the next page starts at a key that is gone.
+    pages = [page async for page in _pages(files)]
+    deleted = 0
+    for page in pages:
+        deleted += await asyncio.to_thread(files.delete, page)
+        activity.heartbeat()
+    logger.info(
+        "Deleted uploaded files",
+        workspace_id=input.workspace_id,
+        bucket=files.bucket,
+        deleted=deleted,
+    )
+    return deleted
+
+
+@activity.defn
+async def count_uploaded_files(input: PurgeWorkspaceInput) -> UploadedFilesCheck:
+    """Count what is under the workspace's prefix, old versions included (#464).
+
+    Names the bucket, because files in any other bucket go unnoticed. Not
+    part of `verify_purge`, because purges that started before #464 still run
+    that activity and do not delete the files.
+    """
+    files = _uploaded_files(input.workspace_id)
+    if files is None:
+        return UploadedFilesCheck()
+
+    left = sum([len(page) async for page in _pages(files)])
+    return UploadedFilesCheck(bucket=files.bucket, left=left)
+
+
 @activity.defn
 async def purge_audit_logs(input: PurgeWorkspaceInput) -> int:
     """Delete Mongo audit_logs referencing this workspace, unless the operator opted to retain them.
@@ -333,6 +431,7 @@ async def record_purge_receipt(
         counts_before=counts_before,
         counts_after=counts_after,
         verified=verified,
+        uploaded_files_bucket=input.uploaded_files_bucket,
     )
 
 
