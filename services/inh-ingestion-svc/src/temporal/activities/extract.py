@@ -1773,7 +1773,8 @@ def _eml_attachments(
     in_related = part.get_content_subtype() == "related"
     in_alternative = in_alternative or part.get_content_subtype() == "alternative"
     for child in part.iter_parts():
-        if child.get_content_maintype() == "multipart":
+        # A multipart part can itself be the attachment, such as a saved message.
+        if child.get_content_maintype() == "multipart" and not child.is_attachment():
             yield from _eml_attachments(child, body, in_alternative)
         elif child is body:
             continue

@@ -265,6 +265,13 @@ class TestEmlAttachmentNames:
         result = _extract_eml_text(bytes(mail), "m.eml")
         assert result.metadata["attachments"] == {"count": 1, "names": ["ONE.pdf"]}
 
+    def test_multipart_attachment_counts_once_under_its_name(self):
+        report = self._multipart("alternative", self._text("Q3"), self._text("<p>Q3</p>", "html"))
+        report["Content-Disposition"] = 'attachment; filename="report.mime"'
+        mail = self._multipart("mixed", self._text("See attached."), report)
+        result = _extract_eml_text(bytes(mail), "m.eml")
+        assert result.metadata["attachments"] == {"count": 1, "names": ["report.mime"]}
+
     def test_images_shown_inside_the_html_body_are_not_attachments(self):
         logo = EmailMessage()
         logo.set_content(
