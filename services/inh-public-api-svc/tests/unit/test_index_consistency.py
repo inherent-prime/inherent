@@ -149,9 +149,18 @@ class TestIndexConsistencyDetector:
         assert report.orphaned_count == 1
         flagged = report.orphaned[0]
         assert flagged.document_id == "doc-orphaned"
-        assert flagged.chunk_count == 2
+        assert (flagged.chunk_count, flagged.vector_count) == (2, 0)
         assert flagged.content_hash is None
         assert flagged.ingested_at == "2026-07-04T09:20:37.512957+00:00"
+
+    async def test_document_that_lost_only_some_vectors_is_flagged(self):
+        """#223: the old delete stopped at 10,000 objects, so some could survive."""
+        db = _mock_database([_document("doc-partial", chunk_count=3)])
+        search = _search_service_with_counts({"doc-partial": 2})
+
+        report = await check_workspace_index_consistency(db, search, WS)
+
+        assert [(o.document_id, o.vector_count) for o in report.orphaned] == [("doc-partial", 2)]
 
     async def test_vectors_of_a_similar_document_do_not_hide_an_orphan(self):
         """#223: the word filter for "conv-ws-chat" returns "conv-ws-chat-2" rows."""

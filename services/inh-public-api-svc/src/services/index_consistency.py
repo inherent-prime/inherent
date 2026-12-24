@@ -56,7 +56,7 @@ _DOCUMENT_PAGE_SIZE = 100
 
 @dataclass
 class OrphanedDocument:
-    """A processed document with Postgres chunks but no Weaviate vectors.
+    """A processed document with fewer Weaviate vectors than Postgres chunks.
 
     Fields match exactly what issue #221 asks an operator to be able to read
     off the report: document id, name, chunk_count, ingested_at,
@@ -68,6 +68,7 @@ class OrphanedDocument:
     document_id: str
     name: str
     chunk_count: int
+    vector_count: int
     ingested_at: str | None
     content_hash: str | None
 
@@ -85,22 +86,23 @@ class ConsistencyReport:
         return len(self.orphaned)
 
 
-async def _has_vectors(
+async def _count_vectors(
     search_service: SearchService,
     *,
     workspace_id: str,
     user_id: str,
     document_id: str,
-) -> bool:
-    """Return True iff at least one Weaviate object exists for ``document_id``.
+) -> int:
+    """Count the Weaviate objects stored for ``document_id``.
 
     Compares the full document id (#223), so vectors of another document with
     a similar id never hide an orphan. A collection or tenant that was never
     created reads as zero vectors rather than raising.
     """
-    async for _ in search_service.iter_document_object_ids(workspace_id, user_id, document_id):
-        return True
-    return False
+    count = 0
+    async for ids in search_service.iter_document_object_ids(workspace_id, user_id, document_id):
+        count += len(ids)
+    return count
 
 
 async def check_workspace_index_consistency(
@@ -108,13 +110,16 @@ async def check_workspace_index_consistency(
     search_service: SearchService,
     workspace_id: str,
 ) -> ConsistencyReport:
-    """Find processed documents in ``workspace_id`` with Postgres chunks but
-    zero Weaviate vectors (#221).
+    """Find processed documents in ``workspace_id`` with fewer Weaviate
+    vectors than Postgres chunks: none at all (#221) or only some (#223).
+
+    Every chunk has exactly one vector, so the two counts must match. A
+    document being written during the scan can be flagged for a moment.
 
     A document only qualifies for the (comparatively expensive) per-document
     Weaviate check when it is ``status == "processed"`` AND
     ``chunk_count > 0`` — the exact precondition the issue's ghost documents
-    satisfy, and the only state in which "zero vectors" is ever a defect
+    satisfy, and the only state in which a missing vector is ever a defect
     rather than expected (in-flight or already-failed documents have no
     vectors by design).
 
@@ -144,22 +149,23 @@ async def check_workspace_index_consistency(
                 # Deleted between listing and this check — nothing to flag.
                 continue
 
-            has_vectors = await _has_vectors(
+            vector_count = await _count_vectors(
                 search_service,
                 workspace_id=workspace_id,
                 user_id=fields["user_id"],
                 document_id=document.id,
             )
-            if has_vectors:
+            if vector_count >= document.chunk_count:
                 continue
 
             chunks = await database.get_document_chunks_by_doc_id(document.id)
             lineage = build_lineage(document, chunks)
             logger.warning(
-                "Index consistency: processed document has no Weaviate vectors",
+                "Index consistency: processed document is missing Weaviate vectors",
                 document_id=document.id,
                 workspace_id=workspace_id,
                 chunk_count=document.chunk_count,
+                vector_count=vector_count,
                 content_hash=lineage.content_hash,
                 ingested_at=lineage.ingested_at,
             )
@@ -168,6 +174,7 @@ async def check_workspace_index_consistency(
                     document_id=document.id,
                     name=document.name,
                     chunk_count=document.chunk_count,
+                    vector_count=vector_count,
                     ingested_at=lineage.ingested_at,
                     content_hash=lineage.content_hash,
                 )

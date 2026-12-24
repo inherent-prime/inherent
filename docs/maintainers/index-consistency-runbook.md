@@ -52,9 +52,12 @@ uv --project services/inh-public-api-svc run python \
 ```
 
 Run from the repository root. The script is read-only against both stores.
+It flags every processed document with fewer vectors than chunks: none at all,
+or only some (left by deletes before #223). A document that is being written
+during the scan can show up once; run the scan again before you reindex it.
 For each flagged document it prints `document_id`, `name`, `chunk_count`,
-`ingested_at`, and `content_hash` — enough to answer directly, from the
-output, how many documents share a given backfill's timestamp with a null
+`vector_count`, `ingested_at`, and `content_hash` — enough to answer directly,
+from the output, how many documents share a given backfill's timestamp with a null
 `content_hash` (printed as its own "Backfill-signature summary" section).
 Exit code is `1` when anything is flagged (safe to wire into a monitoring
 job), `0` when the workspace(s) are clean.

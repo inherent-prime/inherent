@@ -16,7 +16,7 @@ import pytest
 
 from src.models.search import SearchRequest
 from src.services import search as search_module
-from src.services.index_consistency import _has_vectors
+from src.services.index_consistency import _count_vectors
 from src.services.search import (
     SearchService,
     _get_user_tenant_name,
@@ -113,10 +113,10 @@ async def test_delete_touches_only_the_exact_document(service, workspace, monkey
     for document_id, count in {DOC: 5, **SIMILAR}.items():
         await _store(service, workspace, document_id, count)
 
-    assert await _has_vectors(service, workspace_id=workspace, user_id=USER, document_id=DOC)
+    assert await _count_vectors(service, workspace_id=workspace, user_id=USER, document_id=DOC) == 5
     assert await service.delete_document_vectors(workspace, USER, DOC) == 5
     assert await _counts(service, workspace) == Counter(SIMILAR)
-    assert not await _has_vectors(service, workspace_id=workspace, user_id=USER, document_id=DOC)
+    assert await _count_vectors(service, workspace_id=workspace, user_id=USER, document_id=DOC) == 0
     assert await service.delete_document_vectors(workspace, USER, DOC) == 0
 
 
@@ -132,9 +132,8 @@ async def test_delete_spans_full_sized_pages(service, workspace):
 
 async def test_missing_tenant_is_already_clean_but_an_inactive_one_is_not(service, workspace):
     assert await service.delete_document_vectors(workspace, "never-uploaded", DOC) == 0
-    assert not await _has_vectors(
-        service, workspace_id=workspace, user_id="never-uploaded", document_id=DOC
-    )
+    never = {"workspace_id": workspace, "user_id": "never-uploaded", "document_id": DOC}
+    assert await _count_vectors(service, **never) == 0
 
     await _store(service, workspace, DOC, 1)
     name = _get_workspace_collection_name(workspace)

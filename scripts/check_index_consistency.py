@@ -4,8 +4,9 @@
 Answers the two data questions issue #221 asks for directly from its output:
 
 1. Which documents report ``status: processed`` with real Postgres chunks but
-   have ZERO objects in their workspace's Weaviate collection/tenant (invisible
-   to every search mode despite looking "ready").
+   have fewer objects than chunks in their workspace's Weaviate
+   collection/tenant: none (invisible to every search mode despite looking
+   "ready") or only some (#223).
 2. How many of those share a suspicious backfill signature: a fixed
    ``ingested_at`` timestamp with a NULL ``content_hash`` (the two things the
    real ingestion pipeline can never leave null/duplicated — see
@@ -67,13 +68,14 @@ def _print_report(report) -> None:
         f"\nWorkspace {report.workspace_id}: {report.documents_checked} document(s) checked"
     )
     if not report.orphaned:
-        print("  OK: no processed document is missing from the vector index.")
+        print("  OK: every processed document has all its vectors.")
         return
     print(f"  FOUND {report.orphaned_count} orphaned document(s):")
     for doc in report.orphaned:
         print(
             f"    - document_id={doc.document_id!r} name={doc.name!r} "
-            f"chunk_count={doc.chunk_count} ingested_at={doc.ingested_at!r} "
+            f"chunk_count={doc.chunk_count} vector_count={doc.vector_count} "
+            f"ingested_at={doc.ingested_at!r} "
             f"content_hash={doc.content_hash!r}"
         )
 
