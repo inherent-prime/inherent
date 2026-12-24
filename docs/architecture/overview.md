@@ -658,7 +658,11 @@ it. That retry path passes `supersede_running=False`
 default — because a dead-letter replay is a payload that already failed
 once, possibly superseded since by a corrected upload; superseding a
 healthy newer run with a stale replayed one would silently discard the
-newer content (§3.2's exact hazard, from the other direction).
+newer content (§3.2's exact hazard, from the other direction). The bulk
+`POST /dead-letter/retry` uses the same function
+(`src/services/dead_letter_replay.py`), which first closes the row if its
+document is known to be deleted (`expired`) or has a newer failure (`superseded`) or a
+newer success (`resolved`), so neither path can replay outdated content (#370).
 
 **Staging and the 4MB limit.** Temporal's gRPC transport caps a single
 payload at 4MB — too small for extracted text or chunk arrays from a large
@@ -672,7 +676,11 @@ Each workflow run gets its own staging rows, cleaned up in the workflow's
 doesn't run workflow code), a periodic 15-minute sweep
 (`_periodic_staging_cleanup`) is the actual safety net for a superseded
 run's orphaned staging rows, not the one-time startup sweep the #110 PR
-originally, and incorrectly, cited as sufficient
+originally, and incorrectly, cited as sufficient. The sweep asks Temporal
+whether each run older than 1 hour is over and never deletes rows of an open
+run (#370): no age limit works, because store attempts take up to 2 hours each
+and an activity can wait in a queue without limit. If Temporal is unreachable
+nothing is deleted; runs Temporal no longer knows are swept after 7 days
 ([`docs/developer/learnings.md` #110](../developer/learnings.md#110-a-fixed-workflow-id-turns-a-routine-race-into-a-10-minute-stall-and-terminating-a-workflow-doesnt-stop-its-work-2026-08-06)).
 
 **Compensating writes are themselves fallible — CLAUDE.md's governing rule.**

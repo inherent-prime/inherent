@@ -81,7 +81,8 @@ guarantee:
   instead of superseding: replaying a dead-lettered payload never terminates
   a healthy run for the same document, since the payload being replayed may
   be exactly the stale content that healthy run is correcting. A collision
-  there resets the job to `pending` and returns `500`.
+  there leaves the job retriable and returns `500`. The bulk retry
+  (`POST /dead-letter/retry`) follows the same rule for each job.
 
 ### Correcting a corpus that already forked
 

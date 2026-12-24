@@ -465,7 +465,13 @@ class TemporalWorkflowTrigger:
             )
 
     @logs_bound_to_message_correlation_id  # #411: trace id in every log line
-    async def trigger_workflow_async(self, message: dict, *, supersede_running: bool = True) -> str:
+    async def trigger_workflow_async(
+        self,
+        message: dict,
+        *,
+        supersede_running: bool = True,
+        dead_letter_job_id: int | None = None,
+    ) -> str:
         """Trigger a workflow without waiting for completion.
 
         This method starts a workflow and returns immediately with the
@@ -485,6 +491,8 @@ class TemporalWorkflowTrigger:
                 a collision raises WorkflowAlreadyStartedError as before this
                 fix, so the caller's existing handling (reset to pending,
                 surface an error) still applies unchanged.
+            dead_letter_job_id: The job this start replays (#370). The run
+                stops if that job is outdated by the time it starts.
 
         Returns:
             Workflow ID for tracking
@@ -528,6 +536,7 @@ class TemporalWorkflowTrigger:
         )
 
         workflow_input = self._build_workflow_input(upload_message, tenant_user_id)
+        workflow_input.dead_letter_job_id = dead_letter_job_id
 
         if self._client is None:
             raise RuntimeError("Temporal client not initialized")

@@ -79,6 +79,10 @@ class DocumentIngestionInput:
     # events without one and for workflows started before this field existed.
     correlation_id: str | None = None
 
+    # Set when this run replays a dead-letter job (#370): the run first checks
+    # that the job's payload is still the current one.
+    dead_letter_job_id: int | None = None
+
 
 @dataclass
 class WorkflowResult:

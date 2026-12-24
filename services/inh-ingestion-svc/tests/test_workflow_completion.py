@@ -614,3 +614,21 @@ class TestWorkflowResolvesDeadLetterOnSuccess:
         assert result.chunks_created == 3
         # The completion event must still fire despite the resolve failure.
         assert len(fake.calls_for("publish_completion")) == 1
+
+
+class TestDeadLetterReplayCheck:
+    @pytest.mark.asyncio
+    async def test_run_that_cannot_check_its_job_changes_nothing(self):
+        """#370: recording this as a new failure would make an old payload look current."""
+        from src.temporal.workflows import document_ingestion
+
+        fake = FakeWorkflowModule(
+            dict(HAPPY_OUTPUTS), raising={"check_dead_letter_replay": RuntimeError("db down")}
+        )
+        fake.patched = lambda _id: True
+        wf = document_ingestion.DocumentIngestionWorkflow()
+        with patch.object(document_ingestion, "workflow", fake):
+            with pytest.raises(RuntimeError, match="db down"):
+                await wf.run(make_workflow_input(dead_letter_job_id=7))
+
+        assert fake.calls == [("check_dead_letter_replay", 7)]

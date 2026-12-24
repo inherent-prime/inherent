@@ -1017,7 +1017,12 @@ endpoints live on the ingestion service (write/admin plane) and use `$INGEST_KEY
 **Status lifecycle:** `pending` (recorded, never retried) → `retrying` (a retry was triggered,
 `POST .../retry`) → `resolved` (a workflow run for this document completed successfully and the
 document is processed again) or `pending` again (the retry attempt itself failed to even start —
-see below) or `abandoned` (an operator gave up on it via `POST .../abandon`). `resolved` is set
+see below) or `abandoned` (an operator gave up on it via `POST .../abandon`). Two more states
+close a job that is no longer an open failure (#370): `superseded` (a newer job for the same
+document holds the current failure; it keeps the `retry_count`) and `expired` (the document was
+deleted). A job is only `expired` if the document is known to have existed when the job was
+recorded; jobs from older versions carry no such proof and stay `pending`. The worker closes such jobs every 60 seconds; list them with `status=superseded` or
+`status=expired`. `resolved` is set
 automatically — there is no endpoint for it. It is written best-effort by the document-ingestion
 workflow's success path, keyed on the job's `document_id`: a successful ingestion resolves every
 one of that document's rows in either unresolved status — `retrying` (#249) **and** `pending`
@@ -1059,7 +1064,7 @@ curl -s "$INGEST_BASE/dead-letter?workspace_id=$WORKSPACE_ID&status=pending&limi
       "workspace_id": "ws_local_001",
       "user_id": "user_local_001",
       "workflow_run_id": "ingest-3fa85f64-5717-4562-b3fc-2c963f66afa6",
-      "original_message": { "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "workspace_id": "ws_local_001" },
+      "original_message": { "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "workspace_id": "ws_local_001", "_document_existed": true },
       "error_message": "Embedding service timeout",
       "error_type": "TimeoutError",
       "retry_count": 0,
@@ -1111,9 +1116,57 @@ Returns **409** if the job is not in a retriable status — which now includes a
 auto-resolved because the document was repaired another way (#287), so a stale payload cannot be
 replayed over a healthy document. Returns **404** if missing or not owned by `workspace_id`,
 **500** if the re-trigger fails (and resets the job's status back to `pending` so
-it can be retried again). On success the job's status becomes `retrying`; it transitions on its
+it can be retried again). A job that cannot be replayed also returns **409**: a failed
+conversation flush, a message that is not a valid upload event, or a document known to be deleted. On success the job's status becomes `retrying`; it transitions on its
 own to `resolved` once the re-triggered workflow run completes successfully — see the status
 lifecycle note above.
+
+### Retry all pending jobs of a workspace
+
+Retries a workspace's `pending` jobs, newest first, with the same rules as the single retry. Each
+call examines at most `limit` jobs (1–200, default 50). To continue, pass the returned
+`next_before_id` as `before_id`; `null` means there is nothing left. A job that fails again gets a
+new, higher id, so this loop always ends.
+
+```bash
+curl -s -X POST "$INGEST_BASE/dead-letter/retry?workspace_id=$WORKSPACE_ID&limit=50" \
+  -H "X-API-Key: $INGEST_KEY" \
+  | jq .
+```
+
+**Expected response:**
+
+```json
+{
+  "workspace_id": "ws_local_001",
+  "examined": 2,
+  "retried": 1,
+  "skipped": 1,
+  "failed": 0,
+  "next_before_id": null,
+  "results": [
+    {
+      "job_id": 12,
+      "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+      "outcome": "retried",
+      "reason": null,
+      "workflow_id": "ingest-3fa85f64-5717-4562-b3fc-2c963f66afa6"
+    },
+    {
+      "job_id": 9,
+      "document_id": "conv_1f2e3d",
+      "outcome": "skipped",
+      "reason": "conversation flush: it has no source document to re-ingest",
+      "workflow_id": null
+    }
+  ]
+}
+```
+
+`retried` means the workflow was started, not that it finished. `skipped` starts nothing.
+`failed` means the workflow could not be started; the job stays retriable. One failing job never
+stops the others. Skipped conversation flushes and invalid messages stay `pending` until you
+abandon them.
 
 ### Abandon a job
 

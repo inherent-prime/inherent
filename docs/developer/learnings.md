@@ -346,6 +346,9 @@ its work.
   try/except/finally CAN observe). So every superseded re-index now orphans
   a row with no compensating cleanup until the worker happens to restart.
   Fixed with an actual periodic task (`_periodic_staging_cleanup`, 15 min).
+  That task then deleted rows of runs that were still open, because the 1-hour
+  age was never compared with the real run time (one Weaviate store attempt may
+  take 2 hours). It now asks Temporal whether the run is over (#370).
   Lesson: a citation to "existing infrastructure already handles this" is a
   claim, not a check — read the code path, don't infer it from a comment
   or a plausible-sounding name like "safety net."
