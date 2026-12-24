@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help setup quickstart env install validate up dev down restart ps logs health doctor bootstrap seed dev-seed check test test-fast require-stack test-integration test-benchmark test-retrieval-eval release-check release-images release-up release-down lint format-check type-check security-check clean graphify-hooks graphify-refresh check-index-consistency reindex-orphaned-document
+.PHONY: help setup quickstart env install validate up dev down restart ps logs health doctor bootstrap seed dev-seed check test test-fast require-stack test-db test-integration test-benchmark test-retrieval-eval release-check release-images release-up release-down lint format-check type-check security-check clean graphify-hooks graphify-refresh check-index-consistency reindex-orphaned-document
 
 COMPOSE              ?= docker compose
 PUBLIC_API_URL       ?= http://localhost:18000
@@ -154,14 +154,23 @@ dev-seed: bootstrap
 ## check: Run validation, lint, formatting, typing, security checks, and tests.
 check: validate lint format-check type-check security-check test
 
+# run-suite.sh <dir> <label> <floor> <command>: fails when fewer than <floor>
+# tests executed, because pytest also exits 0 when everything skipped (#375).
+# Floors sit a little under what runs without PostgreSQL. Raise them as suites
+# grow; never lower one to get a green run.
+RUN_SUITE            := bash scripts/dev/run-suite.sh
+
 ## test: Run tests for both services, inh-contracts, and the root-level suite.
+##       Without PostgreSQL about a third of the ingestion tests skip; the
+##       summary line shows how many. `make release-check` does not allow that.
 test:
-	@cd $(INGESTION_DIR) && uv run pytest
-	@cd $(PUBLIC_API_DIR) && uv run pytest
-	@cd $(CONTRACTS_DIR) && uv run pytest
-	@cd $(CLI_DIR) && uv run pytest
+	@$(RUN_SUITE) $(INGESTION_DIR) ingestion 850 uv run pytest
+	@$(RUN_SUITE) $(PUBLIC_API_DIR) public-api 1700 uv run pytest
+	@$(RUN_SUITE) $(CONTRACTS_DIR) contracts 490 uv run pytest
+	@$(RUN_SUITE) $(CLI_DIR) cli 120 uv run pytest
 	@echo "==> root tests/ (repo-level pins, e.g. Postgres init -- #183)"
-	@uvx 'pytest==9.0.2' tests/ -q
+	@# Skips here are parametrized "does not apply to this job" cases.
+	@SUITE_MAX_SKIP_PCT=30 $(RUN_SUITE) . root-tests 120 uvx 'pytest==9.0.2' tests/ -q
 
 ## test-fast: Fast offline unit profile for both services (no compose/slow/benchmark).
 ##            inh-contracts and the root suite have no such markers, so they
@@ -182,6 +191,18 @@ test-fast:
 ##                 failure instead of a silent all-skipped pass (#209).
 require-stack:
 	@bash scripts/dev/require-stack.sh
+
+# The ingestion tests delete rows, so full runs get their own database next to
+# the `make dev` one, never knowledge_base itself. Only the server is
+# configurable; TEST_DATABASE_URL from the shell or the make command line is
+# ignored on purpose (#375).
+TEST_DB_SERVER       ?= postgresql://postgres:postgres@localhost:15432
+test-db release-check: override export TEST_DATABASE_URL = $(TEST_DB_SERVER)/inherent_test
+
+## test-db: Recreate the throwaway test database, with all migrations applied.
+##          Uses the Compose PostgreSQL; override with TEST_DB_SERVER.
+test-db:
+	@bash scripts/dev/prepare-test-db.sh
 
 ## test-integration: Run Compose-backed integration tests (requires a running stack).
 ##                    Fails if the stack isn't up (require-stack) or if the
@@ -213,17 +234,31 @@ test-retrieval-eval: require-stack
 	@bash scripts/dev/run-compose-suite.sh $(PUBLIC_API_DIR) "compose and retrieval_eval" test-retrieval-eval
 
 ## release-check: Run the offline release-acceptance suites across both services.
+##                Needs PostgreSQL (see test-db; your dev data is not touched).
+##                Fails without it, and fails when a service or CLI suite skips
+##                more than 5% of its tests, instead of passing on hundreds of
+##                skips (#375). Root tests/ may skip 30%, see `test`.
 ##                Excludes the slow Compose e2e gate (run via integration.yml /
 ##                `make test-integration`). See docs/maintainers/release_acceptance_matrix.md.
-release-check: check
+# Target-specific, so the values also reach `check` and `test` below. The
+# public-api tests connect to DATABASE_URL: pin it to the same test database so
+# a value from the caller's shell can never point them somewhere else.
+release-check: override export DATABASE_URL = $(TEST_DATABASE_URL)
+release-check: export SUITE_MAX_SKIP_PCT = 5
+# The tests wait for the database, also under `make -j`, and are not run when it
+# could not be prepared, also under `make -k`.
+ifneq ($(filter release-check,$(MAKECMDGOALS)),)
+test: | test-db
+endif
+release-check: test-db check
 	@echo "==> public-api contract suite"
-	@cd $(PUBLIC_API_DIR) && uv run pytest -m contract
+	@$(RUN_SUITE) $(PUBLIC_API_DIR) public-api-contract 375 uv run pytest -m contract
 	@echo "==> public-api security suite"
-	@cd $(PUBLIC_API_DIR) && uv run pytest -m security
+	@$(RUN_SUITE) $(PUBLIC_API_DIR) public-api-security 175 uv run pytest -m security
 	@echo "==> ingestion eval suite"
-	@cd $(INGESTION_DIR) && uv run pytest -m eval
+	@$(RUN_SUITE) $(INGESTION_DIR) ingestion-eval 20 uv run pytest -m eval
 	@echo "==> ingestion failure-injection suite"
-	@cd $(INGESTION_DIR) && uv run pytest -m failure_injection
+	@$(RUN_SUITE) $(INGESTION_DIR) ingestion-failure-injection 19 uv run pytest -m failure_injection
 	@echo "==> Offline release-acceptance suites passed. Confirm the Compose e2e gate (integration.yml) before tagging."
 
 RELEASE_COMPOSE      ?= docker-compose.release.yml
@@ -234,7 +269,7 @@ INHERENT_VERSION     ?= latest
 ##                 requires human approval — this target documents the flow.
 release-images:
 	@echo "Images are published by .github/workflows/publish.yml. To cut a release:"
-	@echo "  1. Bump versions in the services/*/pyproject.toml that changed, run"
+	@echo "  1. Bump the shared version in the ingestion, public-api and cli pyproject.toml, run"
 	@echo "     'uv lock --project services/<svc>' for each, and cut CHANGELOG.md."
 	@echo "     Full checklist: docs/maintainers/releasing.md"
 	@echo "  2. Push a release-candidate tag, then the final tag:"
@@ -245,6 +280,9 @@ release-images:
 	@echo "     Required reviewers). Approve the run in the Actions tab to push:"
 	@echo "       ghcr.io/<owner>/ingestion-svc:<X.Y.Z>   (+ :latest on finals)"
 	@echo "       ghcr.io/<owner>/public-api-svc:<X.Y.Z>  (+ :latest on finals)"
+	@echo "  4. For a final tag, write the notes as a draft Release now:"
+	@echo "       gh release create v<X.Y.Z> --verify-tag --draft --title v<X.Y.Z> --notes-file <notes.md>"
+	@echo "     CI smoke-tests the published images, then publishes the draft."
 
 ## release-up: Start the self-contained stack from PUBLISHED images (no build).
 release-up:

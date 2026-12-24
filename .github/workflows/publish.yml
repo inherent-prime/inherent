@@ -15,6 +15,12 @@ name: Publish images and Python packages
 #      must be configured in repo Settings → Environments with "Required
 #      reviewers". GitHub pauses the job until a human approves — nothing is
 #      pushed to GHCR without that approval.
+#   4. `verify-published` pulls the images just pushed, boots
+#      docker-compose.release.yml with them and runs the smoke suite (#375).
+#   5. On a final tag, `github-release` publishes the maintainer's draft
+#      release, only after 4 passed; `release-consistency` then checks the
+#      result. Skip conditions live on jobs, never on single steps: a skipped
+#      job shows as skipped, a job with skipped steps shows as green.
 
 on:
   push:
@@ -27,12 +33,30 @@ permissions:
   packages: write
 
 jobs:
-  # The repository tag is release-level and intentionally decoupled from
-  # per-service pyproject.toml versions (docs/maintainers/releasing.md) — an
-  # image-only tag that doesn't bump the CLI is valid and must not block
-  # publishing inh-contracts. This job decides, once, whether *this* tag also
-  # carries a matching CLI release; build-cli/publish-cli skip the inherent
-  # leg (without failing) when it doesn't.
+  # A release whose packages carry another version makes /health/ready and
+  # whoami lie about the running engine (0.9.0 images reported 0.6.0, #410).
+  # Everything below needs this job, so a mismatched tag builds nothing.
+  check-versions:
+    name: check package versions match the tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # A branch dispatch has no tag to compare; the service, lockfile and
+      # changelog versions must still agree.
+      - name: Compare versions
+        run: |
+          args=()
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            args=(--tag "$GITHUB_REF_NAME")
+          fi
+          python3 scripts/check_release.py versions "${args[@]}"
+
+  # A final tag always matches the CLI version (check-versions above). A -rcN
+  # tag usually sits on the commit that already carries the final version, so
+  # the CLI wheel must not go out as that final version yet: this job decides,
+  # once, and build-cli/publish-cli skip the inherent leg when it doesn't match.
   check-cli-version:
     name: check inherent version matches tag
     runs-on: ubuntu-latest
@@ -56,14 +80,14 @@ jobs:
             echo "matches=true" >> "$GITHUB_OUTPUT"
           else
             echo "matches=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Tag $GITHUB_REF_NAME does not match inh-cli's pyproject version ($version) — this is an image-only release, so the inherent CLI wheel will not be built or published this run."
+            echo "::notice::Tag $GITHUB_REF_NAME does not match inh-cli's pyproject version ($version) — the inherent CLI wheel will not be built or published this run."
           fi
 
   # The CLI imports shared file-type contracts at runtime. Build both wheels so
   # a pip-installed CLI never depends on a checkout-only path source.
   build-cli:
     name: build ${{ matrix.package }} wheel
-    needs: check-cli-version
+    needs: [check-versions, check-cli-version]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -186,6 +210,7 @@ jobs:
   # populated here and reused by the publish stage for a fast second build.
   build:
     name: build ${{ matrix.image }}${{ matrix.suffix }}
+    needs: check-versions
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -336,3 +361,125 @@ jobs:
           build-args: ${{ matrix.build-args }}
           cache-from: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}${{ matrix.suffix }}
+
+  # Stage 3 -- test what consumers pull. CI everywhere else builds from source
+  # with docker-compose.yml; this is the only place the pushed images and
+  # docker-compose.release.yml run together (#375).
+  verify-published:
+    name: verify published images
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      COMPOSE_FILE: docker-compose.release.yml
+      # Throwaway values for a stack that lives and dies on this runner. The
+      # PostgreSQL password is the one the ingestion smoke test connects with.
+      POSTGRES_PASSWORD: postgres
+      WEAVIATE_API_KEY: verify-published-weaviate
+      INGESTION_API_KEY: verify-published-ingestion
+      INHERENT_API_KEY: ink_verify_published_stack
+      # CPU embedding on a runner is slow; same budget as e2e-smoke.yml.
+      INTEGRATION_TIMEOUT: "600"
+      # A smoke test that skips proves nothing about the images.
+      SUITE_MAX_SKIP_PCT: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      # The tags metadata-action pushed above: X.Y.Z[-rcN] for a tag,
+      # sha-<7 characters> for a branch dispatch.
+      - name: Select the pushed image tag
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="sha-${GITHUB_SHA::7}"
+          fi
+          echo "INHERENT_VERSION=$version" >> "$GITHUB_ENV"
+          echo "INHERENT_REGISTRY=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      # No registry login, on purpose: consumers pull anonymously. The revision
+      # label proves the tag points at this build, not at an older push.
+      - name: Pull the published images
+        run: |
+          docker compose pull --quiet
+          for image in ingestion-svc public-api-svc; do
+            ref="$INHERENT_REGISTRY/$image:$INHERENT_VERSION"
+            revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$ref")
+            if [ "$revision" != "$GITHUB_SHA" ]; then
+              echo "::error::$ref was built from '$revision', expected $GITHUB_SHA"
+              exit 1
+            fi
+          done
+
+      - name: Boot the release stack
+        run: docker compose up -d --wait
+
+      - name: Services report the released version
+        run: python3 scripts/check_release.py running
+
+      # Same principals the smoke tests use on the source stack.
+      - name: Bootstrap test workspaces and API keys
+        run: make bootstrap
+
+      - name: Public API smoke tests
+        run: >-
+          bash scripts/dev/run-suite.sh services/inh-public-api-svc published-public-api 10
+          uv run --frozen --extra dev --group dev pytest -m "smoke and compose" -v --no-cov -rs
+
+      - name: Ingestion smoke tests
+        run: >-
+          bash scripts/dev/run-suite.sh services/inh-ingestion-svc published-ingestion 1
+          uv run --frozen --extra dev --group dev pytest -m "smoke and compose" -v --no-cov -rs
+
+      - name: Dump Compose logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          echo "### ingestion (full)"; docker compose logs --no-color inh-ingestion-svc || true
+          echo "### other services (tail)"; docker compose logs --no-color --tail=200 || true
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  # Stage 4 -- the maintainer writes the notes as a DRAFT release
+  # (docs/maintainers/releasing.md); this job is what makes it public. No
+  # draft, or a draft that misses a migration, fails here: fix the draft and
+  # re-run this job. Candidates (-rcN) get no GitHub Release from here.
+  github-release:
+    name: publish the GitHub Release
+    needs: verify-published
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # read the draft and publish it
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags, for the list of new migrations
+
+      - name: Check the draft before publishing it
+        run: python3 scripts/check_release.py published --tag "$GITHUB_REF_NAME" --allow-draft
+
+      - name: Publish the draft
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  # Called directly because a release published with the workflow token does not
+  # trigger other workflows, so release-consistency.yml would never see it.
+  release-consistency:
+    name: release consistency
+    needs: github-release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-consistency.yml
+    with:
+      tag: ${{ github.ref_name }}

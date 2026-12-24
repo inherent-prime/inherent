@@ -5,7 +5,9 @@ search:
 
 # Releasing
 
-This repository does not assume an automated release train.
+A maintainer starts every release and approves the publish. The checks after
+that are automated and fail closed: a check that cannot run fails or shows as
+skipped, it never passes.
 
 ## Versioning
 
@@ -28,12 +30,15 @@ note. Use patch only for fixes.
   move together: they share ONE version, which every release bumps in all
   three `pyproject.toml` files (and `uv.lock`) even if one package did not
   change. `/health/ready` reports this version, so a stale one misleads
-  operators (#410). `tests/test_package_versions.py` enforces it.
+  operators (#410). `scripts/check_release.py versions` requires the three
+  versions, their `uv.lock` entries and the newest `CHANGELOG.md` release to be
+  equal. It runs in every CI run (`tests/test_package_versions.py`) and, with
+  the pushed tag, as the first job of `publish.yml`.
 - **Contracts** (`inh-contracts`) keeps its own independent SemVer, because it
   is the wire/schema contract that consumers pin: a breaking schema change is a
   major bump even when the services stay at `0.x`.
-- The git tag `vX.Y.Z` is repository-level (see
-  [Image tags vs. service versions](#image-tags-vs-service-versions)).
+- The git tag `vX.Y.Z` must equal the shared version (see
+  [Image tags and service versions](#image-tags-and-service-versions)).
 
 ## Release Checklist
 
@@ -41,16 +46,22 @@ note. Use patch only for fixes.
    `pyproject.toml` files (see [Versioning](#versioning)), then regenerate each
    `uv.lock` (`uv lock --project services/<svc>`) — the lock pins the version
    and the images build from it (#226). Bump `inh-contracts` only when its
-   schemas changed. This is about **package** versions; the published image tag is the repository-level
-   git tag and stays decoupled (see
-   [Image tags vs. service versions](#image-tags-vs-service-versions)).
+   schemas changed. Do this in the same change that cuts the changelog
+   (step 4); CI fails when only one of the two is done. Check before tagging:
+   ```bash
+   python3 scripts/check_release.py versions --tag vX.Y.Z
+   ```
 1. Confirm README and service docs match the shipped behavior.
 2. Run the offline release-acceptance suites in one shot:
    ```bash
    make release-check
    ```
    This runs `make check` plus the public-api `contract` + `security` suites and
-   the ingestion `eval` + `failure_injection` suites. The slow Compose e2e gate
+   the ingestion `eval` + `failure_injection` suites. It needs PostgreSQL
+   (`docker compose up -d --wait postgres`) and runs in its own throwaway
+   database there, not in your dev data. It fails without PostgreSQL, when a
+   suite runs fewer tests than its floor, or when a service or CLI suite skips
+   more than 5% (root `tests/`: 30%). The slow Compose e2e gate
    is **not** part of this target — it runs in CI via `integration.yml` (or
    locally via `make dev` + `make test-integration`).
 3. Confirm the latest `integration.yml` (Compose e2e gate) and coverage floors
@@ -61,19 +72,28 @@ note. Use patch only for fixes.
    release-tagging rule, every shipped change is already listed — do not
    reconstruct history at release time.
 5. Tag from a clean commit history that does not include unpublished or private planning artifacts (`docs/superpowers/` specs and plans are public by policy).
-6. Publish the GitHub Release after pushing the final tag:
+6. Write the GitHub Release as a **draft** right after pushing the final tag:
    ```bash
-   gh release create vX.Y.Z --verify-tag \
+   gh release create vX.Y.Z --verify-tag --draft \
      --title "vX.Y.Z" \
      --notes-file <notes.md>
    ```
+   Do not publish it yourself: `publish.yml` does, once the published images
+   pass their checks (see [Cutting an image release](#cutting-an-image-release)).
    The title is the bare tag — no codename, no theme, no ` — <name>` suffix.
    The notes body is the changelog section condensed to one-line bullets:
    lead with a package-versions line, then Added/Changed/Fixed/Security/
    Breaking/Upgrade category headings (each bullet ending `(#PR)`), and close
    with a link to `CHANGELOG.md`. No prose intro, no TL;DR, no emoji beyond
-   `⚠️` on breaking bullets — an agent should be able to scan it. `-rcN` tags
-   get `--prerelease`.
+   `⚠️` on breaking bullets — an agent should be able to scan it.
+   The **Upgrade** section must name every migration new since the last
+   **published** release by number (`026`, or a range such as `022–025`). Skip
+   versions whose release failed: users never upgraded through them.
+   ```bash
+   git diff --name-only --diff-filter=A v<last published> vX.Y.Z -- '*/migrations/*.sql'
+   ```
+   When deployment files changed, also add the result of the
+   [manual VM check](#manual-vm-check).
 7. Verify the `Docs` workflow deployed green on `main` and the site's
    Release Notes page shows the new version.
 
@@ -94,14 +114,15 @@ republished — `docker-compose.release.yml` pulls them from their own public
 registries. Consumers run the stack with that file (see the README
 "Run from published images" section).
 
-### Image tags vs. service versions
+### Image tags and service versions
 
-The published **image tag is a repository-level release version** taken from the
-pushed git tag (`vX.Y.Z`). It is intentionally decoupled from the per-service
-`pyproject.toml` versions, because one release publishes **both** images under a
-single coordinated tag and `docker-compose.release.yml` selects them with one
-`INHERENT_VERSION`. The service `pyproject.toml` versions remain independent
-package versions and do not have to match the release tag.
+The published image tag comes from the pushed git tag. One release publishes
+**both** images under it, and `docker-compose.release.yml` selects them with one
+`INHERENT_VERSION`. `/health/ready`, `whoami` and the ingestion `/health` report
+the shared package version, so the two must be equal: `publish.yml` refuses a
+`vX.Y.Z` tag before building anything when they differ. A `vX.Y.Z-rcN` tag may
+carry the final version `X.Y.Z` (candidate and final are usually the same
+commit) or `X.Y.ZrcN`.
 
 ### Approval gate (required, one-time setup)
 
@@ -122,7 +143,9 @@ job runs without pausing.
    git tag vX.Y.Z-rc1 && git push origin vX.Y.Z-rc1   # candidate
    ```
    A `-rcN` tag publishes `:X.Y.Z-rcN` only — it never moves `:latest`.
-3. When the candidate is accepted, push the final tag:
+3. When the candidate is accepted (including the
+   [manual VM check](#manual-vm-check), if this release needs it), push the final
+   tag:
    ```bash
    git tag vX.Y.Z && git push origin vX.Y.Z           # final
    ```
@@ -130,70 +153,71 @@ job runs without pausing.
 4. In both cases, the workflow pauses on the `release-publish` environment until
    a reviewer approves the run in the **Actions** tab. Nothing is pushed to GHCR
    without that approval.
-5. **No automated post-publish e2e runs.** End-to-end testing lives entirely
-   in `integration.yml` (GitHub Actions, full Compose stack on the runner),
-   which gates every merge to `main` — so the release commit is already
-   e2e-tested **as source**.
-6. **What that leaves unverified, and what to do about it.** `integration.yml`
-   builds from source with `docker-compose.yml`. It does not exercise the
-   published GHCR images, `docker-compose.release.yml` (localhost-bound
-   datastores, Weaviate API-key auth, required-secret guards), or any real VM.
-   Before announcing a release, run the published-image smoke check below at
-   minimum; for a release with deploy-shaped changes, also run the release
-   stack on a fresh VM.
-7. **Publish a GitHub Release from the final tag** (Releases → Draft a new
-   release → pick `vX.Y.Z`). Title it exactly `vX.Y.Z` — bare tag, no theme
-   or codename, matching step 6 of the
-   [Release Checklist](#release-checklist) and the published v0.4.1/v0.5.0
-   releases. A theme belongs in the annotated **tag message**, not the
-   release title. Use the release-notes format from step 6, and link the
-   matching `CHANGELOG.md` entry. Writing notes into
-   the tag message or CHANGELOG alone does not make them visible — the
-   Releases tab is where consumers actually look, and the tagged git object
-   and GHCR package page do not surface either on their own (#112).
+5. After the push, `verify-published` pulls the exact images just published
+   (anonymously, as a consumer does), boots `docker-compose.release.yml` with
+   them, checks that both services report the released version, and runs the
+   `smoke and compose` suites with no skips allowed. It runs for candidates too.
+   If it fails, do not announce the version: fix on `main` and release the next
+   patch or candidate. The push has already moved `:latest` on a final tag, so
+   always get a candidate through this job first.
+6. On a final tag, `github-release` then checks the draft from step 6 of the
+   [Release Checklist](#release-checklist) and publishes it. It fails when the
+   draft is missing or its Upgrade section misses a migration: fix the draft and
+   re-run the failed job.
+7. `release-consistency` confirms the result: tag, `CHANGELOG.md` section,
+   published Release, both images (every platform built from the tagged commit)
+   and the migration list. The same check runs daily for the newest `CHANGELOG.md` release, so a changelog cut without a tag
+   or Release turns red the next day, and also when someone publishes a Release
+   by hand. Run it yourself:
+   ```bash
+   python3 scripts/check_release.py published --tag vX.Y.Z
+   ```
+
+Candidates get no GitHub Release from the workflow. If you want one, create it
+with `--prerelease` after `verify-published` passed.
+
+**Not covered by these jobs:** the arm64 images and the
+`ingestion-svc:<tag>-asr` variant are published but not booted, and nothing runs
+on a real VM. That is what the check below is for.
 
 `make release-images` prints these steps.
 
-### Published-image parity
+### Manual VM check
 
-Local `act`, a manual VM pass, and anyone running
-`docker-compose.release.yml` all pull the **published**
-`ghcr.io/inherent-prime/public-api-svc:${INHERENT_VERSION:-latest}` — not
-workspace source. The smoke check below is the only automated-ish verification that what shipped matches what CI tested, so
-treat it as required on every release rather than only before an `act` run.
-
-If Weaviate has API-key auth enabled (release compose) but the image’s
-`SearchService` does not send `Authorization: Bearer`, compose e2e fails with
-public-api 500 / Weaviate 401: the published image is stale, so republish it.
-
-**Republish:** run workflow **Publish images** via `workflow_dispatch` (or push
-a `v*` tag). Publish requires `release-publish` environment approval. Prefer
-also republishing `ingestion-svc` in the same workflow run (matrix already
-builds both).
-
-**Smoke (required on every release, and before re-running act):**
+Run this on the release candidate when deployment files changed since the last
+published release:
 
 ```bash
-docker pull ghcr.io/inherent-prime/public-api-svc:X.Y.Z
-docker run --rm --entrypoint grep \
-  ghcr.io/inherent-prime/public-api-svc:X.Y.Z \
-  -n 'Bearer {self._api_key}' \
-  /app/services/inh-public-api-svc/src/services/search.py
+git diff --name-only v<last published> vX.Y.Z-rcN -- docker-compose.release.yml \
+  '*Dockerfile' services/inh-cli/src/inh_cli/stack.py docs/deploy/
 ```
 
-Expect a matching line. No match → do not announce the release; republish from
-current `main` first. Run it against the exact tag you published, not
-`:latest` — a final tag moves `:latest`, but an `-rcN` does not, so `:latest`
-can silently be a different build than the one under test.
+No output: skip it. Otherwise use a fresh VM set up as in
+[docs/deploy/production.md](../deploy/production.md), with the candidate's
+images, one uploaded document and a TLS reverse proxy:
 
-Worth also confirming the bumped versions actually landed inside the image,
-since `uv.lock` pins them and the images build from the lock (#226):
+- [ ] **Reboot:** `sudo reboot`, then without touching the stack:
+  `docker ps` shows the services healthy and search still finds the document.
+- [ ] **Exposed ports:** `nmap -Pn -p- <vm-ip>` from another machine shows only
+  SSH, the proxy (80/443), and `18000` if the firewall does not block it.
+  Databases, Temporal, ingestion and metrics must not appear.
+- [ ] **TLS:** `curl -fsS https://<host>/health` works without `-k`, and plain
+  HTTP redirects or is refused.
+- [ ] **Full disk:** fill it (`fallocate -l <free space> /var/tmp/fill`) and
+  upload a document. It must be rejected or end as `failed`, never `processed`
+  without being searchable. Delete the file, restart the stack if needed: a new
+  upload becomes searchable and the old document is still found.
 
-```bash
-docker run --rm --entrypoint grep \
-  ghcr.io/inherent-prime/ingestion-svc:X.Y.Z \
-  -m1 -n '^version' /app/services/inh-ingestion-svc/pyproject.toml
-```
+Record the outcome under **Upgrade** in the GitHub Release, for example
+`- VM check on v0.10.0-rc1: reboot, ports, TLS, full disk passed`. If an item
+failed or was skipped, say so there with the reason.
+
+### Republishing images
+
+Run the publish workflow via `workflow_dispatch` on the tag. It rebuilds and
+pushes all images, needs the `release-publish` approval, and runs
+`verify-published` again. On a branch it pushes `branch-<name>` and
+`sha-<commit>` tags and verifies the `sha-<commit>` ones.
 
 ## Publishing Python packages
 

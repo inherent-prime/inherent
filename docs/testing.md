@@ -37,14 +37,30 @@ are normalized across all three services — see
 ## Postgres and what a local run actually covers
 
 `ci.yml` runs `service-checks` with a live Postgres service container. Locally,
-without Postgres up, both services' suites **skip** (not fail) every test
+without Postgres up, the ingestion suite **skips** (not fails) every test
 that needs a database connection, with reason `PostgreSQL not available` — a
 local `make test`/`make check` green does **not** mean the full offline suite
 ran. Measured on a laptop with no Postgres: `inh-ingestion-svc` alone shows
 **382 passed, 365 skipped** (357 of those skips are `PostgreSQL not
-available`). To run the full suite locally (matching CI), start Postgres
-first, e.g. `docker compose up -d postgres` or `make dev`, then re-run
-`uv run pytest` (or `make test`) against that database.
+available`). To run the full suite locally (matching CI), give the tests their
+own database on the Compose PostgreSQL. **Never point them at
+`knowledge_base`:** the ingestion tests delete `test_*` workspaces and their
+API keys and audit records.
+
+```bash
+docker compose up -d --wait postgres
+make test-db        # (re)creates the database inherent_test, applies all migrations
+export TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:15432/inherent_test
+export DATABASE_URL=$TEST_DATABASE_URL   # read by the public-api tests, which fail without it
+make test
+```
+
+`make test` prints how many tests ran and skipped per suite, and fails when a
+suite runs fewer than its floor. `make release-check` is strict: it runs
+`make test-db` itself and always uses that database, fails without PostgreSQL,
+and fails when a service or CLI suite skips more than 5% of its tests (#375).
+Root `tests/` may skip up to 30%: its skips are parametrized cases that do not
+apply to a given workflow job.
 
 ## Expected runtime
 
@@ -151,7 +167,7 @@ Each of these:
    a non-zero exit and an actionable message** ("Run `make dev` first")
    *before* pytest ever starts.
 2. Even once the stack passes that check, wraps the pytest invocation via
-   `scripts/dev/run-compose-suite.sh`, which reads pytest's own JUnit report
+   `scripts/dev/run-compose-suite.sh` (built on `run-suite.sh`), which reads pytest's own JUnit report
    and fails the target if it executed **zero** tests — i.e. every selected
    test skipped for some other reason (a partially-up stack, a marker
    expression that matched nothing, a fixture skip unrelated to
@@ -219,10 +235,12 @@ the slower live E2E suites (tenancy, lifecycle, event-durability) remains
 running in the post-merge lane; dead-letter recovery is the one suite that
 is entirely post-merge, none of it in `smoke`.
 
-**Not covered in CI:** the published GHCR images, `docker-compose.release.yml`
-itself (localhost-bound datastores, Weaviate API-key auth, required-secret
-guards), and real-VM behaviour. Verify those manually before a release with the
-published-image smoke check in [releasing](maintainers/releasing.md#cutting-an-image-release).
+**Published images:** the lanes above build from source. The pushed GHCR images
+and `docker-compose.release.yml` are smoke-tested together by the
+`verify-published` job in `publish.yml`, on every release and candidate, before
+the GitHub Release goes public. Not covered anywhere: the arm64 images, the
+`-asr` image and real-VM behaviour (see
+[releasing](maintainers/releasing.md#cutting-an-image-release)).
 
 The stdio MCP test builds the server in-process and needs direct datastore
 access (`localhost:15432` / `:27018` / `:18080`), so it runs against dev

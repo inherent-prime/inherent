@@ -286,7 +286,11 @@ async def cleanup_test_data(db_service: DatabaseService):
             )
             for eval_table in DatabaseService._EVAL_TABLES:
                 session.execute(
-                    text(f"DELETE FROM {eval_table} WHERE workspace_id LIKE 'test_%'")  # noqa: S608
+                    text(
+                        f"DELETE FROM {eval_table} "  # noqa: S608
+                        "WHERE workspace_id LIKE :pattern ESCAPE '\\'"
+                    ),
+                    {"pattern": _TEST_LIKE},
                 )
     except Exception:
         pass  # Ignore cleanup errors

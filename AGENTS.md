@@ -71,6 +71,14 @@ While picking selectively pick based on what target we are chasing for now.
   line; close with a link to `CHANGELOG.md`. No paragraph intro, no "TL;DR",
   no emoji beyond `⚠️` on breaking bullets. Write for an agent scanning it.
 
+## Gates fail closed
+
+- A required check that cannot run must fail or show as skipped, never pass.
+- Workflows: put skip conditions on the job (`if:` of the job), never on single
+  steps. A job whose steps all skipped is green.
+- Test suites: exit code 0 also means "everything skipped". Run gating suites
+  through `scripts/dev/run-suite.sh`, which counts executed tests.
+
 ## Writing Standards
 
 - Be concise and direct - remove unneccessary adjective and verbose descriptions
