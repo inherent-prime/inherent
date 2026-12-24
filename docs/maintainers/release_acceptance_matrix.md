@@ -27,13 +27,14 @@ See also: [docs/testing.md](../testing.md) (profiles + markers) and
 | 7 | inh-ingestion  | Failure injection           | `uv run pytest -m failure_injection`                         | Graceful degradation under dependency failure. |
 | 8 | inh-contracts  | Contract/schema             | `uv run pytest`                                               | Shared event + naming contracts remain stable. |
 
-`make release-check` starts by checking for a migrated PostgreSQL
-(`scripts/dev/require-test-db.sh`) and stops if there is none; before #375 it
-passed with hundreds of tests skipped. Every suite runs through
-`scripts/dev/run-suite.sh`, which reads pytest's JUnit report and fails when
-fewer tests executed than the suite's floor in the `Makefile`, or when more than
-5% skipped. The remaining skips are the optional OCR and ASR extras, which have
-their own CI lanes.
+`make release-check` first recreates a throwaway, fully migrated database
+(`inherent_test`, `scripts/dev/prepare-test-db.sh`) and stops without
+PostgreSQL; before #375 it passed with hundreds of tests skipped. It never uses
+the `make dev` data. Every suite runs through `scripts/dev/run-suite.sh`, which
+reads pytest's JUnit report and fails when fewer tests executed than the suite's
+floor in the `Makefile`, or when more than 5% skipped. The remaining skips are
+the optional OCR and ASR extras, which have their own CI lanes. Root `tests/`
+may skip 30%: those are parametrized cases that do not apply to a workflow job.
 
 > `make check` (#1) already runs each service's default `pytest`
 > (`-m 'not compose'`, with coverage), so #2 and #5 are covered by it; they are
@@ -108,8 +109,8 @@ GitHub Release is published only after the first one passes:
 | Job                   | Checks |
 | --------------------- | ------ |
 | `verify-published`    | The pushed images, pulled anonymously, boot with `docker-compose.release.yml`, report the released version, and pass `-m "smoke and compose"` for both services with zero skips |
-| `github-release`      | The draft Release exists and its Upgrade section lists every new migration; then publishes it |
-| `release-consistency` | Tag, `CHANGELOG.md` section, published Release and both images exist and agree; also daily and on manually published Releases |
+| `github-release`      | The draft Release exists and its Upgrade section lists every migration new since the last published release; then publishes it |
+| `release-consistency` | Tag, `CHANGELOG.md` section, published Release and both images exist and agree, and the images were built from the tagged commit; also daily and on manually published Releases |
 
 ## README claim → covering tests
 

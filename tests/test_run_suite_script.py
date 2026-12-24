@@ -107,13 +107,14 @@ def test_release_check_stops_when_the_database_check_fails(tmp_path: Path) -> No
             **os.environ,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "MAKEFLAGS": "",
-            "TEST_DATABASE_URL": "postgresql://test-db",
-            "DATABASE_URL": "postgresql://some-other-db",
+            "TEST_DB_SERVER": "postgresql://test-server",
+            # What a developer may have exported: tests delete rows, so neither
+            # of these may win over the throwaway database.
+            "TEST_DATABASE_URL": "postgresql://test-server/knowledge_base",
+            "DATABASE_URL": "postgresql://test-server/knowledge_base",
         },
     )
     assert proc.returncode != 0
-    assert "needs a migrated PostgreSQL" in proc.stderr
-    # One call only, and the caller's own DATABASE_URL does not leak through.
-    assert calls.read_text().splitlines() == [
-        "run python - postgresql://test-db postgresql://test-db"
-    ]
+    assert "needs PostgreSQL" in proc.stderr
+    database = "postgresql://test-server/inherent_test"
+    assert calls.read_text().splitlines() == [f"run python - {database} {database}"]

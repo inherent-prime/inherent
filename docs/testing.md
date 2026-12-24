@@ -42,21 +42,25 @@ that needs a database connection, with reason `PostgreSQL not available` — a
 local `make test`/`make check` green does **not** mean the full offline suite
 ran. Measured on a laptop with no Postgres: `inh-ingestion-svc` alone shows
 **382 passed, 365 skipped** (357 of those skips are `PostgreSQL not
-available`). To run the full suite locally (matching CI), start Postgres
-first with the migrations applied, then point the tests at it (they default to
-port 5432, Compose publishes 15432):
+available`). To run the full suite locally (matching CI), give the tests their
+own database on the Compose PostgreSQL. **Never point them at
+`knowledge_base`:** the ingestion tests delete `test_*` workspaces and their
+API keys and audit records.
 
 ```bash
-docker compose up -d postgres postgres-init
-export TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:15432/knowledge_base
+docker compose up -d --wait postgres
+make test-db        # (re)creates the database inherent_test, applies all migrations
+export TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:15432/inherent_test
 export DATABASE_URL=$TEST_DATABASE_URL   # read by the public-api tests, which fail without it
 make test
 ```
 
 `make test` prints how many tests ran and skipped per suite, and fails when a
-suite runs fewer than its floor. `make release-check` is strict: it uses that
-Compose database by default, fails when PostgreSQL is missing or not migrated,
-and fails when a suite skips more than 5% of its tests (#375).
+suite runs fewer than its floor. `make release-check` is strict: it runs
+`make test-db` itself and always uses that database, fails without PostgreSQL,
+and fails when a service or CLI suite skips more than 5% of its tests (#375).
+Root `tests/` may skip up to 30%: its skips are parametrized cases that do not
+apply to a given workflow job.
 
 ## Expected runtime
 

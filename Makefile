@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help setup quickstart env install validate up dev down restart ps logs health doctor bootstrap seed dev-seed check test test-fast require-stack require-test-db test-integration test-benchmark test-retrieval-eval release-check release-images release-up release-down lint format-check type-check security-check clean graphify-hooks graphify-refresh check-index-consistency reindex-orphaned-document
+.PHONY: help setup quickstart env install validate up dev down restart ps logs health doctor bootstrap seed dev-seed check test test-fast require-stack test-db test-integration test-benchmark test-retrieval-eval release-check release-images release-up release-down lint format-check type-check security-check clean graphify-hooks graphify-refresh check-index-consistency reindex-orphaned-document
 
 COMPOSE              ?= docker compose
 PUBLIC_API_URL       ?= http://localhost:18000
@@ -192,10 +192,16 @@ test-fast:
 require-stack:
 	@bash scripts/dev/require-stack.sh
 
-## require-test-db: Pre-flight guard for release-check -- fails unless a
-##                  migrated PostgreSQL answers at TEST_DATABASE_URL (#375).
-require-test-db:
-	@bash scripts/dev/require-test-db.sh
+# The ingestion tests delete rows, so full runs get their own database next to
+# the `make dev` one, never knowledge_base itself. Only the server is
+# configurable; an exported TEST_DATABASE_URL is ignored on purpose (#375).
+TEST_DB_SERVER       ?= postgresql://postgres:postgres@localhost:15432
+test-db release-check: export TEST_DATABASE_URL = $(TEST_DB_SERVER)/inherent_test
+
+## test-db: Recreate the throwaway test database, with all migrations applied.
+##          Uses the Compose PostgreSQL; override with TEST_DB_SERVER.
+test-db:
+	@bash scripts/dev/prepare-test-db.sh
 
 ## test-integration: Run Compose-backed integration tests (requires a running stack).
 ##                    Fails if the stack isn't up (require-stack) or if the
@@ -227,19 +233,18 @@ test-retrieval-eval: require-stack
 	@bash scripts/dev/run-compose-suite.sh $(PUBLIC_API_DIR) "compose and retrieval_eval" test-retrieval-eval
 
 ## release-check: Run the offline release-acceptance suites across both services.
-##                Needs PostgreSQL: by default the one `make dev` starts, or set
-##                TEST_DATABASE_URL. Fails without it, and fails when a suite
-##                skips more than 5% of its tests, instead of passing on
-##                hundreds of skips (#375).
+##                Needs PostgreSQL (see test-db; your dev data is not touched).
+##                Fails without it, and fails when a service or CLI suite skips
+##                more than 5% of its tests, instead of passing on hundreds of
+##                skips (#375). Root tests/ may skip 30%, see `test`.
 ##                Excludes the slow Compose e2e gate (run via integration.yml /
 ##                `make test-integration`). See docs/maintainers/release_acceptance_matrix.md.
 # Target-specific, so the values also reach `check` and `test` below. The
 # public-api tests connect to DATABASE_URL: pin it to the same test database so
 # a value from the caller's shell can never point them somewhere else.
-release-check: export TEST_DATABASE_URL ?= postgresql://postgres:postgres@localhost:15432/knowledge_base
 release-check: export DATABASE_URL = $(TEST_DATABASE_URL)
 release-check: export SUITE_MAX_SKIP_PCT = 5
-release-check: require-test-db check
+release-check: test-db check
 	@echo "==> public-api contract suite"
 	@$(RUN_SUITE) $(PUBLIC_API_DIR) public-api-contract 375 uv run pytest -m contract
 	@echo "==> public-api security suite"
