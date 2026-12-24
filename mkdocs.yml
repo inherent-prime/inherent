@@ -52,6 +52,17 @@ markdown_extensions:
 
 plugins:
   - search
+  # Renamed, moved or removed a page? Add "old.md: new.md" here in the same PR,
+  # or every link to the old URL breaks (#313). Point older entries straight at
+  # the new page too: a target must be a page that exists now.
+  - redirects:
+      redirect_maps:
+        getting-started/production.md: deploy/production.md
+        getting-started/deploy-hetzner.md: deploy/production.md
+        getting-started/local-vm-test.md: getting-started/local.md
+        deploy/azure.md: deploy/production.md
+        deploy/azure-dr-runbook.md: deploy/production.md#9-back-up-your-data
+        audit/act-hetzner-e2e-weaviate-401.md: testing.md
 
 # Internal artifacts never published to the site.
 # /README.md would collide with index.md (both map to site root).

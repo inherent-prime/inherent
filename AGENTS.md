@@ -57,6 +57,8 @@ While picking selectively pick based on what target we are chasing for now.
   release time the docs are already current: releasing is rename + tag +
   publish (see [docs/maintainers/releasing.md](docs/maintainers/releasing.md)),
   never a catch-up docs sweep.
+- Renaming, moving, or removing a page under `docs/` adds a redirect for its old
+  URL in the same PR (`redirect_maps` in `mkdocs.yml`).
 - **Naming — bare version, no codenames.** Release titles, git tags, and
   `CHANGELOG.md` version headings are the version and nothing else:
   `v0.5.0` / `## [0.5.0] — 2026-07-13`. Never a marketing codename or theme

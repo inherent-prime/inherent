@@ -51,3 +51,6 @@ filename already recorded** in `_migrations`, then records each one it applies.
    the data implications.
 4. Never edit a migration that has already shipped — its effect is recorded by
    filename and existing databases will not re-run it.
+5. New tables are readable and writable by the least-privilege role
+   `inherent_app` (`scripts/postgres/create_app_role.sql`, #335). If the
+   services must not write a table, revoke it there, as for `api_keys`.
