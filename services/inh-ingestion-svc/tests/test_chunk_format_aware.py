@@ -629,6 +629,13 @@ class TestHeaderBlockOverlapInteraction:
             if f"Item{i:03d}" not in header_copy:
                 assert sum(f"Item{i:03d}" in c.content for c in chunks) == 1
 
+    def test_header_without_a_body_is_indexed_once(self):
+        subject = "Subject: " + " ".join(f"Item{i:03d} is late." for i in range(150))
+        text = f"From: a@example.com\n{subject}\n\n"
+        chunks = _chunk_prose(text, "doc", 787, 200)
+        assert len(chunks) > 1
+        assert all(sum(f"Item{i:03d}" in c.content for c in chunks) == 1 for i in range(150))
+
     def test_short_headers_add_no_chunk(self):
         text = _eml_shaped_text()
         chunks = _chunk_prose(text, "doc", max_size=120, overlap=20)

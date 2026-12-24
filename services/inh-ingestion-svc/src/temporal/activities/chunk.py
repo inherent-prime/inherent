@@ -1175,7 +1175,9 @@ def _chunk_prose(
     reserved = len(header_block) + 2  # +2 for the "\n\n" separator
     # Header-only documents and headers leaving a sliver of budget for the body
     # (one chunk per few characters) use plain sentence chunking over the full text (#227).
-    if not text[header_end:].strip() or max_size - reserved < max_size // 8:
+    if not text[header_end:].strip():
+        return _chunk_by_sentences(text, document_id, max_size, 0)  # no body to overlap (#448)
+    if max_size - reserved < max_size // 8:
         return _chunk_by_sentences(text, document_id, max_size, overlap)
     # If the header alone would consume the whole budget (a pathological
     # tiny max_size, or a very long multi-line header), fall back to plain
