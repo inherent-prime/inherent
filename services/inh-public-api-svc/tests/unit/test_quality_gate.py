@@ -270,10 +270,37 @@ async def test_no_relevant_results_keeps_the_results_and_runs_no_fallback(embedd
         search_mode="semantic",
     )
 
-    async def retrieve(_request):
-        raise AssertionError("a wider search cannot find a better best match")
+    calls = []
+
+    async def retrieve(req):
+        calls.append(req)  # raising here would be swallowed as a failed fallback
+        return [], 0.0
 
     await _apply_quality_gate_and_fallback(response, SearchRequest(query="q"), retrieve)
+    assert calls == []
     assert response.results == results
     assert response.performed_fallback is False
+    assert response.quality_verdict.reason_code == "no_relevant_results"
+
+
+@pytest.mark.asyncio
+async def test_the_floor_does_not_cancel_the_retry_for_too_few_results(embedding_model):
+    """Below the floor the results must be the same as without a floor (#407)."""
+    response = SearchResponse(
+        results=[_semantic(0.77, "a")],
+        query="q",
+        total_results=1,
+        processing_time_ms=1.0,
+        search_mode="semantic",
+    )
+    wider = [_semantic(0.77, "a"), _semantic(0.75, "b")]
+    calls = []
+
+    async def retrieve(req):
+        calls.append(req)
+        return wider, 1.0
+
+    await _apply_quality_gate_and_fallback(response, SearchRequest(query="q", limit=1), retrieve)
+    assert [c.limit for c in calls] == [2]
+    assert response.results == wider
     assert response.quality_verdict.reason_code == "no_relevant_results"

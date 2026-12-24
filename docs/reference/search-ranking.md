@@ -11,8 +11,8 @@ MCP search tools return the same object:
 ```
 
 `no_relevant_results` means every returned chunk scored below a floor measured
-for the embedding model and search mode in use. The results are still returned,
-and no fallback search runs.
+for the embedding model and search mode in use. The results are still returned:
+the floor changes only the verdict, never which results you get.
 
 | Embedding model | Mode | Floor |
 |---|---|---|

@@ -69,16 +69,34 @@ def _top_score(results: list[SearchResult]) -> float:
 
 
 def evaluate(results: list[SearchResult], request: SearchRequest) -> QualityVerdict:
-    """Judge retrieval quality from existing signals (#43).
+    """The verdict reported to callers (#43, #407).
+
+    ``insufficient_evidence`` / "no_relevant_results" when every result is below
+    the relevance floor measured for this embedding model and search mode,
+    otherwise ``evaluate_scores``.
+    """
+    verdict = evaluate_scores(results)
+    if results and _nothing_relevant(results, request):
+        return QualityVerdict(
+            verdict="insufficient_evidence",
+            reason_code="no_relevant_results",
+            confidence=verdict.confidence,
+        )
+    return verdict
+
+
+def evaluate_scores(results: list[SearchResult]) -> QualityVerdict:
+    """Judge result count and top score only (#43).
+
+    The fallback retry is decided on this, so the relevance floor changes what is
+    reported but never which results are returned (#407).
 
     Decision order (first match wins):
     1. 0 results                       → insufficient_evidence / "no_results"
-    2. every result below the relevance floor measured for this embedding model
-       and search mode                 → insufficient_evidence / "no_relevant_results"
-    3. top score < TOP_SCORE_THRESHOLD → low_confidence / "top_score_below_threshold"
-    4. fewer than MIN_SUFFICIENT_RESULTS results
+    2. top score < TOP_SCORE_THRESHOLD → low_confidence / "top_score_below_threshold"
+    3. fewer than MIN_SUFFICIENT_RESULTS results
                                        → insufficient_evidence / "low_result_count"
-    5. otherwise                       → sufficient / "ok"
+    4. otherwise                       → sufficient / "ok"
 
     ``confidence`` is a coarse proxy: the top score clamped to [0, 1] (0.0 when
     there are no results).
@@ -93,13 +111,6 @@ def evaluate(results: list[SearchResult], request: SearchRequest) -> QualityVerd
             verdict="insufficient_evidence",
             reason_code="no_results",
             confidence=0.0,
-        )
-
-    if _nothing_relevant(results, request):
-        return QualityVerdict(
-            verdict="insufficient_evidence",
-            reason_code="no_relevant_results",
-            confidence=confidence,
         )
 
     if top < TOP_SCORE_THRESHOLD:

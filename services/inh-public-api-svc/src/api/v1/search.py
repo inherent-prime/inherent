@@ -30,6 +30,7 @@ from src.services.eval_capture import (
     purge_expired_events,
 )
 from src.services.quality_gate import evaluate as evaluate_quality
+from src.services.quality_gate import evaluate_scores
 from src.services.search import SearchService, TagFilterError, get_search_service, merge_page
 from src.utils import get_logger
 
@@ -285,8 +286,6 @@ def _build_fallback_request(
                               the better signal for this query.
     - insufficient_evidence → broaden the query: drop ``min_score`` to 0 and
                               widen ``limit`` so more candidates can surface.
-                              Not for ``no_relevant_results``: the best match is
-                              already known, a wider search only adds worse ones.
 
     Returns the modified request, or ``None`` when no meaningful fallback applies
     (e.g. low_confidence already in keyword mode, or a broaden that changes
@@ -297,9 +296,6 @@ def _build_fallback_request(
         if request.search_mode == "keyword":
             return None  # already keyword; a keyword retry would be identical
         return request.model_copy(update={"search_mode": "keyword"})
-
-    if verdict.reason_code == "no_relevant_results":
-        return None
 
     if verdict.verdict == "insufficient_evidence":
         broadened_limit = min(max(request.limit * 2, request.limit), 100)
@@ -332,8 +328,9 @@ async def _apply_quality_gate_and_fallback(
     recomputed and attached, but it never triggers another fallback — there is
     no recursion and no loop here, by construction.
     """
-    verdict = evaluate_quality(response.results, request)
-    response.quality_verdict = verdict
+    response.quality_verdict = evaluate_quality(response.results, request)
+    # Not the reported verdict: the relevance floor must not change the results (#407).
+    verdict = evaluate_scores(response.results)
 
     if verdict.verdict == "sufficient":
         return
