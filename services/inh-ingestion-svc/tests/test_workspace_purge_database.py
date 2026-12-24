@@ -293,6 +293,7 @@ class TestPurgeReceipt:
             counts_after={"a": 1},
             verified=False,
         )
+        first = await db_service.get_purge_receipt_by_workflow_id(purge_workflow_id)
         await db_service.record_purge_receipt(
             purge_workflow_id=purge_workflow_id,
             workspace_id=workspace_id,
@@ -309,6 +310,8 @@ class TestPurgeReceipt:
         # The receipt describes the rerun, not a mix of both runs.
         assert receipt["operator"] == "op2"
         assert receipt["retain_audit_logs"] is True
+        assert receipt["requested_at"] > first["requested_at"]
+        assert receipt["completed_at"] > first["completed_at"]
 
     @pytest.mark.parametrize(
         ("counts_after", "not_checked"),

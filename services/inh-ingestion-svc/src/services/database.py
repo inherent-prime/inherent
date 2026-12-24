@@ -2537,6 +2537,7 @@ class DatabaseService:
                     "counts_before": counts_before,
                     "counts_after": counts_after,
                     "verified": verified,
+                    "requested_at": func.now(),
                     "completed_at": func.now(),
                 },
             )
