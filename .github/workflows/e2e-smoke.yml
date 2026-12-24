@@ -120,9 +120,9 @@ jobs:
 
       - name: Start the Compose stack
         # Matches integration.yml: run the stack unthrottled so a test is never
-        # failed by the default 100 req/min per key. Rate-limit enforcement is
-        # covered by the offline suites. Compose reads RATE_LIMIT_ENABLED from
-        # the shell env for its ${VAR:-true} default.
+        # failed by the default 100 req/min per key. Rate-limit enforcement has
+        # its own live test in ci.yml (#264). Compose reads RATE_LIMIT_ENABLED
+        # from the shell env for its ${VAR:-true} default.
         env:
           RATE_LIMIT_ENABLED: "false"
         run: docker compose up -d --build --wait

@@ -184,6 +184,21 @@ Locally: `uv sync --extra dev --extra ocr --extra asr --group dev` in
 `services/inh-ingestion-svc`, then
 `uv run pytest tests/test_image_ocr.py tests/test_audio_asr.py --no-cov -rs`.
 
+**Live rate-limit lane (#264):** the Compose lanes run with
+`RATE_LIMIT_ENABLED=false`, because their benchmarks exceed the limit. `ci.yml`
+(public-api row, every PR that changes more than docs) therefore runs
+`tests/integration/test_rate_limit_live.py`: it starts the real API process with
+tiny limits against real Valkey and PostgreSQL. It also fails on any skip.
+Locally, from `services/inh-public-api-svc`; it creates and drops its own
+database:
+
+```bash
+docker run -d --rm --name rate-limit-valkey -p 127.0.0.1:6399:6379 valkey/valkey:8-alpine
+RATE_LIMIT_E2E_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres \
+RATE_LIMIT_E2E_REDIS_URL=redis://localhost:6399 \
+  uv run pytest tests/integration/test_rate_limit_live.py --no-cov -rs
+```
+
 **PR-blocking smoke lane:** `.github/workflows/e2e-smoke.yml` — the `E2E
 smoke` required check, and the only live end-to-end signal a PR gets before
 merge. It boots the identical Compose stack `integration.yml` does, then runs

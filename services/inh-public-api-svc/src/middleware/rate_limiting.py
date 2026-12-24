@@ -7,6 +7,8 @@ This middleware:
 4. Returns 429 Too Many Requests if limit exceeded
 """
 
+import math
+
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -26,7 +28,7 @@ def _add_rate_limit_headers(response: Response, info: RateLimitInfo) -> None:
     """Add rate limit headers to response."""
     response.headers[RATE_LIMIT_HEADERS["limit"]] = str(info.limit)
     response.headers[RATE_LIMIT_HEADERS["remaining"]] = str(info.remaining)
-    response.headers[RATE_LIMIT_HEADERS["reset"]] = str(int(info.reset_at))
+    response.headers[RATE_LIMIT_HEADERS["reset"]] = str(math.ceil(info.reset_at))
 
 
 def _create_rate_limit_response(info: RateLimitInfo, path: str) -> JSONResponse:

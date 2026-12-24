@@ -115,7 +115,7 @@ jobs:
       - name: Start the Compose stack
         # The compose suite (throughput benchmark especially) issues far more
         # than the default 100 req/min per key, so run the stack unthrottled;
-        # rate-limit enforcement is covered by the offline suites. Compose reads
+        # rate-limit enforcement has its own live test in ci.yml (#264). Compose reads
         # RATE_LIMIT_ENABLED from the shell env for its ${VAR:-true} default.
         # OAUTH_ENABLED / OAUTH_AUTHORIZATION_SERVER / OAUTH_RESOURCE_IDENTIFIER
         # come from this job's own `env:` above (not repeated here) and reach
