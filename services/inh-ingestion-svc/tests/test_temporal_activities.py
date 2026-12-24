@@ -1492,7 +1492,11 @@ class TestStoreAndTenantRaiseOnFailure:
 
 
 class TestStoreInWeaviatePurgedWorkspace:
-    async def _store(self, statuses, store_error=None):
+    @pytest.fixture(autouse=True)
+    def no_waiting(self, monkeypatch):
+        monkeypatch.setattr("src.temporal.activities.store._PURGE_CLEANUP_BACKOFF_SECONDS", (0, 0))
+
+    async def _store(self, statuses, store_error=None, weaviate=None, raises=WorkspacePurgedError):
         from src.temporal.activities.store import store_in_weaviate
 
         staging = MagicMock()
@@ -1505,10 +1509,11 @@ class TestStoreInWeaviatePurgedWorkspace:
                 "end_char": 1,
             }
         ]
-        weaviate = MagicMock()
+        if weaviate is None:
+            weaviate = MagicMock()
+            weaviate.delete_workspace_collection = AsyncMock(return_value=True)
         weaviate.delete_document_chunks_graceful = AsyncMock(return_value=(True, 0))
         weaviate.store_chunks_with_tenant = AsyncMock(side_effect=store_error)
-        weaviate.delete_workspace_collection = AsyncMock(return_value=True)
         db = MagicMock()
         db.record_ingestion_event = AsyncMock()
         db.is_active_run = AsyncMock(return_value=True)
@@ -1520,7 +1525,7 @@ class TestStoreInWeaviatePurgedWorkspace:
                 return_value=weaviate,
             ),
             patch("src.temporal.shared_services.get_staging_service", return_value=staging),
-            pytest.raises(WorkspacePurgedError),
+            pytest.raises(raises),
         ):
             await store_in_weaviate(TestStoreInWeaviateReindex()._store_input())
         return weaviate
@@ -1539,6 +1544,31 @@ class TestStoreInWeaviatePurgedWorkspace:
 
         weaviate.store_chunks_with_tenant.assert_awaited_once()
         weaviate.delete_workspace_collection.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_failed_cleanup_is_tried_again_at_once(self):
+        """The purge closed the workflow, so Temporal will not retry this."""
+        weaviate = MagicMock()
+        weaviate.delete_workspace_collection = AsyncMock(
+            side_effect=[ConnectionError("down"), True]
+        )
+
+        await self._store([None, "purged", "purged"], weaviate=weaviate)
+
+        assert weaviate.delete_workspace_collection.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_next_attempt_finishes_a_failed_cleanup(self):
+        weaviate = MagicMock()
+        weaviate.delete_workspace_collection = AsyncMock(side_effect=ConnectionError("down"))
+        # Not WorkspacePurgedError: that is final, and the vectors would stay.
+        await self._store([None] + ["purged"] * 3, weaviate=weaviate, raises=ConnectionError)
+
+        weaviate.delete_workspace_collection = AsyncMock(return_value=True)
+        await self._store(["purged"], weaviate=weaviate)
+
+        weaviate.delete_workspace_collection.assert_awaited_once()
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
 
 
 # =========================================================================

@@ -103,9 +103,11 @@ rerun sends a new one. Consumers must handle duplicates.
 ## Limits
 
 - A Weaviate write that was already running when the purge started can finish
-  after the delete. It then finds the marker and deletes the collection again.
-  Only a worker crash between those two steps leaves vectors behind. If
-  `verified` is `false`, run the purge again.
+  after the delete, even after the receipt says `verified`. It then finds the
+  marker and deletes the collection again, with a few retries. Vectors stay
+  behind if Weaviate or PostgreSQL fails longer than those retries, or if the
+  worker stops first. Run the purge again after such an outage, or whenever
+  `verified` is `false`.
 - Turns that arrive after the purge started are discarded.
 - Uploads through public-api are not checked against the marker. A user-scoped
   API key, which the purge does not revoke, can still create a `pending`
@@ -183,7 +185,8 @@ purge has completed:
 stores that may still hold the workspace's data. That is always
 `uploaded_files`, and also `audit_logs` when they were retained. If you show the
 receipt to a customer or auditor, add your own record of deleting the files.
-A rerun replaces the receipt, including the operator and the audit-log choice.
+A rerun replaces the receipt, including its times, the operator and
+the audit-log choice.
 
 The receipt holds **counts only, never document content**. If `verified` is
 `false`, re-run the purge (step 1's `POST` again): every step is idempotent, so
