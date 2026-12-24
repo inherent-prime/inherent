@@ -469,54 +469,82 @@ class TestMcpDeleteDocument:
 # ---------------------------------------------------------------------------
 
 
+def _lookup(rows: list[tuple[str, str]], *, errors: list | None = None) -> Response:
+    """A GraphQL Get answer: rows are (object id, document_id)."""
+    from src.services.search import _get_workspace_collection_name
+
+    if errors is not None:
+        return Response(200, json={"errors": errors, "data": {}})
+    objects = [{"document_id": doc, "_additional": {"id": oid}} for oid, doc in rows]
+    return Response(200, json={"data": {"Get": {_get_workspace_collection_name(WS): objects}}})
+
+
+def _batch(matches: int, successful: int, failed: int = 0) -> Response:
+    results = {"matches": matches, "successful": successful, "failed": failed}
+    return Response(200, json={"results": results})
+
+
 class TestDeleteDocumentVectors:
-    def _service(self):
+    def _service(self, lookups: list[Response], deletes: list[Response]):
         from src.services.search import SearchService
 
-        return SearchService(database=AsyncMock(), weaviate_url="http://weaviate:8080")
+        service = SearchService(database=AsyncMock(), weaviate_url="http://weaviate:8080")
+        client = AsyncMock()
+        client.post.side_effect = lookups
+        client.request.side_effect = deletes
+        service._client = client
+        return service, client
 
-    async def test_issues_tenant_scoped_batch_delete(self):
+    async def test_deletes_only_the_exact_document_by_object_id(self):
+        """#223: Weaviate's word filter also returns "doc-001-b"; it must survive."""
         from src.services.search import (
             _get_user_tenant_name,
             _get_workspace_collection_name,
         )
 
-        service = self._service()
-        response = MagicMock()
-        response.status_code = 200
-        response.json.return_value = {"results": {"matches": 7, "successful": 7, "failed": 0}}
-        client = AsyncMock()
-        client.request = AsyncMock(return_value=response)
-        service._client = client
+        service, client = self._service(
+            [_lookup([("a", "doc-001"), ("b", "doc-001-b"), ("c", "DOC-001"), ("d", "doc-001")])],
+            [_batch(2, 2)],
+        )
 
-        deleted = await service.delete_document_vectors(WS, "test-user-id", "doc-001")
+        assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 2
 
-        assert deleted == 7
+        tenant = _get_user_tenant_name("test-user-id")
+        assert f'tenant: "{tenant}"' in client.post.call_args.kwargs["json"]["query"]
         client.request.assert_awaited_once()
         call = client.request.call_args
-        assert call[0][0] == "DELETE"
-        assert call[0][1] == "/v1/batch/objects"
-        assert call.kwargs["params"] == {"tenant": _get_user_tenant_name("test-user-id")}
-        body = call.kwargs["json"]
-        assert body["match"]["class"] == _get_workspace_collection_name(WS)
-        where = body["match"]["where"]
-        assert where["path"] == ["document_id"]
-        assert where["operator"] == "Equal"
-        assert where["valueText"] == "doc-001"
+        assert call[0] == ("DELETE", "/v1/batch/objects")
+        assert call.kwargs["params"] == {"tenant": tenant}
+        match = call.kwargs["json"]["match"]
+        assert match["class"] == _get_workspace_collection_name(WS)
+        assert match["where"] == {
+            "path": ["_id"],
+            "operator": "ContainsAny",
+            "valueTextArray": ["a", "d"],
+        }
+
+    async def test_only_similar_documents_match_deletes_nothing(self):
+        service, client = self._service([_lookup([("b", "doc-001-b")])], [])
+
+        assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 0
+        client.request.assert_not_awaited()
+
+    async def test_walks_past_a_page_of_similar_documents(self, monkeypatch):
+        monkeypatch.setattr("src.services.search._ID_PAGE_SIZE", 2)
+        service, client = self._service(
+            [_lookup([("a", "doc-001-b"), ("b", "doc-001-b")]), _lookup([("c", "doc-001")])],
+            [_batch(1, 1)],
+        )
+
+        assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 1
+        second = client.post.await_args_list[1].kwargs["json"]["query"]
+        assert 'path: ["_id"], operator: GreaterThan, valueText: "b"' in second
 
     async def test_repeats_limited_batch_until_all_vectors_are_deleted(self):
         # Weaviate counts all matches but only deletes up to the batch limit (#413).
-        service = self._service()
-        client = AsyncMock()
-        client.request.side_effect = [
-            Response(
-                200, json={"results": {"matches": 3, "successful": 2, "failed": 0, "limit": 2}}
-            ),
-            Response(
-                200, json={"results": {"matches": 1, "successful": 1, "failed": 0, "limit": 2}}
-            ),
-        ]
-        service._client = client
+        service, client = self._service(
+            [_lookup([(str(i), "doc-001") for i in range(3)])], [_batch(3, 2), _batch(1, 1)]
+        )
 
         assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 3
         first, second = client.request.await_args_list
@@ -535,20 +563,18 @@ class TestDeleteDocumentVectors:
         ],
     )
     async def test_unconfirmed_batch_aborts_deletion(self, results):
-        service = self._service()
-        client = AsyncMock()
-        client.request.side_effect = [Response(200, json={"results": results})]
-        service._client = client
+        service, _ = self._service(
+            [_lookup([("a", "doc-001"), ("b", "doc-001")])],
+            [Response(200, json={"results": results})],
+        )
 
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="Unconfirmed|no progress"):
             await service.delete_document_vectors(WS, "test-user-id", "doc-001")
 
     async def test_repeated_batch_with_unchanged_remainder_aborts(self):
-        service = self._service()
-        client = AsyncMock()
-        batch = Response(200, json={"results": {"matches": 3, "successful": 2, "failed": 0}})
-        client.request.side_effect = [batch, batch]
-        service._client = client
+        service, _ = self._service(
+            [_lookup([(str(i), "doc-001") for i in range(3)])], [_batch(3, 2), _batch(3, 2)]
+        )
 
         with pytest.raises(RuntimeError, match="no progress"):
             await service.delete_document_vectors(WS, "test-user-id", "doc-001")
@@ -558,28 +584,53 @@ class TestDeleteDocumentVectors:
         deletes cleanly: 0 vectors, no raise."""
         from src.services.search import _get_workspace_collection_name
 
-        service = self._service()
-        response = MagicMock()
-        response.status_code = 422
-        response.text = (
-            f'{{"error":[{{"message":"could not find class '
-            f'{_get_workspace_collection_name(WS)} in schema"}}]}}'
+        message = (
+            f'Cannot query field "{_get_workspace_collection_name(WS)}" on type "GetObjectsObj".'
         )
-        client = AsyncMock()
-        client.request = AsyncMock(return_value=response)
-        service._client = client
+        service, client = self._service([_lookup([], errors=[{"message": message}])], [])
 
-        deleted = await service.delete_document_vectors(WS, "test-user-id", "doc-001")
-        assert deleted == 0
+        assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 0
+        client.request.assert_not_awaited()
 
-    async def test_other_weaviate_error_raises(self):
-        service = self._service()
-        response = MagicMock()
-        response.status_code = 500
-        response.text = "internal error"
-        client = AsyncMock()
-        client.request = AsyncMock(return_value=response)
-        service._client = client
+    async def test_missing_uploader_tenant_is_already_clean(self):
+        """Raising here answered 503 on every retry: the document was undeletable."""
+        from src.services.search import _get_user_tenant_name
+
+        tenant = _get_user_tenant_name("test-user-id")
+        message = f'explorer: list class: search: tenant not found: "{tenant}"'
+        service, client = self._service([_lookup([], errors=[{"message": message}])], [])
+
+        assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 0
+        client.request.assert_not_awaited()
+
+    async def test_weaviate_without_any_collection_is_already_clean(self):
+        text = '{"error":[{"message":"no graphql provider present, this is most likely ..."}]}'
+        service, client = self._service([Response(422, text=text)], [])
+
+        assert await service.delete_document_vectors(WS, "test-user-id", "doc-001") == 0
+        client.request.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "lookup",
+        [
+            Response(500, text="internal error"),
+            Response(200, json={"errors": [{"message": "shard is read-only"}]}),
+            Response(200, json={"errors": [{"message": 'tenant not active: "User_X"'}]}),
+            Response(200, json={"errors": [{"message": 'tenant not found: "User_OTHER"'}]}),
+            Response(200, json={"data": {"Get": {}}}),
+        ],
+    )
+    async def test_failed_lookup_raises(self, lookup):
+        """An unanswered lookup must never read as "no vectors left"."""
+        service, _ = self._service([lookup], [])
+
+        with pytest.raises(RuntimeError):
+            await service.delete_document_vectors(WS, "test-user-id", "doc-001")
+
+    async def test_failed_delete_raises(self):
+        service, _ = self._service(
+            [_lookup([("a", "doc-001")])], [Response(500, text="internal error")]
+        )
 
         with pytest.raises(RuntimeError):
             await service.delete_document_vectors(WS, "test-user-id", "doc-001")

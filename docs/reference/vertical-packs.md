@@ -200,7 +200,8 @@ collections gain the property automatically (same additive
 
 `POST /v1/search`'s `SearchRequest.filters: dict[str, str | list[str]]`
 filters on a pack's tags — `{field: value}` or `{field: [v1, v2]}` (any-of).
-Combinable with `document_ids` (both apply, ANDed). Applies to all three
+A value must equal the tag's whole value, including case. Combinable with
+`document_ids` (both apply, ANDed). Applies to all three
 search modes (semantic, hybrid, keyword) — they share one query-building
 path.
 

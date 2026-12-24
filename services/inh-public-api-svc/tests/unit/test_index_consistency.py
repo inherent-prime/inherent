@@ -100,9 +100,11 @@ def _mock_database(documents: list[Document], *, chunks_by_doc: dict | None = No
     return db
 
 
-def _search_service_with_counts(counts: dict[str, int]) -> SearchService:
-    """A SearchService whose Weaviate GraphQL Aggregate call returns a fixed
-    per-document object count, following the httpx-client-stub pattern in
+def _search_service_with_counts(
+    counts: dict[str, int], stored_as: dict[str, str] | None = None
+) -> SearchService:
+    """A SearchService whose Weaviate object lookup returns a fixed number of
+    objects per document (``stored_as`` renames the document they belong to), following the httpx-client-stub pattern in
     tests/unit/test_search_missing_collection.py."""
     svc = SearchService(database=MagicMock(), weaviate_url="http://fake")
     client = AsyncMock(spec=httpx.AsyncClient)
@@ -115,7 +117,9 @@ def _search_service_with_counts(counts: dict[str, int]) -> SearchService:
         resp = MagicMock(spec=httpx.Response)
         resp.status_code = 200
         resp.raise_for_status = MagicMock()
-        resp.json.return_value = {"data": {"Aggregate": {COLLECTION: [{"meta": {"count": count}}]}}}
+        owner = (stored_as or {}).get(matched_doc_id, matched_doc_id)
+        rows = [{"document_id": owner, "_additional": {"id": str(i)}} for i in range(count)]
+        resp.json.return_value = {"data": {"Get": {COLLECTION: rows}}}
         return resp
 
     client.post = _post
@@ -145,9 +149,29 @@ class TestIndexConsistencyDetector:
         assert report.orphaned_count == 1
         flagged = report.orphaned[0]
         assert flagged.document_id == "doc-orphaned"
-        assert flagged.chunk_count == 2
+        assert (flagged.chunk_count, flagged.vector_count) == (2, 0)
         assert flagged.content_hash is None
         assert flagged.ingested_at == "2026-07-04T09:20:37.512957+00:00"
+
+    async def test_document_that_lost_only_some_vectors_is_flagged(self):
+        """#223: the old delete stopped at 10,000 objects, so some could survive."""
+        db = _mock_database([_document("doc-partial", chunk_count=3)])
+        search = _search_service_with_counts({"doc-partial": 2})
+
+        report = await check_workspace_index_consistency(db, search, WS)
+
+        assert [(o.document_id, o.vector_count) for o in report.orphaned] == [("doc-partial", 2)]
+
+    async def test_vectors_of_a_similar_document_do_not_hide_an_orphan(self):
+        """#223: the word filter for "conv-ws-chat" returns "conv-ws-chat-2" rows."""
+        db = _mock_database([_document("conv-ws-chat")])
+        search = _search_service_with_counts(
+            {"conv-ws-chat": 3}, stored_as={"conv-ws-chat": "conv-ws-chat-2"}
+        )
+
+        report = await check_workspace_index_consistency(db, search, WS)
+
+        assert [o.document_id for o in report.orphaned] == ["conv-ws-chat"]
 
     @pytest.mark.parametrize("status", ["pending", "failed"])
     async def test_non_processed_document_is_never_flagged(self, status):

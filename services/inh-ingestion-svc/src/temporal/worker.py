@@ -435,6 +435,11 @@ async def run_worker(
     # Initialize shared connection pools for activities
     shared_services.initialize(settings)
 
+    # Connect to Weaviate now instead of on the first document, so its warning
+    # about unstamped collections shows at startup (#408). An unavailable
+    # Weaviate returns None here and is retried by the first activity.
+    await asyncio.to_thread(shared_services.get_weaviate_service)
+
     client = await create_temporal_client(settings)
 
     # Clean up stale staging rows on startup, then keep sweeping periodically
@@ -580,6 +585,9 @@ class TemporalWorkerManager:
 
         # Initialize shared connection pools for activities
         shared_services.initialize(self.settings)
+
+        # Same as run_worker: show the unstamped-collections warning now (#408).
+        await asyncio.to_thread(shared_services.get_weaviate_service)
 
         self._client = await create_temporal_client(self.settings)
 

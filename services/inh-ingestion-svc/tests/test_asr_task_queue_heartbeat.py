@@ -234,6 +234,7 @@ async def test_worker_manager_starts_asr_worker():
     manager = TemporalWorkerManager(settings)
     with (
         patch("src.temporal.shared_services.initialize", new=MagicMock()),
+        patch("src.temporal.shared_services.get_weaviate_service", new=MagicMock()),
         patch("src.temporal.shared_services.shutdown", new=MagicMock()),
         patch("src.temporal.worker._cleanup_stale_staging", new=AsyncMock()),
         patch("src.temporal.worker.create_temporal_client", new=AsyncMock()),

@@ -84,6 +84,30 @@ class TestTagFilterOperands:
         assert SearchService._tag_filter_operands({}) == []
 
 
+class TestMatchesFilters:
+    """#223: Weaviate's word index over-matches, so whole values are compared here."""
+
+    @staticmethod
+    def _matches(tags, filters, document_ids=None):
+        request = SearchRequest(query="q", filters=filters, document_ids=document_ids)
+        return SearchService._matches_filters({"document_id": "d1", "tags": tags}, request)
+
+    def test_shared_words_are_not_a_match(self):
+        assert self._matches(["section_type=pricing"], {"section_type": "pricing"})
+        assert not self._matches(["pricing_note=section type"], {"section_type": "pricing"})
+        assert not self._matches(None, {"section_type": "pricing"})
+
+    def test_any_value_within_a_field_and_all_fields(self):
+        filters = {"section_type": ["legal", "pricing"], "product": "Core"}
+        assert self._matches(["product=Core", "section_type=pricing"], filters)
+        assert not self._matches(["section_type=pricing"], filters)
+
+    def test_combines_with_document_ids(self):
+        tags, filters = ["section_type=pricing"], {"section_type": "pricing"}
+        assert self._matches(tags, filters, ["d1"])
+        assert not self._matches(tags, filters, ["d2"])
+
+
 class TestBuildGraphqlWithFilters:
     def test_filters_appear_in_where_clause(self, search_service):
         request = SearchRequest(query="test", limit=5, filters={"section_type": "pricing"})

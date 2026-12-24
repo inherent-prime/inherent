@@ -126,6 +126,7 @@ and binds all datastore ports to `127.0.0.1`.
 | `SERVICE_MODE` | `worker` | `worker`, `standalone`, or `migrate` (release init runs migrations) | no |
 | `DATABASE_URL` | **required** | PostgreSQL (read/write; migration target). Boot fails if unset | yes |
 | `WEAVIATE_URL` | **required** | Weaviate URL. Boot fails if unset | no |
+| `WEAVIATE_GRPC_PORT` | `50051` | Weaviate gRPC port, on the host of `WEAVIATE_URL`. Compose publishes it to the host as `15051`; the operator scripts in `scripts/` pick that up by themselves | no |
 | `WEAVIATE_API_KEY` | unset | Weaviate Bearer key | yes |
 | `MONGODB_URI` / `MONGODB_DB_NAME` | `mongodb://localhost:27017` / `main` | Mongo for audit-log writes | yes / no |
 | `WORKSPACE_OWNER_LOOKUP_ENABLED` | `true` | Store each document under the workspace owner's tenant, looked up from Mongo `workspaces.user_id` (prime#331). Set `false` only for a deployment that runs without Mongo; then the event's `user_id` is the tenant |
@@ -494,7 +495,11 @@ collection's `description` and checked on every write (`inh-ingestion-svc`,
   normal write with nothing to verify) and change
   `EMBEDDING_PROVIDER`/`EMBEDDING_MODEL_ID` in a **later**, separate deploy
   — never both at once, and never with the opt-in on as a substitute for
-  that sequencing.
+  that sequencing. To stamp existing collections in bulk, with a check of
+  their vector dimension, use
+  [the adoption command](../maintainers/embedding-identity-adoption-runbook.md)
+  (#408). Ingestion logs `embedding_identity_unstamped_collections` with a
+  count when it starts, so you can see whether you need it.
 - **Unstamped collection, query path** — the query path never adopts or
   writes Weaviate schema (public-api has no business PATCHing schema from a
   read path), and cannot cheaply prove a multi-tenant collection empty
@@ -517,9 +522,11 @@ these vars to match), or two different embedding configs are pointed at the
 same Weaviate instance. Fix the config to match the vector space the target
 collection was actually built with, or plan a real re-embed migration if the
 model genuinely needs to change. For the adoption-required case
-specifically: confirm the collection's *existing* vectors actually match the
-active provider before setting `EMBEDDING_ADOPT_UNSTAMPED_COLLECTIONS=true`
-— the flag does not verify that for you, it only removes the guard.
+specifically: run
+[the adoption command](../maintainers/embedding-identity-adoption-runbook.md).
+It checks the vector dimension before it stamps. The
+`EMBEDDING_ADOPT_UNSTAMPED_COLLECTIONS=true` flag does not verify anything,
+it only removes the guard.
 
 ## Not configurable via environment
 

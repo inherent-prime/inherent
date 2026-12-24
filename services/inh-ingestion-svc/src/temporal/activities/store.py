@@ -467,9 +467,9 @@ async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
         # Idempotent reindex: delete any existing chunks for this document
         # before writing the new ones. Without this, re-processing that
         # produces fewer chunks leaves stale higher-index chunks orphaned
-        # (deterministic UUIDs only overwrite matching indexes). Use the
-        # graceful variant so a Weaviate hiccup during delete doesn't
-        # hard-fail the activity; we log and proceed to the write.
+        # (deterministic UUIDs only overwrite matching indexes). A failed
+        # delete raises so Temporal retries: writing anyway would report
+        # success while the leftover old chunks stay searchable (#223).
         #
         # append (#306): SKIP the delete entirely -- a previous flush's
         # objects must survive this one (same "extend, don't fork" reasoning
@@ -478,18 +478,15 @@ async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
         # the document's current chunk_count, so there is no index collision
         # to worry about even without the delete.
         if not input.append:
-            deleted_ok, deleted_count = await weaviate_service.delete_document_chunks_graceful(
+            # Refuse a collection written by another (or an unknown) embedding
+            # model before the delete. The write checks this too, but by then
+            # the old vectors are gone, and ensure_tenant_ready only logs it.
+            await weaviate_service.ensure_workspace_collection(input.workspace_id)
+            await weaviate_service.delete_document_chunks_with_tenant(
                 workspace_id=input.workspace_id,
                 document_id=input.document_id,
                 user_id=input.user_id,
             )
-            if not deleted_ok:
-                logger.warning(
-                    "Could not delete existing Weaviate chunks before reindex (non-fatal)",
-                    document_id=input.document_id,
-                    workspace_id=input.workspace_id,
-                    user_id=input.user_id,
-                )
 
         try:
             await weaviate_service.store_chunks_with_tenant(
