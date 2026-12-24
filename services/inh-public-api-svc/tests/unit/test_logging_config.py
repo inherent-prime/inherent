@@ -5,6 +5,7 @@ logging. Run in a child process: structlog's configuration is global.
 """
 
 import json
+import os
 import subprocess
 import sys
 
@@ -61,9 +62,12 @@ def test_production_library_logs_are_json_too():
     """Uvicorn logs through the standard library, including unhandled errors."""
     script = """
 import logging
+from fastapi import FastAPI
+from src.main import uvicorn_config
 from src.utils.logger import configure_logging
 
 configure_logging("INFO", json_format=True)
+uvicorn_config(FastAPI())  # installs uvicorn's log handlers, if it has any
 logging.getLogger("uvicorn.error").info("Started server process [%d]", 7)
 try:
     raise RuntimeError("boom")
@@ -71,8 +75,13 @@ except RuntimeError:
     logging.getLogger("uvicorn.error").exception("Exception in ASGI application")
 """
     result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+        [sys.executable, "-c", script],
+        env=os.environ | {"ENVIRONMENT": "production"},
+        capture_output=True,
+        text=True,
+        check=True,
     )
+    assert "Started server process" not in result.stderr  # uvicorn's text goes there
     started, failed = map(json.loads, result.stdout.splitlines())
 
     assert (started["message"], started["severity"]) == ("Started server process [7]", "INFO")
