@@ -855,8 +855,9 @@ class WeaviateService:
         here, on the full string: in collections created before #223 a
         server-side NotEqual also hides other documents whose id shares words
         with it. That filter is only the fallback for when this document's own
-        chunks fill the first page, so in that one case an old collection can
-        still miss a document with a similar id.
+        chunks leave fewer than ``top_k`` others on a full first page, so in
+        that one case an old collection can still miss a document with a
+        similar id.
 
         Best-effort by contract of the caller (``reuse_detection.py``): this
         method itself lets a Weaviate error propagate so the caller's own
