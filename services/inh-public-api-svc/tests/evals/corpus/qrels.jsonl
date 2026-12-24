@@ -78,9 +78,9 @@
 {"query_id": "q52", "query": "walkthrough transcript covering ingestion indexing and retrieval", "document_id": "sample.vtt", "chunk_index": 0, "relevance": 3, "category": "multi_doc_crowding"}
 {"query_id": "q53", "query": "was any chunk overlap used in the earlier superseded release", "document_id": "release-notes-v1.txt", "chunk_index": 0, "relevance": 3, "category": "stale_version"}
 {"query_id": "q53", "query": "was any chunk overlap used in the earlier superseded release", "document_id": "release-notes-v2.txt", "chunk_index": 0, "relevance": 2, "category": "stale_version"}
-{"query_id": "q54", "query": "who paid for the ferry crossing to Bergen", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "EXP-2037"}
-{"query_id": "q55", "query": "why was the hotel expense in Turin rejected", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "EXP-2058"}
-{"query_id": "q56", "query": "how much did the Ghent Sensor Days conference ticket cost", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "EXP-2072"}
+{"query_id": "q54", "query": "who paid for the ferry crossing to Bergen", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "Jonah Okafor,Field Engineering,Bergen,Ferry"}
+{"query_id": "q55", "query": "why was the hotel expense in Turin rejected", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "over the nightly cap"}
+{"query_id": "q56", "query": "how much did the Ghent Sensor Days conference ticket cost", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "Ghent Sensor Days,640.00"}
 {"query_id": "q57", "query": "which expense claim is still waiting for an original receipt", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "EXP-2084"}
 {"query_id": "q58", "query": "what is the status of expense EXP-2057", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "142.37,reimbursed"}
 {"query_id": "q59", "query": "list taxi trips claimed by the sales department", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": ["Sales,Lisbon,Taxi", "Sales,Porto,Taxi", "Sales,Gdansk,Taxi", "Sales,Ghent,Taxi", "Sales,Aarhus,Taxi"]}
