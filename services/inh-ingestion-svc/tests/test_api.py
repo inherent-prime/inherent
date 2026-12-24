@@ -667,12 +667,14 @@ class TestDeadLetterRetrySupersedePolicy:
                     "id": 1,
                     "document_id": "doc_001",
                     "status": "pending",
+                    "retry_count": 0,
                     "workspace_id": "ws_001",
                     "original_message": _DEAD_LETTER_ORIGINAL_MESSAGE,
                 }
             )
             mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
             mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
+            mock_db.get_dead_letter_replay_blocker = AsyncMock(return_value=None)
             mock_db.update_dead_letter_status = AsyncMock()
             mock_get_db.return_value = mock_db
 
@@ -718,12 +720,14 @@ class TestDeadLetterRetrySupersedePolicy:
                         "id": 1,
                         "document_id": "doc_001",
                         "status": "pending",
+                        "retry_count": 0,
                         "workspace_id": "ws_001",
                         "original_message": _DEAD_LETTER_ORIGINAL_MESSAGE,
                     }
                 )
                 mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
                 mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
+                mock_db.get_dead_letter_replay_blocker = AsyncMock(return_value=None)
                 mock_db.update_dead_letter_status = AsyncMock()
                 mock_get_db.return_value = mock_db
 

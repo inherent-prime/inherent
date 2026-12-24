@@ -2581,6 +2581,7 @@ class DatabaseService:
         error_message: str,
         error_type: str,
         dedup_key: str = "",
+        failed_at: datetime | None = None,
     ) -> int:
         """Insert a failed ingestion job into the dead-letter table.
 
@@ -2601,6 +2602,9 @@ class DatabaseService:
                 per-batch value (stable across retries of the SAME failed
                 flush, distinct across different flushes) since one run can
                 dead-letter more than once. See migration 021.
+            failed_at: When the run failed, stored as created_at. Rows of one
+                document are ordered by it, because a delayed insert can land
+                after the row of a newer run (#370). Default: now.
 
         Returns:
             The dead-letter job id
@@ -2658,7 +2662,7 @@ class DatabaseService:
                     dedup_key=dedup_key,
                     retry_count=retry_count,
                     status="pending",
-                    created_at=now,
+                    created_at=failed_at or now,
                     updated_at=now,
                 )
                 .on_conflict_do_nothing(
@@ -2935,7 +2939,7 @@ class DatabaseService:
                                         SELECT 1 FROM dead_letter_jobs n
                                         WHERE n.document_id = d.document_id
                                           AND n.workspace_id = d.workspace_id
-                                          AND n.id > d.id
+                                          AND (n.created_at, n.id) > (d.created_at, d.id)
                                           AND n.workflow_run_id IS NOT NULL
                                           AND n.status IN ('pending', 'retrying')
                                           AND NOT starts_with(n.error_type, :conversation)
@@ -3117,14 +3121,80 @@ class DatabaseService:
                 counts[(row.status, kind)] = int(row.total)
         return counts
 
-    async def increment_dead_letter_retry(self, job_id: int, *, expected_status: str) -> bool:
+    async def get_dead_letter_replay_blocker(self, job_id: int) -> str | None:
+        """Say why replaying this job could damage newer or foreign data (#370).
+
+        The payload is outdated once a run that started after this failure has
+        stored the document. 'processed' is enough here, unlike in
+        ``reconcile_dead_letter_jobs``: refusing a replay loses nothing, while
+        the stats ledger row that proves success can be missing.
+
+        Returns:
+            The reason, or None if the job may be replayed.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            row = session.execute(
+                text(
+                    """
+                    SELECT p.workspace_id IS DISTINCT FROM d.workspace_id AS foreign_document,
+                           p.active_run_claimed_at > d.created_at
+                               AND p.active_run_id IS DISTINCT FROM d.workflow_run_id
+                               AND (p.status = 'processed' OR EXISTS (
+                                   SELECT 1 FROM workspace_stats_ledger l
+                                   WHERE l.workflow_run_id = p.active_run_id
+                               )) AS outdated
+                    FROM dead_letter_jobs d
+                    JOIN processed_documents p ON p.document_id = d.document_id
+                    WHERE d.id = :job_id
+                    """
+                ),
+                {"job_id": job_id},
+            ).first()
+        if row is None:
+            return None
+        if row.foreign_document:
+            return "the document id now belongs to another workspace"
+        if row.outdated:
+            return "a newer run already stored this document; refresh or re-upload it instead"
+        return None
+
+    async def has_user_written_chunks(self, document_id: str) -> bool:
+        """Whether a user added or edited chunks of this document (#133).
+
+        Re-processing the source file replaces them.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        chunks = self.document_chunks.c
+        with self.get_session() as session:
+            return bool(
+                session.execute(
+                    select(
+                        exists().where(
+                            chunks.document_id == document_id,
+                            (chunks.metadata["chunk_source"].astext == "manual_api")
+                            # An edit moves ingested_at past created_at.
+                            | (chunks.ingested_at > chunks.created_at),
+                        )
+                    )
+                ).scalar_one()
+            )
+
+    async def increment_dead_letter_retry(
+        self, job_id: int, *, expected_status: str, expected_retry_count: int
+    ) -> bool:
         """Claim a job for retry: count the attempt and set it to 'retrying'.
 
         Args:
             job_id: The dead-letter job identifier
             expected_status: The status the caller read. If the row has changed
-                since, nothing is written, so two concurrent retries cannot both
-                claim it and a resolved row is never reopened.
+                since, nothing is written, so a resolved row is never reopened.
+            expected_retry_count: The count the caller read. Without it, two
+                retries that both read 'retrying' would both claim the row.
 
         Returns:
             True if claimed
@@ -3141,9 +3211,14 @@ class DatabaseService:
                         status = 'retrying',
                         updated_at = NOW()
                     WHERE id = :job_id AND status = :expected_status
+                      AND retry_count = :expected_retry_count
                 """
                 ),
-                {"job_id": job_id, "expected_status": expected_status},
+                {
+                    "job_id": job_id,
+                    "expected_status": expected_status,
+                    "expected_retry_count": expected_retry_count,
+                },
             )
             return bool(result.rowcount > 0)  # type: ignore[return-value]
 

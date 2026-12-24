@@ -22,6 +22,7 @@ from temporalio.worker import Worker
 from src.config.settings import Settings
 from src.temporal.activities import (
     cancel_inflight_ingestion,
+    check_dead_letter_replay,
     chunk_conversation,
     chunk_text,
     cleanup_staging,
@@ -127,6 +128,7 @@ _ALL_ACTIVITIES: list[Callable[..., Any]] = [
     update_chunk_postgresql,
     update_chunk_weaviate,
     record_chunk_edit_weaviate_failure,
+    check_dead_letter_replay,
     record_dead_letter,
     resolve_dead_letter_jobs,
     publish_completion,
