@@ -18,7 +18,7 @@ import structlog
 from temporalio import activity
 
 from src.services.metrics import COMPLETION_PUBLISH_EXHAUSTED_TOTAL
-from src.temporal.models import PublishCompletionInput
+from src.temporal.models import PUBLISH_COMPLETION_MAX_ATTEMPTS, PublishCompletionInput
 
 logger = structlog.get_logger(__name__)
 
@@ -44,12 +44,12 @@ def _record_metrics(input: PublishCompletionInput) -> None:
 
 
 def _is_last_attempt() -> bool:
-    """Whether Temporal will not retry this activity after a failure."""
-    if not activity.in_activity():
-        return False
-    info = activity.info()
-    max_attempts = info.retry_policy.maximum_attempts if info.retry_policy else 0
-    return 0 < max_attempts <= info.attempt  # 0 means unlimited
+    """Whether Temporal will not retry this activity after a failure.
+
+    ``activity.info().retry_policy`` cannot tell: Temporal server 1.24 leaves
+    it out, so it is None there.
+    """
+    return activity.in_activity() and activity.info().attempt >= PUBLISH_COMPLETION_MAX_ATTEMPTS
 
 
 @activity.defn

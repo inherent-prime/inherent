@@ -4,7 +4,6 @@ import dataclasses
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from temporalio.common import RetryPolicy
 from temporalio.testing import ActivityEnvironment
 
 from src.services.metrics import (
@@ -92,9 +91,8 @@ async def test_metrics_are_recorded_once_when_every_publish_attempt_fails():
     with patch("src.temporal.shared_services.get_mq_service", AsyncMock(return_value=mq)):
         for attempt in (1, 2, 3):
             env = ActivityEnvironment()
-            env.info = dataclasses.replace(
-                env.info, attempt=attempt, retry_policy=RetryPolicy(maximum_attempts=3)
-            )
+            # Temporal server 1.24.2, which Compose pins, sends no retry policy.
+            env.info = dataclasses.replace(env.info, attempt=attempt, retry_policy=None)
             with pytest.raises(ConnectionError):
                 await env.run(publish_completion, _INPUT)
             counts.append((_val(ok) - ok0, _val(COMPLETION_PUBLISH_EXHAUSTED_TOTAL) - exhausted0))

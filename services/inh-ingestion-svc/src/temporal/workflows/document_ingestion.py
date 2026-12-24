@@ -37,6 +37,7 @@ with workflow.unsafe.imports_passed_through():
     from src.temporal.activities.tenant import ensure_tenant_ready, update_workspace_stats
     from src.temporal.document_failure import DOCUMENT_INGESTION_FAILED_TYPE
     from src.temporal.models import (
+        PUBLISH_COMPLETION_MAX_ATTEMPTS,
         ChunkTextInput,
         CleanupStagingInput,
         CreatePendingDocumentInput,
@@ -381,7 +382,7 @@ class DocumentIngestionWorkflow:
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(
-                    maximum_attempts=3,
+                    maximum_attempts=PUBLISH_COMPLETION_MAX_ATTEMPTS,
                     initial_interval=timedelta(seconds=1),
                     maximum_interval=timedelta(seconds=10),
                     backoff_coefficient=2.0,

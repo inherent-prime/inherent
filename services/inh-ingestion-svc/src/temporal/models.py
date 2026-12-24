@@ -128,6 +128,11 @@ class ResolveDeadLetterJobsInput:
     document_id: str
 
 
+# Attempts Temporal makes to publish the completion event. The workflow's retry
+# policy and the activity's last-attempt check must agree on it.
+PUBLISH_COMPLETION_MAX_ATTEMPTS = 3
+
+
 @dataclass
 class PublishCompletionInput:
     """Input for the publish_completion activity (#88).
