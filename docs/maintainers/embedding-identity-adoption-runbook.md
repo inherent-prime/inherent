@@ -59,6 +59,8 @@ make adopt-embedding-identity ALL_WORKSPACES=1 APPLY=1
 # or: python -m src.services.embedding_adoption --all-workspaces --apply
 ```
 
+Only the value `1` turns on `APPLY` or `ALL_WORKSPACES`; `APPLY=0` is a dry run.
+
 This stamps each `ADOPTABLE` collection and adds chunk properties that older
 collections lack. It is safe to run again. Uploads work right away. If the
 legacy `DocumentChunk` collection was unstamped, ingestion could not connect to
