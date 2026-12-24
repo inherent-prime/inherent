@@ -63,10 +63,13 @@ def _config(service, workspace_id):
 
 
 async def test_adoption_makes_a_blocked_workspace_accept_uploads(live_weaviate, legacy) -> None:
+    # A separate workspace: the failing upload path adds the missing properties
+    # itself, which would hide whether adoption does.
+    with pytest.raises(EmbeddingIdentityAdoptionRequiredError):
+        await live_weaviate.ensure_workspace_collection(legacy(384))
+
     workspace_id = legacy(384, 384)
     name = get_workspace_collection_name(workspace_id)
-    with pytest.raises(EmbeddingIdentityAdoptionRequiredError):
-        await live_weaviate.ensure_workspace_collection(workspace_id)
 
     assert adopt_collection(live_weaviate, name, CURRENT, apply=False).status == "adoptable"
     assert decode_identity(_config(live_weaviate, workspace_id).description) is None
