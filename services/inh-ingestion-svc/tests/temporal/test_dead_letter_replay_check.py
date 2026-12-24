@@ -8,6 +8,7 @@ records a new dead-letter job.
 
 from __future__ import annotations
 
+import threading
 import uuid
 from datetime import UTC, datetime
 from unittest.mock import patch
@@ -152,6 +153,39 @@ async def test_document_deleted_meanwhile_is_not_created_again(db_service):
 
     assert "expired" in result.error
     assert await db_service.get_document_status(doc) is None
+
+
+@pytest.mark.parametrize("change", ["deleted", "failed again"])
+async def test_outdated_job_is_noticed_while_another_session_holds_its_row(db_service, change):
+    """Reconciling skips a locked row, so the job still reads 'retrying'."""
+    doc = f"test_{uuid.uuid4().hex}"
+    job = await _claimed_retry(db_service, doc)
+    if change == "deleted":
+        await db_service.delete_document(doc, WS)
+    else:
+        await db_service.add_dead_letter_job(
+            doc, WS, "test_user", "run-2", {}, "boom", "storage_failed"
+        )
+
+    other = db_service.SessionLocal()
+    other.execute(text("SELECT 1 FROM dead_letter_jobs WHERE id = :j FOR UPDATE"), {"j": job})
+    # Released during the check, whose last step writes to the row.
+    release = threading.Timer(1, other.rollback)
+    release.start()
+    try:
+        with patch("src.temporal.shared_services.get_db_service", return_value=db_service):
+            reason = await check_dead_letter_replay(job)
+    finally:
+        release.join()
+        other.close()
+
+    assert (
+        reason
+        == {
+            "deleted": "the document was deleted",
+            "failed again": "a newer run of this document failed; retry that job instead",
+        }[change]
+    )
 
 
 async def test_current_job_is_replayed(db_service):

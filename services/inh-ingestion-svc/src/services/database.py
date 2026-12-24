@@ -3151,6 +3151,9 @@ class DatabaseService:
         ``reconcile_dead_letter_jobs``: refusing a replay loses nothing, while
         the stats ledger row that proves success can be missing.
 
+        Reads the facts itself instead of relying on ``reconcile_dead_letter_jobs``:
+        that skips rows locked by another session, which leaves the job looking open.
+
         Returns:
             The reason, or None if the job may be replayed.
         """
@@ -3161,7 +3164,17 @@ class DatabaseService:
             row = session.execute(
                 text(
                     """
-                    SELECT p.workspace_id IS DISTINCT FROM d.workspace_id AS foreign_document,
+                    SELECT p.id IS NULL
+                               AND d.original_message->:existed_key IS NOT NULL AS deleted,
+                           p.workspace_id <> d.workspace_id AS foreign_document,
+                           EXISTS (
+                               SELECT 1 FROM dead_letter_jobs n
+                               WHERE n.document_id = d.document_id
+                                 AND n.workspace_id = d.workspace_id
+                                 AND (n.created_at, n.id) > (d.created_at, d.id)
+                                 AND n.workflow_run_id IS NOT NULL
+                                 AND NOT starts_with(n.error_type, :conversation)
+                           ) AS failed_again,
                            p.active_run_claimed_at > d.created_at
                                AND p.active_run_id IS DISTINCT FROM d.workflow_run_id
                                AND (p.status = 'processed' OR EXISTS (
@@ -3169,18 +3182,26 @@ class DatabaseService:
                                    WHERE l.workflow_run_id = p.active_run_id
                                )) AS outdated
                     FROM dead_letter_jobs d
-                    JOIN processed_documents p ON p.document_id = d.document_id
+                    LEFT JOIN processed_documents p ON p.document_id = d.document_id
                     WHERE d.id = :job_id
                     """
                 ),
-                {"job_id": job_id},
+                {
+                    "job_id": job_id,
+                    "conversation": self.CONVERSATION_ERROR_TYPE_PREFIX,
+                    "existed_key": self.DOCUMENT_EXISTED_KEY,
+                },
             ).first()
         if row is None:
             return None
+        if row.deleted:
+            return "the document was deleted"
         if row.foreign_document:
             return "the document id now belongs to another workspace"
         if row.outdated:
             return "a newer run already stored this document; refresh or re-upload it instead"
+        if row.failed_again:
+            return "a newer run of this document failed; retry that job instead"
         return None
 
     async def has_user_written_chunks(self, document_id: str) -> bool:
