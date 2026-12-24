@@ -688,6 +688,29 @@ class ConversationTurnSignal:
     ts: str
     user_id: str
     client: str | None = None
+    # The conversation this turn was addressed to (#443). The workflow rejects
+    # a turn meant for a different one. None = sent by a pre-#443 trigger.
+    workspace_id: str | None = None
+    external_id: str | None = None
+
+
+@dataclass
+class ClaimConversationRunInput:
+    """Input for the claim_conversation_run activity (#444)."""
+
+    document_id: str
+    workspace_id: str
+    workflow_run_id: str
+    workflow_start_time: datetime
+
+
+@dataclass
+class FindStoredTurnsInput:
+    """Input for the find_stored_turns activity (#445)."""
+
+    document_id: str
+    workspace_id: str
+    turn_ids: list[str]
 
 
 @dataclass
@@ -728,6 +751,14 @@ class ConversationMemoryInput:
     flush_idle_seconds: int = 90
     continue_as_new_turns: int = 500
     idle_finalize_seconds: int = 24 * 3600
+    # Chosen by `conversation_trigger.py` (#443). None = the run was started
+    # before #443, so its document uses the legacy id.
+    document_id: str | None = None
+    # Turns the previous run had accepted but not stored yet (#444).
+    # `resent_turns` still need the was-it-deleted check (#445). Pre-redaction
+    # text, like the `add_turn` payloads already in this workflow's history.
+    pending_turns: list[ConversationTurnSignal] = field(default_factory=list)
+    resent_turns: list[ConversationTurnSignal] = field(default_factory=list)
 
 
 @dataclass
@@ -777,9 +808,16 @@ class ChunkConversationOutput:
     'chunks' key `chunk_text` uses, see staging.py) so
     `store_in_postgresql`/`store_in_weaviate` read them completely
     unmodified -- only the count crosses the gRPC boundary.
+
+    already_stored_turn_ids (#444): turns left out because an earlier run of
+        this conversation stored them.
+    turn_count: turns the conversation has stored, including this flush. None
+        in histories recorded before this field existed.
     """
 
     chunk_count: int = 0
+    already_stored_turn_ids: list[str] = field(default_factory=list)
+    turn_count: int | None = None
 
 
 # =============================================================================

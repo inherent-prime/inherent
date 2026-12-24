@@ -1312,7 +1312,7 @@ class DatabaseService:
                     # chunk_index` is used VERBATIM, never renumbered here --
                     # it is ALREADY the global, continuing index for this
                     # document, stamped once by chunk_conversation via
-                    # `get_document_chunk_count` (see that activity's module
+                    # `get_next_chunk_index` (see that activity's module
                     # docstring, "Chunk indexing (append mode)") before any
                     # chunk in this batch was produced. Recomputing it here
                     # from a live MAX(chunk_index) query used to be how this
@@ -1503,36 +1503,33 @@ class DatabaseService:
                 )
                 raise
 
-    async def get_document_chunk_count(self, document_id: str) -> int:
-        """Return the current `chunk_count` for `document_id`, or 0 if the
-        document has no row yet (#306).
+    async def get_next_chunk_index(self, document_id: str) -> int:
+        """The first free `chunk_index` for `document_id`; 0 if it has no chunks (#306).
 
-        Used by `chunk_conversation` to compute the GLOBAL, continuing
-        `chunk_index` offset for the next flush's chunks BEFORE any chunk is
-        produced -- see that activity's module docstring ("Chunk indexing
-        (append mode)") for why the read must happen there, once, rather than
-        being recomputed independently inside `store_in_postgresql`/
-        `store_in_weaviate` (which would race under `asyncio.gather`).
+        Used by `chunk_conversation` to number the next flush's chunks BEFORE
+        any chunk is produced -- see that activity's module docstring ("Chunk
+        indexing (append mode)") for why the read must happen there, once,
+        rather than inside `store_in_postgresql`/`store_in_weaviate` (which
+        would race under `asyncio.gather`).
 
-        Deliberately reads the denormalized `chunk_count` counter column
-        (already the source of truth `store_processed_document`'s `append`
-        path increments) rather than `SELECT MAX(chunk_index) FROM
-        document_chunks` -- one indexed point lookup instead of a per-call
-        table scan, and the two can never disagree because `append` is the
-        only writer of both.
+        Reads the highest index, NOT the `chunk_count` column. Deleting a chunk
+        lowers the count but leaves a gap, so the count can name an index that
+        is taken. The insert skips taken indexes, which silently lost the turn
+        (#444). `uq_document_chunks_doc_idx` makes this an index lookup.
         """
         if not self.engine:
             raise RuntimeError("Database not connected")
 
+        documents, chunks = self.processed_documents, self.document_chunks
         with self.get_session() as session:
-            row = session.execute(
-                select(self.processed_documents.c.chunk_count).where(
-                    self.processed_documents.c.document_id == document_id
+            highest = session.execute(
+                select(func.max(chunks.c.chunk_index))
+                .select_from(
+                    chunks.join(documents, chunks.c.processed_document_id == documents.c.id)
                 )
-            ).first()
-            if row is None or row[0] is None:
-                return 0
-            return int(row[0])
+                .where(documents.c.document_id == document_id)
+            ).scalar()
+            return 0 if highest is None else int(highest) + 1
 
     async def create_pending_document(
         self,
@@ -1650,6 +1647,99 @@ class DatabaseService:
             )
 
             return created
+
+    async def claim_document_run(
+        self,
+        document_id: str,
+        workspace_id: str,
+        workflow_run_id: str,
+        workflow_start_time: datetime,
+    ) -> bool:
+        """Move an EXISTING document row's fencing token to this run (#444).
+
+        Same start-time ordering as the claim in ``create_pending_document``,
+        but never inserts: a conversation's row must be created by its first
+        store, which is how workspace stats learn that a document was added
+        (#364).
+
+        Returns:
+            True if this run now owns the row; False if there is no such row
+            or a later-started run owns it.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        table = self.processed_documents
+        with self.get_session() as session:
+            result = session.execute(
+                table.update()
+                .where(
+                    table.c.document_id == document_id,
+                    table.c.workspace_id == workspace_id,
+                    table.c.active_run_claimed_at.is_(None)
+                    | (table.c.active_run_claimed_at <= workflow_start_time),
+                )
+                .values(
+                    active_run_id=workflow_run_id,
+                    active_run_claimed_at=workflow_start_time,
+                )
+            )
+            return bool(result.rowcount > 0)  # type: ignore[attr-defined]
+
+    async def get_stored_turns(
+        self, document_id: str, workspace_id: str, turn_ids: list[str]
+    ) -> tuple[int, set[str]]:
+        """What a conversation has stored right now (#444, #445).
+
+        A workflow run can't know this by itself: an earlier run may have
+        stored turns, and a delete removes them without telling the workflow.
+
+        Returns:
+            The conversation's turn count, and which of ``turn_ids`` have
+            chunks. ``(0, set())`` if it isn't stored.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        documents, chunks = self.processed_documents, self.document_chunks
+        with self.get_session() as session:
+            row = session.execute(
+                select(documents.c.id, documents.c.metadata).where(
+                    documents.c.document_id == document_id,
+                    documents.c.workspace_id == workspace_id,
+                )
+            ).first()
+            if row is None:
+                return 0, set()
+            turn_id = chunks.c.metadata["turn_id"].astext
+            stored = session.execute(
+                select(turn_id)
+                .distinct()
+                .where(chunks.c.processed_document_id == row[0], turn_id.in_(turn_ids))
+            ).scalars()
+            return int((row[1] or {}).get("turn_count") or 0), set(stored)
+
+    async def get_conversation_document_id(self, workspace_id: str, external_id: str) -> str | None:
+        """The document id a workspace's conversation is stored under (#443).
+
+        Looked up by owner, never derived, so a conversation created under the
+        ambiguous pre-#443 id is only ever returned to its own workspace.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        table = self.processed_documents
+        with self.get_session() as session:
+            row = session.execute(
+                table.select()
+                .with_only_columns(table.c.document_id)
+                .where(
+                    table.c.workspace_id == workspace_id,
+                    table.c.external_id == external_id,
+                    table.c.document_type == "conversation",
+                )
+            ).first()
+        return str(row[0]) if row is not None else None
 
     async def is_active_run(self, document_id: str, workflow_run_id: str) -> bool:
         """Check the fencing token before a non-transactional write (#110).

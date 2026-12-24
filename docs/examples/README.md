@@ -964,7 +964,8 @@ curl -s -X POST "$API_BASE/v1/conversations/session-42/turns" \
 
 Processing happens asynchronously — turns buffer server-side and flush in size-or-idle batches, so
 `GET` immediately after `POST` may not yet reflect the latest turns. A duplicate `turn_id` (a retry
-of this same request) is a no-op — safe to resend.
+of this same request) is a no-op — safe to resend. After you delete the conversation, sending the
+same `turn_id` stores the turn again.
 
 ### Get conversation stats
 

@@ -144,8 +144,9 @@ was gone, and the caller had already received ``202 Accepted``.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 
 from temporalio import workflow
@@ -158,18 +159,24 @@ with workflow.unsafe.imports_passed_through():
     from src.temporal.activities.cleanup import cleanup_staging
     from src.temporal.activities.completion import publish_completion
     from src.temporal.activities.conversation_chunk import chunk_conversation
+    from src.temporal.activities.conversation_run import (
+        claim_conversation_run,
+        find_stored_turns,
+    )
     from src.temporal.activities.dead_letter import record_dead_letter
     from src.temporal.activities.redact import redact_turns
     from src.temporal.activities.store import store_in_postgresql, store_in_weaviate
     from src.temporal.activities.tenant import ensure_tenant_ready, update_workspace_stats
-    from src.temporal.conversation_identity import conversation_document_id
+    from src.temporal.conversation_identity import legacy_conversation_id
     from src.temporal.models import (
         ChunkConversationInput,
+        ClaimConversationRunInput,
         CleanupStagingInput,
         ConversationMemoryInput,
         ConversationTurnMeta,
         ConversationTurnSignal,
         EnsureTenantInput,
+        FindStoredTurnsInput,
         PublishCompletionInput,
         RecordDeadLetterInput,
         RedactedTurn,
@@ -199,6 +206,22 @@ CONVERSATION_STORAGE_BACKEND = "local"
 # few hundred chars) without growing workflow history/state unboundedly.
 _SEEN_TURN_IDS_BOUND = 2000
 
+# Temporal patch ids. Histories recorded before each fix replay without the new
+# activity calls (see `_claim_run` and `add_turn`).
+_RUN_CLAIM_PATCH_ID = "conversation-run-claim-444"
+_SUPERSEDED_PATCH_ID = "conversation-superseded-dead-letter-444"
+_FLUSH_BATCH_PATCH_ID = "conversation-flush-batch-444"
+_DELETION_AWARE_DEDUP_PATCH_ID = "conversation-deletion-aware-dedup-445"
+
+# Most turn data put in one Temporal payload, in serialized bytes: a flush batch,
+# or the turns one run hands to the next. Temporal rejects payloads over 2 MB;
+# half of that leaves room for redaction markers and other fields.
+_MAX_BATCH_BYTES = 1_000_000
+
+
+class ConversationRunSupersededError(Exception):
+    """A store was skipped because another run owns the document row (#444)."""
+
 
 def stats_ledger_key(run_id: str, flush_seq: int) -> str:
     """Idempotency key for one flush's workspace-stats increment (#381).
@@ -210,6 +233,12 @@ def stats_ledger_key(run_id: str, flush_seq: int) -> str:
     (retry stays idempotent) while differing between flushes.
     """
     return f"{run_id}:flush-{flush_seq}"
+
+
+def _payload_bytes(turn: _BufferedTurn | ConversationTurnSignal) -> int:
+    """Serialized size of a turn. json.dumps escapes like Temporal's converter
+    does, so an emoji counts as the 12 bytes it takes on the wire, not as 1."""
+    return len(json.dumps(asdict(turn)))
 
 
 def _stage_from_exception(exc: Exception) -> str:
@@ -256,9 +285,12 @@ class ConversationMemoryWorkflow:
     matching `POST /v1/conversations/{external_id}/turns`'s `202 Accepted`.
     """
 
-    def __init__(self) -> None:
-        self._workspace_id: str = ""
-        self._external_id: str = ""
+    @workflow.init
+    def __init__(self, input: ConversationMemoryInput) -> None:
+        # Set before any signal handler runs, so `add_turn` can check that a
+        # turn belongs here even when it arrives with the workflow start (#443).
+        self._workspace_id: str = input.workspace_id
+        self._external_id: str = input.external_id
         self._user_id: str = ""
         self._document_id: str = ""
         self._tenant_id: int | None = None
@@ -278,6 +310,18 @@ class ConversationMemoryWorkflow:
 
         self._last_activity_time: datetime | None = None  # set from workflow.now() in run()
 
+        # Whether this run owns the document row yet (#444).
+        self._run_claimed: bool = False
+        # See `_checks_resent_turns` (#445).
+        self._resent_check_enabled: bool = False
+        self._resent_seq: int = 0
+        # Already-seen turns waiting for the main loop to check whether their
+        # conversation was deleted since (#445).
+        self._resent_turns: list[ConversationTurnSignal] = list(input.resent_turns)
+        # Loaded here so they stay ahead of turns signalled to this run.
+        for turn in input.pending_turns:
+            self._buffer_turn(turn)
+
     @workflow.query
     def get_status(self) -> dict:
         """Query current workflow status (mirrors DocumentIngestionWorkflow's)."""
@@ -291,14 +335,34 @@ class ConversationMemoryWorkflow:
 
     @workflow.signal
     async def add_turn(self, turn: ConversationTurnSignal) -> None:
-        """Buffer one turn (#306). A duplicate `turn_id` is a no-op.
+        """Buffer one turn (#306). A duplicate `turn_id` is a no-op, unless
+        the conversation was deleted after that turn was stored (#445).
 
         The first call also carries the initial identity via
         `signal_with_start`'s companion `run()` args -- this handler only
         ever appends to the buffer, it never sets workspace_id/external_id
         (those come from `ConversationMemoryInput`, see `run()`).
         """
+        if (turn.workspace_id or self._workspace_id, turn.external_id or self._external_id) != (
+            self._workspace_id,
+            self._external_id,
+        ):
+            workflow.logger.error(
+                "ConversationMemoryWorkflow: rejected a turn addressed to another conversation "
+                f"(turn_id={turn.turn_id}, turn_workspace_id={turn.workspace_id}, "
+                f"turn_external_id={turn.external_id}, workspace_id={self._workspace_id}, "
+                f"external_id={self._external_id})"
+            )
+            return
+
         if turn.turn_id in self._seen_turn_ids:
+            # Deleting a conversation does not stop this workflow, so a turn
+            # saved again after a delete looks like a redelivery (#445). Only
+            # the database can tell them apart, so the main loop checks. A turn
+            # still in the buffer is always a plain duplicate.
+            if not self._is_buffered(turn.turn_id) and self._checks_resent_turns():
+                self._resent_turns.append(turn)
+                return
             # f-string, not kwargs: `workflow.logger` is a stdlib
             # LoggerAdapter, which raises TypeError on arbitrary keyword
             # arguments -- unlike the structlog loggers used on the activity
@@ -310,6 +374,10 @@ class ConversationMemoryWorkflow:
             )
             return
 
+        self._buffer_turn(turn)
+
+    def _buffer_turn(self, turn: ConversationTurnSignal) -> None:
+        """Accept a turn into the buffer and remember its id."""
         # Set only AFTER the dedupe check above returns early: a redelivered
         # signal (MQ at-least-once, or a client retry) must not push out the
         # idle-finalize deadline consumed in run()'s idle-wait branch --
@@ -356,7 +424,9 @@ class ConversationMemoryWorkflow:
         self._workspace_id = input.workspace_id
         self._external_id = input.external_id
         self._user_id = input.user_id
-        self._document_id = conversation_document_id(input.workspace_id, input.external_id)
+        self._document_id = input.document_id or legacy_conversation_id(
+            input.workspace_id, input.external_id
+        )
         self._tenant_id = input.tenant_id
         self._document_created = input.document_created
         for turn_id in input.seen_turn_ids:
@@ -389,9 +459,34 @@ class ConversationMemoryWorkflow:
             )
             self._tenant_id = tenant_output.tenant_id
 
+        while True:
+            await self._process_turns(
+                flush_char_threshold=flush_char_threshold,
+                flush_idle_seconds=flush_idle_seconds,
+                continue_as_new_turns=continue_as_new_turns,
+                idle_finalize_seconds=idle_finalize_seconds,
+            )
+            await self._finalize()
+            # Turns can arrive while the completion event is being published.
+            # The run must not complete with them still in memory (#444).
+            if not self._buffer and not self._resent_turns:
+                return
+
+    async def _process_turns(
+        self,
+        flush_char_threshold: int,
+        flush_idle_seconds: int,
+        continue_as_new_turns: int,
+        idle_finalize_seconds: int,
+    ) -> None:
+        """Buffer and flush turns until the conversation goes idle or closes."""
+        assert self._last_activity_time is not None  # set at the top of run()
         turns_since_continue = 0
 
         while True:
+            if self._resent_turns:
+                await self._readmit_deleted_turns()
+
             if not self._buffer:
                 # Idle: nothing buffered. Wait for the next turn, `close`, or
                 # the 24h-idle-since-last-activity deadline -- whichever
@@ -405,12 +500,12 @@ class ConversationMemoryWorkflow:
                     break  # 24h idle finalize
                 try:
                     await workflow.wait_condition(
-                        lambda: bool(self._buffer) or self._closed,
+                        lambda: bool(self._buffer or self._resent_turns) or self._closed,
                         timeout=timedelta(seconds=remaining),
                     )
                 except TimeoutError:
                     break  # 24h idle finalize
-                if self._closed and not self._buffer:
+                if self._closed and not self._buffer and not self._resent_turns:
                     break
                 continue
 
@@ -426,10 +521,20 @@ class ConversationMemoryWorkflow:
             flushed_turns = await self._flush()
             turns_since_continue += flushed_turns
 
+            # Turns that arrived during the flush live only in this run's
+            # memory (#444): store them before closing, or hand them to the
+            # next run. Waiting for an empty buffer before handing over would
+            # let steady traffic postpone it forever.
             if self._closed:
+                if self._buffer or self._resent_turns:
+                    continue
                 break
 
-            if turns_since_continue >= continue_as_new_turns:
+            if turns_since_continue >= continue_as_new_turns and (
+                sum(_payload_bytes(t) for t in self._buffer)
+                + sum(_payload_bytes(t) for t in self._resent_turns)
+                <= _MAX_BATCH_BYTES
+            ):
                 workflow.continue_as_new(
                     ConversationMemoryInput(
                         workspace_id=self._workspace_id,
@@ -442,10 +547,106 @@ class ConversationMemoryWorkflow:
                         flush_idle_seconds=flush_idle_seconds,
                         continue_as_new_turns=continue_as_new_turns,
                         idle_finalize_seconds=idle_finalize_seconds,
+                        document_id=self._document_id,
+                        pending_turns=[
+                            ConversationTurnSignal(
+                                turn_id=t.turn_id,
+                                role=t.role,
+                                text=t.text,
+                                ts=t.ts,
+                                user_id=self._user_id,
+                                client=t.client,
+                            )
+                            for t in self._buffer
+                        ],
+                        resent_turns=self._resent_turns,
                     )
                 )
 
-        await self._finalize()
+    async def _readmit_deleted_turns(self) -> None:
+        """Accept re-sent turns that are no longer stored; drop the rest (#445)."""
+        resent, self._resent_turns = self._resent_turns, []
+        # No attempt limit: guessing would either lose the turn or store it
+        # twice, and nothing can be flushed while the database is down anyway.
+        stored = await workflow.execute_activity(
+            find_stored_turns,
+            FindStoredTurnsInput(
+                document_id=self._document_id,
+                workspace_id=self._workspace_id,
+                turn_ids=[t.turn_id for t in resent],
+            ),
+            start_to_close_timeout=timedelta(seconds=15),
+            retry_policy=RetryPolicy(maximum_interval=timedelta(seconds=30)),
+        )
+        for turn in resent:
+            # The buffer check also catches a turn re-sent twice in this batch.
+            if turn.turn_id not in stored and not self._is_buffered(turn.turn_id):
+                self._buffer_turn(turn)
+
+    def _is_buffered(self, turn_id: str) -> bool:
+        return any(t.turn_id == turn_id for t in self._buffer)
+
+    def _checks_resent_turns(self) -> bool:
+        """Whether this run looks up re-sent turns instead of dropping them (#445).
+
+        The patch id is numbered for the same reason as in `_claim_run`: a
+        duplicate dropped before the upgrade must not disable the check for
+        the rest of the run.
+        """
+        if not self._resent_check_enabled:
+            self._resent_seq += 1
+            self._resent_check_enabled = workflow.patched(
+                f"{_DELETION_AWARE_DEDUP_PATCH_ID}-{self._resent_seq}"
+            )
+        return self._resent_check_enabled
+
+    async def _claim_run(self) -> None:
+        """Take over the document row before this run's first store (#444).
+
+        The patch id includes the flush number on purpose. `patched` answers
+        once per id per run, so a fixed id would stay False for a run that had
+        already flushed before the upgrade, and it would keep dropping turns.
+        """
+        if self._run_claimed or not workflow.patched(f"{_RUN_CLAIM_PATCH_ID}-{self._flush_seq}"):
+            return
+        await workflow.execute_activity(
+            claim_conversation_run,
+            ClaimConversationRunInput(
+                document_id=self._document_id,
+                workspace_id=self._workspace_id,
+                workflow_run_id=workflow.info().run_id,
+                workflow_start_time=workflow.info().start_time,
+            ),
+            start_to_close_timeout=timedelta(seconds=15),
+            retry_policy=RetryPolicy(
+                maximum_attempts=5,
+                initial_interval=timedelta(seconds=1),
+                maximum_interval=timedelta(seconds=30),
+                backoff_coefficient=2.0,
+            ),
+        )
+        self._run_claimed = True
+
+    def _take_batch(self) -> list[_BufferedTurn]:
+        """Remove the turns for the next flush from the buffer, oldest first.
+
+        Normally that is all of them. The rest stay buffered only if together
+        they would exceed Temporal's payload limit.
+        """
+        size = 0
+        count = 0
+        for turn in self._buffer:
+            size += _payload_bytes(turn)
+            if count and size > _MAX_BATCH_BYTES:
+                break
+            count += 1
+        if count < len(self._buffer) and not workflow.patched(
+            f"{_FLUSH_BATCH_PATCH_ID}-{self._flush_seq}"
+        ):
+            count = len(self._buffer)
+        batch, self._buffer = self._buffer[:count], self._buffer[count:]
+        self._buffered_chars = sum(len(t.text) for t in self._buffer)
+        return batch
 
     async def _flush(self) -> int:
         """Run the redact -> chunk -> store(append=True) -> update_stats
@@ -458,15 +659,12 @@ class ConversationMemoryWorkflow:
         section for why swallowing the batch here, rather than propagating
         the failure and letting the workflow execution go terminally Failed,
         is what keeps this conversation able to serve later turns)."""
-        turns_to_flush = self._buffer
-        self._buffer = []
-        self._buffered_chars = 0
-
-        if not turns_to_flush:
+        if not self._buffer:
             return 0
 
         run_id = workflow.info().run_id
         self._flush_seq += 1
+        turns_to_flush = self._take_batch()
         stats_key = stats_ledger_key(run_id, self._flush_seq)
 
         # --- redact_turns: the ONLY step allowed to see raw turn text -----
@@ -548,16 +746,32 @@ class ConversationMemoryWorkflow:
                 ),
             )
 
+            if chunk_output.already_stored_turn_ids:
+                # So a run that only saw retries still finalizes as a success.
+                self._document_created = True
             if chunk_output.chunk_count == 0:
                 return len(turns_to_flush)
 
-            flush_text_length = sum(len(rt.text) for rt in redact_output.redacted_turns)
+            # Turns an earlier run already stored were left out of the chunks:
+            # this run's own memory can't recognise them (#444).
+            already_stored = set(chunk_output.already_stored_turn_ids)
+            flush_text_length = sum(
+                len(rt.text)
+                for rt in redact_output.redacted_turns
+                if rt.turn_id not in already_stored
+            )
             # size_bytes must stay > 0 (processed_documents' CHECK, migration
             # 001) -- always true here since this branch only runs when at least
             # one turn redacted successfully, i.e. flush_text_length >= 1.
             flush_size_bytes = max(flush_text_length, 1)
 
-            self._total_turns_flushed += len(turns_to_flush)
+            await self._claim_run()
+            # Based on what is stored, not on this run's memory: an earlier run
+            # may have stored turns, or a delete may have removed them.
+            if chunk_output.turn_count is not None:
+                self._total_turns_flushed = chunk_output.turn_count
+            else:
+                self._total_turns_flushed += len(turns_to_flush)
 
             store_input = StoreDocumentInput(
                 workflow_run_id=run_id,
@@ -606,6 +820,17 @@ class ConversationMemoryWorkflow:
                 ),
             )
             pg_result, wv_result = await asyncio.gather(pg_task, wv_task)
+
+            # A superseded store returns normally without writing anything, so
+            # the turns were NOT stored: dead-letter them instead of reporting
+            # success (#444). The patch covers a flush whose stores were already
+            # scheduled, without a claim, when the worker was upgraded.
+            if (pg_result.superseded or wv_result.superseded) and (
+                self._run_claimed or workflow.patched(f"{_SUPERSEDED_PATCH_ID}-{self._flush_seq}")
+            ):
+                raise ConversationRunSupersededError(
+                    "store skipped: another workflow run owns this conversation's document"
+                )
 
             # `self._document_created` is workflow-LOCAL memory of "have I ever
             # successfully stored a document for this conversation" -- still the
@@ -714,11 +939,11 @@ class ConversationMemoryWorkflow:
         Reuses the SAME `dead_letter_jobs` mechanism `DocumentIngestionWorkflow`
         writes via `record_dead_letter` (`src/temporal/activities/
         dead_letter.py`) -- not a parallel table/activity. `dedup_key` is set
-        to this batch's first turn_id: stable across Temporal retrying THIS
+        to the flush number plus this batch's first turn_id: stable across Temporal retrying THIS
         `record_dead_letter` call (same input, same first turn_id -> same
         row, idempotent), but distinct from any OTHER flush of this same
-        long-lived run (different turns -> different first turn_id -> its
-        own row) -- see migration 021 / `DatabaseService.add_dead_letter_job`
+        long-lived run, even one that starts with the same turn, saved
+        again after a delete (its own row) -- see migration 021 / `DatabaseService.add_dead_letter_job`
         for why that distinction matters here specifically (a document
         ingestion run only ever dead-letters once; a conversation run can
         dead-letter many times).
@@ -781,7 +1006,8 @@ class ConversationMemoryWorkflow:
                     original_message=payload,
                     error_message=error_message,
                     error_type=f"conversation_flush_{stage}_failed",
-                    dedup_key=turns[0].turn_id,
+                    # Turn ids are caller-supplied, the column is VARCHAR(255).
+                    dedup_key=f"{self._flush_seq}:{turns[0].turn_id}"[:255],
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(
