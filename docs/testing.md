@@ -460,7 +460,8 @@ corpus.
 
 The corpus holds multi-chunk CSV, XLSX, EML and PPTX fixtures with 22 judged
 queries. Each of those queries also names an `answer`: text that a returned
-chunk must contain. `answer@5` is the share of them whose answer text is in the
+chunk must contain (a list means any one of them). It must be the fact asked for,
+not words the query already has. `answer@5` is the share of them whose answer text is in the
 top five chunks, and it is gated like the other metrics.
 
 `answer@5` exists because document-level metrics cannot see a tabular chunking

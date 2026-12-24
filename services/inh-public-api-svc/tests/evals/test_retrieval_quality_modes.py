@@ -107,6 +107,17 @@ def test_format_queries_name_the_answer_text(golden_corpus):
             assert qid not in golden_corpus["answer"], f"{qid} cannot have an answer"
 
 
+def test_answer_text_is_not_in_the_query(golden_corpus):
+    """Text the query already names is found in chunks that do not answer it (#199).
+
+    "what is the status of expense EXP-2057" needs the status, not the id.
+    """
+    for qid, texts in golden_corpus["answer"].items():
+        query = golden_corpus["queries"][qid].lower()
+        for text in texts:
+            assert text.lower() not in query, f"{qid} answer {text!r} only repeats the query"
+
+
 def test_off_topic_queries_are_abstention_queries(golden_corpus):
     assert golden_corpus["off_topic"], "corpus has no off-topic queries"
     for qid in golden_corpus["off_topic"]:

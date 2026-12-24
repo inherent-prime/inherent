@@ -277,7 +277,9 @@ def test_ranking_regression_against_golden_corpus(client, golden_corpus):
                 said_nothing_relevant[mode].add(qid)
             if qid in golden_corpus["answer"]:
                 expected = golden_corpus["answer"][qid]
-                answered.append(any(expected in res["content"] for res in body["results"]))
+                answered.append(
+                    any(text in res["content"] for res in body["results"] for text in expected)
+                )
             relevant_ids = relevant.get(qid, set())
             r, m, n_ = (
                 recall_at_k(ranked, relevant_ids, k=5),

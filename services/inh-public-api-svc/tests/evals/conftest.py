@@ -84,8 +84,9 @@ def golden_corpus() -> dict:
           Permission/tenancy boundaries are deliberately NOT a category here
           -- that's owned by the ``security`` marker suite (auth/tenancy
           isolation), not the ranking-quality corpus.
-        - ``answer``: ``{query_id: text}`` for queries that name the text a
-          returned chunk must contain to really answer them.
+        - ``answer``: ``{query_id: [text, ...]}`` for queries that name the text
+          a returned chunk must contain to really answer them. Any one of the
+          texts is enough (``qrels.jsonl`` may give a single string).
         - ``off_topic``: ids of the ``abstention`` queries about something the
           corpus does not cover at all (as opposed to a covered subject whose
           specific fact is missing).
@@ -97,7 +98,7 @@ def golden_corpus() -> dict:
     relevance: dict[str, dict[str, int]] = {}
     relevant: dict[str, set[str]] = {}
     category: dict[str, str] = {}
-    answer: dict[str, str] = {}
+    answer: dict[str, list[str]] = {}
     off_topic: set[str] = set()
 
     for j in judgments:
@@ -105,7 +106,8 @@ def golden_corpus() -> dict:
         queries.setdefault(qid, j["query"])
         category.setdefault(qid, j.get("category", "general"))
         if "answer" in j:
-            answer[qid] = j["answer"]
+            texts = j["answer"]
+            answer[qid] = [texts] if isinstance(texts, str) else texts
         if j.get("off_topic"):
             off_topic.add(qid)
         rel = int(j["relevance"])
