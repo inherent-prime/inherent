@@ -433,7 +433,7 @@ class WeaviateService:
             Property(name="last_reused_at", data_type=DataType.DATE),
         ]
 
-    def _reconcile_collection_properties(self, collection_name: str) -> None:
+    def _reconcile_collection_properties(self, collection_name: str) -> bool:
         """Add any missing chunk properties to an EXISTING collection.
 
         Collections created before a property was introduced (e.g. the
@@ -442,10 +442,11 @@ class WeaviateService:
         the whole query fail with "Cannot query field ... on type ...". Weaviate
         supports adding properties to an existing class, so we reconcile the live
         schema against _get_chunk_properties() and add whatever is missing.
-        Idempotent and best-effort (logged, never raises).
+        Idempotent and best-effort (logged, never raises). Returns whether the
+        collection now has every property.
         """
         if not self.client:
-            return
+            return False
         try:
             collection = self.client.collections.get(collection_name)
             existing = {p.name for p in collection.config.get().properties}
@@ -457,6 +458,7 @@ class WeaviateService:
                         collection=collection_name,
                         property_name=prop.name,
                     )
+            return True
         except Exception as e:
             logger.warning(
                 "Failed to reconcile collection properties; "
@@ -464,6 +466,7 @@ class WeaviateService:
                 collection=collection_name,
                 error=str(e),
             )
+            return False
 
     def disconnect(self) -> None:
         """Disconnect from Weaviate."""
@@ -852,7 +855,8 @@ class WeaviateService:
         here, on the full string: in collections created before #223 a
         server-side NotEqual also hides other documents whose id shares words
         with it. That filter is only the fallback for when this document's own
-        chunks fill the first page.
+        chunks fill the first page, so in that one case an old collection can
+        still miss a document with a similar id.
 
         Best-effort by contract of the caller (``reuse_detection.py``): this
         method itself lets a Weaviate error propagate so the caller's own
@@ -1260,8 +1264,13 @@ class WeaviateService:
                     self._delete_document_objects, tenant_collection, document_id
                 )
             except WeaviateQueryError as e:
-                # The tenant was never created, so nothing was ever stored.
-                if f'tenant not found: "{tenant_name}"' not in str(e):
+                # The collection or tenant was never created, so nothing was
+                # ever stored.
+                missing = (
+                    f"could not find class {collection_name} in schema",
+                    f'tenant not found: "{tenant_name}"',
+                )
+                if not any(text in str(e) for text in missing):
                     raise
                 deleted_count = 0
             logger.info(

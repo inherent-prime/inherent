@@ -74,6 +74,18 @@ def test_apply_stamps_and_adds_missing_properties() -> None:
     collection.config.add_property.assert_called()
 
 
+def test_not_stamped_when_a_missing_property_cannot_be_added() -> None:
+    """A stamp would make every later run say OK while search still fails."""
+    service, collection = _service({"a": _objects(3)})
+    collection.config.add_property.side_effect = RuntimeError("timeout")
+
+    result = adopt_collection(service, "Workspace_x", CURRENT, apply=True)
+
+    assert result.status == "refused"
+    assert "properties could not be added" in result.detail
+    collection.config.update.assert_not_called()
+
+
 def test_second_run_changes_nothing() -> None:
     service, collection = _service({"a": _objects(3)}, encode_identity(CURRENT))
 

@@ -95,7 +95,11 @@ def adopt_collection(
         if not apply:
             return AdoptionResult(name, "adoptable", scope)
         # Older collections also lack newer properties; add them in the same pass.
-        weaviate._reconcile_collection_properties(name)
+        # Stamping without them would report success while search still fails.
+        if not weaviate._reconcile_collection_properties(name):
+            return AdoptionResult(
+                name, "refused", "missing properties could not be added; not stamped, run again"
+            )
         collection.config.update(description=encode_identity(current))
         return AdoptionResult(name, "adopted", scope)
     except Exception as exc:  # noqa: BLE001 -- one bad collection must not stop the rest

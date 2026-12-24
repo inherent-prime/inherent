@@ -74,6 +74,8 @@ guard to an adopted collection after its next restart.
   `EMBEDDING_DIM`, or re-embed the workspace.
 - **No vector to check** — the sampled objects were stored without vectors.
   Re-ingest them.
+- **Missing properties could not be added** — a Weaviate error, printed above
+  the result. Nothing was stamped; run the command again.
 - **Could not be checked** — Weaviate returned an error; the line includes it.
 
 ## 5. Recover failed uploads
