@@ -1825,6 +1825,44 @@ class TestUploadNotebookParity:
         assert "Error" in mcp_text
 
 
+class TestRefreshKeepsMetadata:
+    """#191: refresh re-reads the same file, so stored metadata must survive."""
+
+    async def test_rest_and_mcp_refresh_ask_to_keep_it(self):
+        write_key = _write_key()
+        rest_db, mcp_db = _mock_db(), _mock_db()
+        application = create_app()
+        application.dependency_overrides[resolve_workspace_write] = lambda: ResolvedAuth(
+            key_info=write_key, workspace_id=WS
+        )
+        application.dependency_overrides[get_database] = lambda: rest_db
+        mq = AsyncMock()
+        with (
+            patch("src.api.v1.documents.get_mq_service", AsyncMock(return_value=mq)),
+            patch("src.services.mq.get_mq_service", AsyncMock(return_value=mq)),
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=application), base_url="http://test"
+            ) as ac:
+                response = await ac.post(
+                    "/v1/documents/doc-1/refresh", headers={"X-API-Key": "ink_test_key"}
+                )
+            await _call_mcp_tool(
+                "refresh_stale_source", {"api_key": "ink_k", "document_id": "doc-1"}, mcp_db
+            )
+        assert response.status_code < 300
+        for db in (rest_db, mcp_db):
+            kwargs = db.create_or_reset_pending_document.await_args.kwargs
+            assert kwargs["keep_metadata"] is True
+
+    async def test_upload_does_not_keep_it(self):
+        """A re-upload is a new file; the old file's metadata must not stay."""
+        _, _, dbs, _ = await _upload_on_both_surfaces("a.txt", "hello", "text/plain")
+        for db in dbs:
+            kwargs = db.create_or_reset_pending_document.await_args.kwargs
+            assert not kwargs.get("keep_metadata")
+
+
 class TestUploadJunkFileParity:
     """#162: both surfaces refuse the same names with the same reason and
     store nothing, whatever content type was declared."""

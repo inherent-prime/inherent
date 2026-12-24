@@ -1104,6 +1104,7 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         storage_bucket=fields.get("storage_bucket"),
         storage_url=fields.get("storage_url"),
         chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
+        keep_metadata=True,
     )
 
     now_iso = datetime.now(timezone.utc).isoformat()
