@@ -120,13 +120,56 @@ def test_wrapped_data_uri_is_removed_to_the_last_line(size, width, newline):
 
 
 @pytest.mark.parametrize(
-    "prose", ["Revenue grew 10 percent", "Revenues, up again", "", "- item", "Revenue"]
+    "prose",
+    [
+        "Revenue grew 10 percent",
+        "Revenues, up again",
+        "",
+        "- item",
+        "Revenue",
+        "Revenues",
+        "2025",
+        "Internationalization/Dev",
+        "ab12" * 8,  # MD5
+        "ab12" * 16,  # SHA-256
+    ],
 )
-@pytest.mark.parametrize("prefix", ["", "data:image/png;base64,"])
-def test_text_below_wrapped_base64_is_kept(prefix, prose):
-    payload = "\n".join(["Ab1+" * 19] * 3)
+@pytest.mark.parametrize(
+    ("prefix", "lines"),
+    [("", 3), ("data:image/png;base64,", 1), ("data:image/png;base64,", 3)],
+)
+@pytest.mark.parametrize("width", [64, 76])
+def test_text_below_base64_is_kept(prefix, lines, width, prose):
+    payload = "\n".join(["Ab1+" * (width // 4)] * lines)
     text = _extract({"cell_type": "markdown", "source": f"{prefix}{payload}\n{prose}\nend"})
     assert text.endswith(f"[base64 data removed]\n{prose}\nend")
+
+
+@pytest.mark.parametrize("prose", ["2025", "Revenues", "ab12" * 16])
+def test_text_below_a_short_data_uri_is_kept(prose):
+    source = f"data:image/png;base64,{'Ab1+' * 10}\n{prose}\nend"
+    text = _extract({"cell_type": "markdown", "source": source})
+    assert text.endswith(f"[base64 data removed]\n{prose}\nend")
+
+
+@pytest.mark.parametrize(
+    "last", ["Ab1+" * 18 + "Ab1=", "Ab1+" * 18 + "Ab==", "Ab1+" * 19 + "\nAb1=", "Ab1+" * 10]
+)
+def test_wrapped_base64_is_removed_with_its_last_line(last):
+    payload = "\n".join(["Ab1+" * 19] * (2 if len(last) == 76 else 3) + [last])
+    text = _extract({"cell_type": "markdown", "source": f"before {payload}\nend"})
+    assert text.endswith("before [base64 data removed]\nend")
+
+
+def test_text_after_the_closing_quote_is_kept():
+    line = "Ab1+" * 19
+    text = _extract(_code(f'x = """{line}\n{line}\n{line}"""; y = 1\n{line}'))
+    assert f'x = """[base64 data removed]"""; y = 1\n{line}' in text
+
+
+def test_a_list_of_sha256_digests_is_kept():
+    digests = "\n".join(["ab12" * 16, "cd34" * 16, "ef56" * 16])
+    assert digests in _extract({"cell_type": "markdown", "source": digests})
 
 
 def test_hashes_and_long_paths_are_not_mistaken_for_base64():

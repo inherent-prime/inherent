@@ -161,7 +161,7 @@ share a chunk, unless the upload sets `chunking_strategy`, which ignores cells.
 | --- | --- |
 | Markdown and raw cells, as written | Images, HTML, widgets and other rich output |
 | Code cells, fenced with the notebook's language | Error tracebacks (the error name and message stay) |
-| Printed output and `text/plain` results, up to 2,000 characters each | Base64 data anywhere: `data:` URIs, unbroken runs of 200+ characters, or three or more lines wrapped at 64/76 columns, replaced with `[base64 data removed]` |
+| Printed output and `text/plain` results, up to 2,000 characters each | Base64 data anywhere: `data:` URIs, unbroken runs of 200+ characters, or three or more lines wrapped at 64/76 columns, replaced with `[base64 data removed]`. A short last line that could be ordinary text is kept |
 
 An `.ipynb` uploaded as `application/json` is still treated as a notebook on
 REST and MCP, and stored as `application/x-ipynb+json`. Any other declared type,

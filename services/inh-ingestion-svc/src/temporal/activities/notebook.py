@@ -17,25 +17,25 @@ from temporalio.exceptions import ApplicationError
 _MAX_OUTPUT_CHARS = 2_000
 
 # Base64 can hide in places that are otherwise kept: a `data:` URI in a
-# markdown image, an encoded string in code, or a printed payload. Matches a
-# data URI (also when wrapped over lines), three or more lines wrapped at the
-# usual 64/76 columns, or a long unbroken run. The bare-run minimum is far above
-# any hash, token or identifier.
-_B64 = "[A-Za-z0-9+/]"
-_FULL_LINE = rf"{_B64}{{64}}(?:{_B64}{{12}})?(?!{_B64})"
-# The shorter last line of wrapped data. It must be complete base64 and fill its
-# line (or end at a quote or bracket), so ordinary text below is not taken for it.
-_LAST_LINE = (
-    rf"\r?\n[ \t]*(?:(?:{_B64}{{4}})+(?:{_B64}{{2}}==|{_B64}{{3}}=)?|{_B64}{{2}}==|{_B64}{{3}}=)"
-    r"(?=[ \t]*(?:\r?\n|\Z|[\"'`)>\\]))"
-)
+# markdown image, an encoded string in code, or a printed payload. This matches
+# a data URI or a long unbroken run (far above any hash, token or identifier) on
+# one line; `_drop_wrapped_base64` handles data wrapped over lines.
 _BASE64_RE = re.compile(
     r"data:[\w.+/-]{0,100}(?:;[\w.+=-]{1,100}){0,5};base64,[A-Za-z0-9+/=_%-]*"
-    rf"(?:(?<={_B64}{{20}})(?:\r?\n[ \t]*{_B64}{{40,}}(?=\r?\n))*(?:{_LAST_LINE})?)?"
-    rf"|(?<!{_B64}){_FULL_LINE}(?:\r?\n[ \t]*{_FULL_LINE}){{2,}}(?:{_LAST_LINE})?"
-    rf"|(?<!{_B64}){_B64}{{200,}}={{0,2}}",
+    r"|(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{200,}={0,2}",
     re.IGNORECASE,
 )
+# The usual line widths of wrapped base64 (PEM and MIME).
+_WRAP_WIDTHS = (64, 76)
+# A line that ends in a data URI, or in a run of exactly one of those widths.
+_WRAP_START_RE = re.compile(
+    r"(?:;base64,(?P<uri>[A-Za-z0-9+/_%-]+)"
+    r"|(?<![A-Za-z0-9+/])(?P<bare>[A-Za-z0-9+/]{64}(?:[A-Za-z0-9+/]{12})?))(?=[ \t]*\r?\n)",
+    re.IGNORECASE,
+)
+_WRAPPED_LINE_RE = re.compile(r"[ \t]*([A-Za-z0-9+/]+={0,2})(?:(?=[\"'`)>\\])|[ \t]*(?=\r?\n|\Z))")
+# A SHA-256 digest is as wide as a line of base64.
+_HEX_RE = re.compile(r"(?=.*[0-9])(?:[0-9a-f]+|[0-9A-F]+)")
 _BASE64_PLACEHOLDER = "[base64 data removed]"
 
 # Terminal colour codes, common in tracebacks and progress output.
@@ -55,6 +55,61 @@ def _invalid(reason: str) -> ApplicationError:
     )
 
 
+def _looks_encoded(line: str) -> bool:
+    """Whether a short last line is surely base64, and not a word, year or hash."""
+    return len(line) % 4 == 0 and (
+        line.endswith("=")
+        or (len(line) >= 24 and all(re.search(c, line) for c in ("[a-z]", "[A-Z]", "[0-9]")))
+    )
+
+
+def _drop_wrapped_base64(value: str) -> str:
+    """Remove base64 that is wrapped over lines.
+
+    Data starts with a data URI, or with three lines of the same usual width.
+    Only lines as wide as the one before continue it, plus a shorter last line.
+    When a line could also be ordinary text, it is kept: a leftover scrap of
+    base64 does less harm than a lost word.
+    """
+    kept: list[str] = []
+    done = pos = 0
+    while start := _WRAP_START_RE.search(value, pos):
+        pos = start.end()
+        first = start["uri"] or start["bare"]
+        # The first line of a URI may be wrapped counting the text before the data.
+        line_start = value.rfind("\n", 0, start.start()) + 1
+        widths = {len(first)} | ({start.end() - line_start} if start["uri"] else set())
+        full_lines = 0 if start["bare"] and _HEX_RE.fullmatch(first) else 1
+        end = pos
+        while full_lines and (newline := value.find("\n", end)) != -1:
+            line = _WRAPPED_LINE_RE.match(value, newline + 1)
+            if not line:
+                break
+            data = line[1]
+            closed = value[line.end() : line.end() + 1] in tuple("\"'`)>\\")
+            closes_uri = closed and bool(start["uri"])
+            if len(data) in widths and len(data) >= 40 and not _HEX_RE.fullmatch(data):
+                widths = {len(data)}
+                full_lines += 1
+                end = line.end()
+                if data.endswith("=") or closed:
+                    break
+                continue
+            wrapped = full_lines > 1 or any(width in _WRAP_WIDTHS for width in widths)
+            if wrapped and len(data) < max(widths):
+                if _looks_encoded(data) or (closes_uri and len(data) % 4 == 0):
+                    end = line.end()
+            break
+        if end > pos and (start["uri"] or full_lines >= 3):
+            # A URI's first line stays for `_BASE64_RE` to replace.
+            kept.append(value[done : pos if start["uri"] else start.start()])
+            if start["bare"]:
+                kept.append(_BASE64_PLACEHOLDER)
+            done = end
+        pos = end
+    return "".join(kept) + value[done:]
+
+
 def _text(value: Any) -> str:
     """Join a notebook text field, which is a string or a list of lines."""
     if value is None:
@@ -65,7 +120,7 @@ def _text(value: Any) -> str:
         raise _invalid("a cell or output holds something other than text")
     # JSON can escape half a surrogate pair, which PostgreSQL cannot store.
     value = value.encode("utf-8", "replace").decode("utf-8")
-    return _BASE64_RE.sub(_BASE64_PLACEHOLDER, value).strip("\r\n")
+    return _BASE64_RE.sub(_BASE64_PLACEHOLDER, _drop_wrapped_base64(value)).strip("\r\n")
 
 
 def _dicts(value: Any, what: str) -> list[dict]:
