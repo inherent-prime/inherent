@@ -1352,6 +1352,21 @@ deliberately left untouched by that lane: `services/inh-ingestion-svc/tests/test
 pins their exact sheet names, merged-cell markers and header row, and they feed
 the extraction/chunking quality eval corpus.
 
+### Retrieval-eval fixtures
+
+These exist for the retrieval-eval corpus
+(`services/inh-public-api-svc/tests/evals/corpus/qrels.jsonl`), which names rows
+and sentences in them. Don't edit one without updating its judgments. All
+people, vendors and figures are invented.
+
+| File | Shape |
+|---|---|
+| `travel-expenses.csv` | 90 expense rows, about 10 chunks |
+| `lab-instruments.xlsx` | Two sheets: 70 calibration rows, 12 spend rows |
+| `cold-store-thread.eml` | Reply thread longer than one chunk |
+| `catering-order.eml` | One short message that shares a sender with the thread |
+| `warehouse-move.pptx` | Seven slides, five with speaker notes |
+
 ### Generate sample PDF (requires `enscript` + `ps2pdf`)
 
 ```bash

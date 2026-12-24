@@ -46,6 +46,7 @@ async def test_workspace_override_applies_when_request_omits_alpha():
         mock_weaviate.return_value = []
         mock_settings.workspace_hybrid_alpha = {"ws_keyword_heavy": 0.3}
         mock_settings.enable_diversification = False
+        mock_settings.stale_result_weight = 1.0
         request = SearchRequest(query="q", search_mode="hybrid")
 
         await svc.search(workspace_id="ws_keyword_heavy", user_id="u1", request=request)
@@ -65,6 +66,7 @@ async def test_explicit_request_alpha_always_wins_over_workspace_override():
         mock_weaviate.return_value = []
         mock_settings.workspace_hybrid_alpha = {"ws_keyword_heavy": 0.3}
         mock_settings.enable_diversification = False
+        mock_settings.stale_result_weight = 1.0
         request = SearchRequest(query="q", search_mode="hybrid", alpha=0.9)
 
         await svc.search(workspace_id="ws_keyword_heavy", user_id="u1", request=request)
@@ -85,6 +87,7 @@ async def test_unmapped_workspace_with_other_overrides_configured_gets_global_de
         mock_weaviate.return_value = []
         mock_settings.workspace_hybrid_alpha = {"ws_other": 0.3}
         mock_settings.enable_diversification = False
+        mock_settings.stale_result_weight = 1.0
         request = SearchRequest(query="q", search_mode="hybrid")
 
         await svc.search(workspace_id="ws_unmapped", user_id="u1", request=request)

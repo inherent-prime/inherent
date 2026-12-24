@@ -160,6 +160,15 @@ class SearchResult(BaseModel):
     # can hit POST /v1/documents/{id}/refresh to re-ingest).
     ingested_at: datetime | None = None
     is_stale: bool = False
+    # ``score`` before STALE_RESULT_WEIGHT lowered it (#161), None when it did
+    # not. Internal: keeps the quality gate and the multi-workspace cut judging
+    # relevance instead of age.
+    unweighted_score: float | None = Field(default=None, exclude=True)
+
+    @property
+    def relevance_score(self) -> float:
+        """The score without the stale down-weight."""
+        return self.score if self.unweighted_score is None else self.unweighted_score
 
     # RAG-poisoning / prompt-injection risk (#44) — optional, backward-compatible.
     # Promoted from the chunk so callers can see (and down-weight) evidence that
@@ -210,6 +219,8 @@ class QualityVerdict(BaseModel):
         * ``"insufficient_evidence"`` — too little/no evidence to answer well.
         * ``"low_confidence"``       — there is evidence but it ranks weakly.
     - ``reason_code`` — machine-readable reason (e.g. ``"no_results"``,
+                        ``"no_relevant_results"`` (results were returned but none
+                        is about the query, #407),
                         ``"top_score_below_threshold"``, ``"low_result_count"``,
                         ``"ok"``).
     - ``confidence``  — coarse [0, 1] confidence proxy derived from the top score.

@@ -91,6 +91,13 @@ clears the eval gate above.
   assembled in `SearchService.search()`.
 - Gate test: `services/inh-public-api-svc/tests/evals/test_advanced_index_gate.py`
 
+## Stale down-weight (#161) — implemented, off by default
+
+`STALE_RESULT_WEIGHT` (default `1.0`, off) runs at the same dispatch point,
+`SearchService._apply_advanced_methods`. It stays off because it trades ranking
+quality on old but correct documents for putting current ones first. Numbers:
+[Search ranking](reference/search-ranking.md#down-weight-stale-results-161).
+
 ## Per-document diversification (#146) — implemented, on by default
 
 Unlike the three scaffolding-only methods above, per-document diversification

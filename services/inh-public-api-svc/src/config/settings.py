@@ -382,6 +382,22 @@ class Settings(BaseSettings):
         ),
     )
 
+    # Lets staleness affect rank, not only the flag above (#161). Off (1.0) by
+    # default: it also moves old but still correct documents down, so an
+    # operator has to choose it. See docs/reference/search-ranking.md for the
+    # measured effect of 0.5.
+    stale_result_weight: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        alias="STALE_RESULT_WEIGHT",
+        description=(
+            "Down-weights is_stale results within the returned page: each keeps "
+            "this share of its score lead over the page's lowest score. 1.0 is "
+            "off. Never removes a result."
+        ),
+    )
+
     # Advanced retrieval methods (#47) — EXPERIMENTAL, OFF BY DEFAULT.
     #
     # Each flag gates an advanced retrieval method that is NOT yet implemented

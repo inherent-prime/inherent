@@ -214,8 +214,8 @@ async def test_rest_and_mcp_agree_on_record_shape_when_quality_gate_is_held_cons
     request capture the *same event* for the same query -- they do not. REST
     captures AFTER ``_apply_quality_gate_and_fallback`` runs (populated
     ``quality_verdict``, and fallback-substituted results/latency when a
-    fallback fired); MCP's ``_run_search`` calls ``SearchService.search``
-    directly, with no quality gate on that path, so ``transport='mcp'`` rows
+    fallback fired); MCP's ``_run_search`` captures before the verdict it
+    returns (#407) is computed, so ``transport='mcp'`` rows
     always have ``quality_verdict = NULL`` and never reflect a fallback. REST's
     gate is patched out here specifically to hold that difference constant so
     the shape comparison isn't contaminated by it. The real asymmetry is
@@ -272,8 +272,8 @@ async def test_mcp_capture_has_null_quality_verdict_that_rest_never_has():
     (#241 review finding 2). REST's quality gate is NOT patched here: for the
     same query with the same (sufficient-quality) results, REST's captured
     row carries a populated ``quality_verdict`` and MCP's is always ``None``,
-    because MCP's ``_run_search`` calls ``SearchService.search`` directly
-    with no quality gate on that path at all. This is a stated, deliberate
+    because MCP's ``_run_search`` captures before the verdict it returns
+    (#407) is computed, and never runs a fallback. This is a stated, deliberate
     limitation (see docs/developer/search-sequence.md and
     docs/reference/mcp-tools.md), not a bug -- Option (b) from the review:
     the difference is real and is disclosed rather than hidden.
@@ -329,7 +329,7 @@ async def test_mcp_capture_has_null_quality_verdict_that_rest_never_has():
             background_tasks=BackgroundTasks(),
         )
 
-    # --- MCP: no quality gate exists on this path. -------------------------
+    # --- MCP: captured before the verdict is computed. ---------------------
     mcp_db = AsyncMock()
     mcp_db.get_user_workspace_ids = AsyncMock(return_value=["ws-1"])
     mcp_search = AsyncMock()

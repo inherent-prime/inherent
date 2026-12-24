@@ -290,7 +290,7 @@ cd services/<svc> && uv run pytest -m 'compose and benchmark'
 ## Retrieval-eval gate, baseline ratchet, and trend history (#139)
 
 `test_compose_retrieval_regression.py` (`retrieval_eval` + `compose`) hard-gates
-on regression, not just reporting: any per-mode metric (recall@5/MRR/nDCG@5)
+on regression, not just reporting: any per-mode metric (recall@5/MRR/nDCG@5/answer@5)
 that drops more than its **effective tolerance** below the committed
 `corpus/retrieval_baseline.json` fails the build, via
 `tests/evals/eval_gate.py`. An absolute-floor backstop
@@ -329,6 +329,7 @@ query's rank change can produce in that metric's pooled average:
 | `mrr` | rank 1 → rank 2 | `0.5 / n` |
 | `recall@k` | gaining/losing one relevant doc | `1 / n` |
 | `ndcg@k` | top-2 positions swap | `(1 - 1/log2(3)) / n` |
+| `answer@k` | answer text gained or lost for one query | `1 / n_answer` (only the queries that name an `answer`) |
 
 **Why:** a fixed absolute tolerance can be finer than what a small corpus can
 actually resolve. With `n = 13` gated queries (the corpus size as of
@@ -456,7 +457,8 @@ this workflow.
 The golden corpus (`corpus/qrels.jsonl`) tags each judgment with an optional
 `category`: `general`, `exact_id`, `stale_version`, `paraphrase`, `abstention`
 (a query with no relevant document — the correct signal is zero recall/MRR/
-nDCG, not a fabricated match), or `multi_doc_crowding` (a query with 2+
+nDCG, not a fabricated match), `tabular` / `email` / `slides`
+([below](#tabular-email-and-slide-fixtures-199)), or `multi_doc_crowding` (a query with 2+
 genuinely relevant documents where one has many more chunks than the other —
 `q14`, `rate-limiting-deep-dive.txt` (5 chunks) vs.
 `rate-limit-quick-reference.txt` (1 chunk) — exercising the scenario
@@ -468,6 +470,36 @@ from that pool since they can never contribute a positive score by
 construction. Permission/tenancy boundaries are deliberately not a category
 here — that's owned by the `security` marker suite, not this ranking-quality
 corpus.
+
+### Tabular, email and slide fixtures (#199)
+
+The corpus holds multi-chunk CSV, XLSX, EML and PPTX fixtures with 22 judged
+queries. Each of those queries also names an `answer`: text that a returned
+chunk must contain (a list means any one of them). It must be the fact asked for,
+not words the query already has. `answer@5` is the share of them whose answer text is in the
+top five chunks, and it is gated like the other metrics.
+
+`answer@5` exists because document-level metrics cannot see a tabular chunking
+regression. Re-ingesting the CSV and XLSX fixtures with
+`chunking_strategy=sentences` instead of row-based chunking left semantic
+recall@5, MRR and nDCG@5 unchanged, while semantic `answer@5` dropped by two
+queries.
+
+This took the corpus from 50 to 72 gated queries, so the baseline was re-seeded:
+
+| Mode | Metric | Old baseline (n = 50) | Same 50 queries, 2026-12-24 | New baseline (n = 72) |
+|---|---|---|---|---|
+| semantic | recall@5 / MRR / nDCG@5 | 0.880 / 0.798 / 0.768 | 0.900 / 0.856 / 0.803 | 0.931 / 0.900 / 0.862 |
+| hybrid | recall@5 / MRR / nDCG@5 | 0.910 / 0.885 / 0.844 | 0.920 / 0.915 / 0.854 | 0.944 / 0.936 / 0.894 |
+| keyword | recall@5 / MRR / nDCG@5 | 0.860 / 0.841 / 0.796 | 0.860 / 0.854 / 0.798 | 0.903 / 0.889 / 0.855 |
+
+The step from the third to the fourth column is not better retrieval. The new
+documents each have their own topic, so all 22 new queries find the right
+document first and lift the average.
+
+Queries marked `"off_topic": true` ask about something the corpus does not cover
+at all. The other `abstention` queries ask for a missing fact about a subject it
+does cover.
 
 ### Publishing the baseline
 

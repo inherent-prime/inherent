@@ -57,10 +57,10 @@ def test_render_table_emits_one_row_per_mode_in_sorted_order():
     lines = table.splitlines()
     # Header + separator + one row per mode, modes alphabetical so the table
     # ordering is stable across runs (dict order must not leak into the diff).
-    assert lines[0] == "| Mode | Recall@5 | MRR | nDCG@5 |"
-    assert lines[1] == "| --- | --- | --- | --- |"
-    assert lines[2] == "| Hybrid | 1.000 | 0.750 | 0.500 |"
-    assert lines[3] == "| Semantic | 0.500 | 0.250 | 0.125 |"
+    assert lines[0] == "| Mode | Recall@5 | MRR | nDCG@5 | Answer@5 |"
+    assert lines[1] == "| --- | --- | --- | --- | --- |"
+    assert lines[2] == "| Hybrid | 1.000 | 0.750 | 0.500 | — |"
+    assert lines[3] == "| Semantic | 0.500 | 0.250 | 0.125 | — |"
     assert len(lines) == 4
 
 
@@ -72,9 +72,9 @@ def test_render_table_includes_all_gated_modes_and_metrics():
             "semantic": {"recall@5": 0.7, "mrr": 0.8, "ndcg@5": 0.9},
         }
     )
-    assert "| Hybrid | 0.100 | 0.200 | 0.300 |" in table
-    assert "| Keyword | 0.400 | 0.500 | 0.600 |" in table
-    assert "| Semantic | 0.700 | 0.800 | 0.900 |" in table
+    assert "| Hybrid | 0.100 | 0.200 | 0.300 | — |" in table
+    assert "| Keyword | 0.400 | 0.500 | 0.600 | — |" in table
+    assert "| Semantic | 0.700 | 0.800 | 0.900 | — |" in table
     assert "Recall@5" in table
     assert "MRR" in table
     assert "nDCG@5" in table
@@ -84,7 +84,7 @@ def test_render_table_marks_metrics_the_baseline_does_not_track():
     # A mode missing a metric renders an em dash rather than a fabricated 0.000,
     # which would read as "measured and terrible" instead of "not measured".
     table = render_table({"keyword": {"recall@5": 0.8}})
-    assert table.splitlines()[2] == "| Keyword | 0.800 | — | — |"
+    assert table.splitlines()[2] == "| Keyword | 0.800 | — | — | — |"
 
 
 def test_render_table_handles_an_empty_baseline():
@@ -191,7 +191,7 @@ def test_main_rewrites_the_readme_block_from_the_baseline(tmp_path):
     assert main(["--baseline", str(baseline), "--readme", str(readme)]) == 0
 
     updated = readme.read_text()
-    assert "| Hybrid | 0.750 | 0.500 | 0.250 |" in updated
+    assert "| Hybrid | 0.750 | 0.500 | 0.250 | — |" in updated
     assert "stale table" not in updated
     # `_comment` is a documentation key, not a retrieval mode -- it must not
     # become a table row (load_metrics in eval_gate.py already drops it; this
@@ -240,9 +240,9 @@ def test_main_writes_docs_snippet_from_the_baseline(tmp_path):
 
     written = snippet.read_text(encoding="utf-8")
     assert written == render_snippet(load_metrics(baseline))
-    assert "| Hybrid | 0.750 | 0.500 | 0.250 |" in written
-    assert "| Keyword | 0.700 | 0.400 | 0.200 |" in written
-    assert "| Semantic | 0.650 | 0.300 | 0.150 |" in written
+    assert "| Hybrid | 0.750 | 0.500 | 0.250 | — |" in written
+    assert "| Keyword | 0.700 | 0.400 | 0.200 | — |" in written
+    assert "| Semantic | 0.650 | 0.300 | 0.150 | — |" in written
     assert "Recall@5" in written
     assert "MRR" in written
     assert "nDCG@5" in written

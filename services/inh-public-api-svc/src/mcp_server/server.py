@@ -148,6 +148,7 @@ from src.models.document import (
     windowed_document_context,
 )
 from src.models.evals import FeedbackRequest
+from src.models.search import SearchResult
 from src.services.auth import (
     describe_workspace_denial,
     get_authorized_workspace_ids,
@@ -162,11 +163,13 @@ from src.services.eval_capture import capture_enabled, capture_search_event, pur
 from src.services.eval_feedback import EventNotFoundError, submit_feedback
 from src.services.eval_scorecard import build_scorecard
 from src.services.lineage import build_lineage
+from src.services.quality_gate import evaluate as evaluate_quality
 from src.services.search import (
     SearchService,
     TagFilterError,
     build_search_request,
     get_search_service,
+    merge_page,
 )
 from src.services.verify import verify_claim
 from src.services.workspace_provisioning import (
@@ -639,7 +642,7 @@ async def _run_search(
         return [], workspace_ids, f"Error: invalid search: {_validation_problems(exc)}", None
     search_service: SearchService = await get_search_service()
 
-    tagged: list[tuple[str, object]] = []
+    tagged: list[tuple[str, SearchResult]] = []
     event_id: str | None = None
     single_workspace = len(workspace_ids) == 1
     for workspace_id in workspace_ids:
@@ -679,8 +682,8 @@ async def _run_search(
             # this cannot turn into a search failure.
             await purge_expired_events(workspace_id)
 
-    tagged.sort(key=_search_rank_key)
-    return tagged[: request.limit], workspace_ids, None, event_id
+    page = merge_page(tagged, request.limit)
+    return page, workspace_ids, None, event_id
 
 
 def _coverage_note(workspace_ids: list[str]) -> str:
@@ -700,18 +703,6 @@ def _coverage_note(workspace_ids: list[str]) -> str:
     if not workspace_ids:
         return ""
     return f" across your {len(workspace_ids)} authorized workspaces ({', '.join(workspace_ids)})"
-
-
-def _search_rank_key(pair: tuple[str, object]) -> tuple[float, str, str]:
-    """Stable sort key for merged multi-workspace results (#28).
-
-    Sort by score descending, then by (chunk_id, document_id) so equal-scored
-    results at the top-k cutoff order deterministically across identical
-    requests — matching the REST path. Workspaces are iterated in a set's
-    (nondeterministic) order, so score alone is not stable.
-    """
-    result = pair[1]
-    return (-result.score, result.chunk_id, result.document_id)  # type: ignore[attr-defined]
 
 
 async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
@@ -746,12 +737,17 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
 
     query = arguments.get("query", "")
     note = _coverage_note(workspace_ids)
+    # Same verdict REST returns (#407), but no fallback retry runs here.
+    verdict = evaluate_quality(
+        [result for _, result in tagged], build_search_request(arguments)
+    ).model_dump()
     if not tagged:
         return _structured(
             f"No results found for: {query}{note}",
             {
                 "query": query,
                 "results": [],
+                "quality_verdict": verdict,
                 "workspaces_searched": workspace_ids,
                 "event_id": event_id,
             },
@@ -788,6 +784,7 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
         {
             "query": query,
             "results": structured_results,
+            "quality_verdict": verdict,
             "workspaces_searched": workspace_ids,
             "event_id": event_id,
         },
@@ -2026,6 +2023,8 @@ _TOOLS: dict[str, ToolDef] = {
         "keyword search. Omit workspace_id to search every workspace your key is authorized "
         "for (a workspace-scoped key: exactly its bound workspace). A single-workspace search "
         "returns an event_id in the structured result -- pass it to report_feedback afterwards. "
+        "Check quality_verdict before citing results: insufficient_evidence means they may not "
+        "answer the query. "
         "Requires 'search' permission.",
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
@@ -2037,7 +2036,9 @@ _TOOLS: dict[str, ToolDef] = {
         description="Memory primitive: retrieve evidence chunks for a query (canonical "
         "agent search). Same parameters and behaviour as search_documents; returns "
         "structured results with scores, provenance, and (for a single-workspace search) "
-        "an event_id for report_feedback. Requires 'search' permission.",
+        "an event_id for report_feedback. Check quality_verdict before citing results: "
+        "insufficient_evidence means they may not answer the query. "
+        "Requires 'search' permission.",
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_search,

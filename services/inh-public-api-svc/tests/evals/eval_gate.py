@@ -78,6 +78,20 @@ def load_doc_keys(path: Path) -> dict:
     return {k: v for k, v in raw.items() if k.startswith("_")}
 
 
+def load_qrels_answer_count(path: Path) -> int:
+    """Count the ``qrels.jsonl`` queries that name an ``answer`` text (#199).
+
+    ``answer@k`` is averaged over these queries only, so its tolerance must be
+    derived from this count and not from the full gated-query count.
+    Best-effort like ``load_qrels_query_count``.
+    """
+    try:
+        judgments = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return 0
+    return len({j["query_id"] for j in judgments if "answer" in j})
+
+
 def load_qrels_query_count(path: Path, *, excluded_category: str = "abstention") -> int:
     """Count distinct gated queries in a ``qrels.jsonl`` file (#236).
 
@@ -132,6 +146,8 @@ def min_detectable_delta(metric: str, num_queries: int) -> float:
       ``1/1`` to ``1/2`` (rank 1 -> rank 2), a step of ``0.5``.
     - ``recall@k``: a single query gaining or losing one relevant document
       moves recall by ``1`` (conservative, single-relevant-document case).
+    - ``answer@k``: a query's answer text is in the top k or it is not, so the
+      step is ``1``.
     - ``ndcg@k``: the smallest possible move is the top-2 positions
       swapping, worth ``1 - 1/log2(3)`` of that query's (normalized) score.
     """
@@ -139,7 +155,7 @@ def min_detectable_delta(metric: str, num_queries: int) -> float:
         raise ValueError(f"num_queries must be positive, got {num_queries!r}")
     if metric == "mrr":
         single_query_step = 0.5
-    elif metric.startswith("recall"):
+    elif metric.startswith(("recall", "answer")):
         single_query_step = 1.0
     elif metric.startswith("ndcg"):
         single_query_step = 1 - 1 / math.log2(3)
@@ -157,6 +173,28 @@ def effective_tolerance(metric: str, num_queries: int, floor: float = DEFAULT_TO
     can actually resolve.
     """
     return max(floor, min_detectable_delta(metric, num_queries))
+
+
+def metric_tolerances(
+    baseline: MetricsByMode,
+    num_queries: int,
+    num_answer_queries: int = 0,
+    floor: float = DEFAULT_TOLERANCE,
+) -> dict[str, float]:
+    """Tolerance per metric the baseline tracks, each from its own query count.
+
+    ``answer@k`` uses ``num_answer_queries`` when given, every other metric
+    uses ``num_queries``.
+    """
+    return {
+        metric: effective_tolerance(
+            metric,
+            (num_answer_queries if metric.startswith("answer") else 0) or num_queries,
+            floor=floor,
+        )
+        for metrics in baseline.values()
+        for metric in metrics
+    }
 
 
 @dataclass(frozen=True)
@@ -275,11 +313,8 @@ def _resolve_check_tolerance(args: argparse.Namespace, baseline: MetricsByMode) 
         )
     if not num_queries:
         return args.tolerance
-    metric_names = {metric for metrics in baseline.values() for metric in metrics}
-    return {
-        metric: effective_tolerance(metric, num_queries, floor=args.tolerance)
-        for metric in metric_names
-    }
+    num_answer_queries = load_qrels_answer_count(Path(args.qrels)) if args.qrels else 0
+    return metric_tolerances(baseline, num_queries, num_answer_queries, floor=args.tolerance)
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
