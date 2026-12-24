@@ -713,10 +713,14 @@ async def main(document_id, drop_vectors):
         )
     if drop_vectors:
         doc = await db.get_document_status(document_id)
-        ok, _ = await shared_services.get_weaviate_service().delete_document_chunks_graceful(
+        weaviate = shared_services.get_weaviate_service()
+        await weaviate.delete_document_chunks_graceful(
             doc["workspace_id"], document_id, doc["user_id"]
         )
-        assert ok, "could not delete the vectors"
+        # The delete can report success without deleting anything, and vectors that
+        # are left would protect the chunks on their own.
+        left = weaviate.count_document_chunks(doc["workspace_id"], document_id)
+        assert left == 0, f"{left} vectors left"
     client = await shared_services.get_temporal_client()
     await _delete_expired_failed_chunks(settings, client)
     print("CHUNKS_LEFT", len(await db.get_document_chunks(document_id)))
