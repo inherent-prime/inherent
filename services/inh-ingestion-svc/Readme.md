@@ -130,6 +130,9 @@ already happened, or if the document id now belongs to another workspace. The st
 this again before it changes anything; if the job became outdated in between, the run ends with
 `Replay stopped: ...` and the document stays as it is.
 
+Chunks that a user adds or edits while a retry is already running are still replaced, as in every
+re-ingestion; the bulk retry only checks for them before it starts a run.
+
 The backlog is on `/metrics` as `ingestion_dead_letter_jobs{status, kind}`: `status` is `pending`
 or `retrying`, `kind` is `document` or `conversation` (a retry cannot fix conversation jobs). It
 covers all workspaces and refreshes every 60 seconds. Every replica reports the same number, so
