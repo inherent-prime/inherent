@@ -71,6 +71,8 @@ CREATE TRIGGER trigger_inherent_app_may_only_revoke_keys
     BEFORE UPDATE ON api_keys FOR EACH ROW
     WHEN (NEW.status IS DISTINCT FROM OLD.status AND NEW.status IS DISTINCT FROM 'revoked')
     EXECUTE FUNCTION inherent_app_may_only_revoke_keys();
+-- ALWAYS: a role allowed to set session_replication_role could skip it otherwise.
+ALTER TABLE api_keys ENABLE ALWAYS TRIGGER trigger_inherent_app_may_only_revoke_keys;
 
 DO $$
 BEGIN
@@ -86,6 +88,15 @@ BEGIN
     IF has_schema_privilege('inherent_app', 'public', 'CREATE') THEN
         RAISE EXCEPTION 'Every role can create tables in schema public, so inherent_app could too'
             USING HINT = 'Run: REVOKE CREATE ON SCHEMA public FROM PUBLIC; then run this file again. If another role needs it, grant CREATE to that role by name.';
+    END IF;
+
+    -- CREATE on the database allows new schemas and trusted extensions.
+    IF has_database_privilege('inherent_app', current_database(), 'CREATE') THEN
+        EXECUTE format('REVOKE CREATE ON DATABASE %I FROM inherent_app', current_database());
+    END IF;
+    IF has_database_privilege('inherent_app', current_database(), 'CREATE') THEN
+        RAISE EXCEPTION 'inherent_app can create schemas in this database'
+            USING HINT = format('As the database owner, run: REVOKE CREATE ON DATABASE %I FROM PUBLIC, inherent_app; then run this file again. If another role needs it, grant CREATE to that role by name.', current_database());
     END IF;
 END
 $$;

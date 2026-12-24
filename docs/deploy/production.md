@@ -115,7 +115,8 @@ it cannot create a key or change what a key may access. It has no access to the 
 
    The script stops without changing anything if an `inherent_app` role with
    other powers already exists, or if every role may create tables in `public`
-   (databases first created on PostgreSQL 14 or older). The error says what to do.
+   (databases first created on PostgreSQL 14 or older) or schemas in the
+   database. The error says what to do.
 
 2. Set its password: open `psql` as the admin and run `\password inherent_app`.
 3. Point both services at the role and recreate them. With Compose, set

@@ -94,6 +94,12 @@ def test_revoking_a_key_is_one_way(app_role: Connection) -> None:
     assert _denied(app_role, update.format("active"))
     assert _denied(app_role, update.format("expired"))
 
+    # Not even with ordinary triggers switched off for the session.
+    app_role.execute(text("RESET ROLE"))
+    app_role.execute(text("SET LOCAL session_replication_role = 'replica'"))
+    app_role.execute(text("SET LOCAL ROLE inherent_app"))
+    assert _denied(app_role, update.format("active"))
+
     # The admin still can.
     app_role.execute(text("RESET ROLE"))
     assert app_role.execute(text(update.format("active"))).rowcount == 1
@@ -127,11 +133,14 @@ def test_existing_role_with_other_powers_is_rejected(admin: Connection, existing
 
 
 def test_extra_grants_of_an_existing_role_are_removed(admin: Connection) -> None:
+    database = admin.scalar(text("SELECT quote_ident(current_database())"))
     admin.execute(text("CREATE ROLE inherent_app LOGIN; GRANT ALL ON api_keys TO inherent_app"))
+    admin.execute(text(f"GRANT CREATE ON DATABASE {database} TO inherent_app"))
     _run_script(admin)
     admin.execute(text("SET LOCAL ROLE inherent_app"))
 
     assert _denied(admin, "TRUNCATE api_keys")
+    assert _denied(admin, "CREATE SCHEMA test_role_schema")
 
 
 def test_database_where_every_role_can_create_tables_is_rejected(admin: Connection) -> None:
@@ -139,6 +148,14 @@ def test_database_where_every_role_can_create_tables_is_rejected(admin: Connecti
     admin.execute(text("GRANT CREATE ON SCHEMA public TO PUBLIC"))
 
     with pytest.raises(RaiseException, match="can create tables"):
+        _run_script(admin)
+
+
+def test_database_where_every_role_can_create_schemas_is_rejected(admin: Connection) -> None:
+    database = admin.scalar(text("SELECT quote_ident(current_database())"))
+    admin.execute(text(f"GRANT CREATE ON DATABASE {database} TO PUBLIC"))
+
+    with pytest.raises(RaiseException, match="can create schemas"):
         _run_script(admin)
 
 
