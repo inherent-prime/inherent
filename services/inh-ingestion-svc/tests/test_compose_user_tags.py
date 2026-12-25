@@ -54,7 +54,7 @@ def user_tags_weaviate(monkeypatch):
         http_port=int(os.getenv("TEST_WEAVIATE_HTTP_PORT", "18080")),
         http_secure=False,
         grpc_host=host,
-        grpc_port=int(os.getenv("TEST_WEAVIATE_GRPC_PORT", "50051")),
+        grpc_port=int(os.getenv("TEST_WEAVIATE_GRPC_PORT", "15051")),
         grpc_secure=False,
         auth_credentials=Auth.api_key(os.getenv("TEST_WEAVIATE_API_KEY", "local-dev-weaviate-key")),
     )
