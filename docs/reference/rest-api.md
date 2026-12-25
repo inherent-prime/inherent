@@ -16,6 +16,8 @@ curl -H "Authorization: Bearer <key>" http://localhost:18000/v1/documents
 ```
 
 - Missing/invalid/expired key → `401` (`WWW-Authenticate: ApiKey`).
+  The key is checked before the request body is read. If the key cannot be
+  checked because the auth backend is down → `503`.
 - Missing permission → `403`. Errors return RFC 7807 problem-details JSON.
 - A key carries a subset of three permissions: `read`, `search`, `write`
   (default `read, search`). Membership is exact — `write` does NOT imply
