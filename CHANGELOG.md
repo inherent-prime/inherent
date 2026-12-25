@@ -5,6 +5,15 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-25
+
+Package versions: `inh-ingestion-svc`, `inh-public-api-svc` and `inh-cli` 0.10.0, `inh-contracts` 2.5.0.
+
+### Upgrade
+
+- Run migrations `026_chunking_strategy.sql` and `027_chunk_workflow_run.sql` before you start the new images. Compose applies them through `postgres-init`. (#465, #442)
+- Entries below marked **Upgrade:** need a check or a change of your setup.
+
 ### Security
 
 - **The API key is checked before a `/v1` request body is read.** A request with no valid key gets the same `401` without its body being taken in. If the auth backend is down, a request with a body now gets `503` instead of `500`. (#476)
@@ -95,11 +104,10 @@ All notable changes to Inherent are documented here. The format follows
 - **Redis MQ poison-message drops are now counted.** `ingestion_mq_messages_dropped_total{stream}` increments when a message exceeds the max-delivery cap (#182).
 - **Ingestion business metrics now increment.** `ingestion_workflow_runs_total`, `ingestion_workflow_duration_seconds`, `ingestion_chunks_created_total` and `ingestion_documents_processed_total` are recorded by the completion activity in the worker process (#411).
 - **Search `include_context` `total_tokens` is no longer always 0.** Matched chunks are estimated from content (same formula as ingestion), since `token_count` is not a Weaviate property. (#410)
-- `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is now `0.8.0`, in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
 - **Conversation turns are no longer dropped after a conversation's first workflow run (#444).** A conversation continues in a new run after 24 h idle and after every `CONVERSATION_CONTINUE_AS_NEW_TURNS` (default 500) turns, but the new run never took ownership of the document, so its turns were discarded while the API reported success. Each run now claims the document first, a skipped store is dead-lettered, a turn an earlier run already stored is not stored twice, turns that arrive while a run hands over or finalizes are kept, and deleting a single chunk no longer makes the next turn disappear. `turn_count` now counts stored turns only. Turns dropped before this fix are not restored. (#465, #444)
 - **Saving the same memory or turn again after deleting its conversation now stores it (#445).** It was discarded as a duplicate while the conversation's workflow was still running (up to 24 h). (#465, #445)
 - `/health/ready` on the public API no longer reports a stale package version: `inh-public-api-svc` is versioned in lockstep with ingestion and the CLI. The ingestion `/health` route and OpenAPI version read the installed package version instead of a hard-coded `0.6.0`. (#410)
-- **A release can no longer report the wrong version.** `inh-ingestion-svc`, `inh-public-api-svc` and the CLI are now `0.9.0`, matching the released images, so `/health/ready`, `whoami` and the ingestion `/health` report the engine that runs. Publishing refuses a tag that does not match the package versions, their `uv.lock` files and the newest changelog release. The already published `0.9.0` images still report `0.6.0`; the next release fixes them. (#465, #410)
+- **A release can no longer report the wrong version.** `inh-ingestion-svc`, `inh-public-api-svc` and the CLI now carry the version of the released images, so `/health/ready`, `whoami` and the ingestion `/health` report the engine that runs. Publishing refuses a tag that does not match the package versions, their `uv.lock` files and the newest changelog release. The already published `0.9.0` images still report `0.6.0`; this release fixes that. (#465, #410)
 - Document deletion now removes all matching Weaviate batches before dropping metadata, keeping incomplete deletes retryable (#437, #413)
 - **Retrying a dead-letter job no longer replays outdated content or corrupts its state.** A job whose document is known to be deleted, was repaired or has a newer failure is closed instead of replayed (`409`). The started run checks this again, so an upload that finishes in between is not overwritten. A failed conversation flush or an invalid message now returns `409`; before, the retry reported success, left the job `retrying` forever and recorded a duplicate. A retry that fails again keeps its `retry_count` on the new job and closes the old one as `superseded`. A retried document keeps its uploader and source link. (#465, #370)
 - **Outdated dead-letter jobs no longer stay `pending` forever.** Every 60 seconds the ingestion worker closes jobs whose document was later ingested successfully (`resolved`), failed again (`superseded`) or was deleted (`expired`). A job is only `expired` if the document is known to have existed when the job was recorded. Jobs are kept, only their status changes. **Upgrade:** the pending count can drop after the first start. Jobs from older versions whose document was deleted stay `pending`; close them with `POST /dead-letter/{job_id}/abandon`. (#465, #370)
