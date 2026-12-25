@@ -342,9 +342,13 @@ def _ingest(client: httpx.Client, filename: str, content: bytes, source_url: str
     it), so this drives the ingestion service's own trigger, the same call a
     connector makes: the file lands in storage under the workspace prefix, then
     ``POST /ingest`` carries the link back to the original.
+
+    The key has the form public-api gives an upload (``StorageService.generate_key``).
+    A purge deletes only such keys and reports any other file under the prefix as
+    residue, so a different layout here would make step g fail by design.
     """
     document_id = str(uuid.uuid4())
-    key = f"{WORKSPACE_ID}/pilot-e2e/{document_id}/{filename}"
+    key = f"{WORKSPACE_ID}/{document_id}/{filename}"
     _put_s3_object(key, content)
     resp = client.post(
         f"{INGESTION_URL}/ingest",
