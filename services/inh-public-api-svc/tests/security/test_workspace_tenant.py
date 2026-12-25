@@ -16,6 +16,7 @@ import pytest
 
 from src.api.v1 import search as rest_search
 from src.mcp_server import server as mcp_server
+from src.models.conversation import ConversationTurnIn
 from src.services import conversation_intake, document_intake
 from src.services.data_plane import data_plane_user_id, data_plane_user_ids
 from tests.security.test_workspace_membership import (
@@ -201,7 +202,7 @@ async def test_member_upload_is_stored_in_the_owner_tenant_and_attributed_to_the
 async def test_member_conversation_turns_use_the_owner_tenant_and_carry_the_member():
     world = _team_world()
     mq = AsyncMock()
-    turn = SimpleNamespace(
+    turn = ConversationTurnIn(
         turn_id="t1", role="user", text="hi", ts="2026-01-01T00:00:00Z", client=None
     )
     with (

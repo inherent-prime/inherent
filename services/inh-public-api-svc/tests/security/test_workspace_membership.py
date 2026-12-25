@@ -408,6 +408,11 @@ WRITE_TOOL_ARGS: dict[str, dict[str, Any]] = {
     "delete_chunk": {"document_id": "doc-1", "chunk_index": 0},
     "upload_document": {"filename": "a.txt", "content": "hello", "workspace_id": "ws-1"},
     "remember": {"text": "hello", "workspace_id": "ws-1"},
+    "append_conversation_turns": {
+        "conversation_id": "conv-1",
+        "turns": [{"turn_id": "t1", "role": "user", "text": "hi", "ts": "2026-12-24T00:00:00Z"}],
+        "workspace_id": "ws-1",
+    },
 }
 
 

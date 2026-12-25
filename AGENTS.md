@@ -57,6 +57,8 @@ While picking selectively pick based on what target we are chasing for now.
   release time the docs are already current: releasing is rename + tag +
   publish (see [docs/maintainers/releasing.md](docs/maintainers/releasing.md)),
   never a catch-up docs sweep.
+- Renaming, moving, or removing a page under `docs/` adds a redirect for its old
+  URL in the same PR (`redirect_maps` in `mkdocs.yml`).
 - **Naming — bare version, no codenames.** Release titles, git tags, and
   `CHANGELOG.md` version headings are the version and nothing else:
   `v0.5.0` / `## [0.5.0] — 2026-07-13`. Never a marketing codename or theme
@@ -68,6 +70,14 @@ While picking selectively pick based on what target we are chasing for now.
   Upgrade), each ending with `(#PR)`. Lead with a one-line package-versions
   line; close with a link to `CHANGELOG.md`. No paragraph intro, no "TL;DR",
   no emoji beyond `⚠️` on breaking bullets. Write for an agent scanning it.
+
+## Gates fail closed
+
+- A required check that cannot run must fail or show as skipped, never pass.
+- Workflows: put skip conditions on the job (`if:` of the job), never on single
+  steps. A job whose steps all skipped is green.
+- Test suites: exit code 0 also means "everything skipped". Run gating suites
+  through `scripts/dev/run-suite.sh`, which counts executed tests.
 
 ## Writing Standards
 

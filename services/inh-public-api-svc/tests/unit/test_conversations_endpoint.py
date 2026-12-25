@@ -123,6 +123,23 @@ class TestAppendConversationTurns:
         assert body["accepted"] == 2
         assert mock_mq.publish.await_count == 2
 
+    async def test_tags_are_published_or_rejected(self, client, mock_mq):
+        """#449"""
+        turn = {"turn_id": "t1", "role": "user", "text": "hi", "ts": "2026-12-24T10:00:00Z"}
+
+        async def post(tags):
+            body = {"turns": [{**turn, "tags": tags}]}
+            return await client.post("/v1/conversations/conv-1/turns", json=body)
+
+        assert (await post(["billing"])).status_code == 202
+        assert mock_mq.publish.await_args.args[1]["user_tags"] == ["billing"]
+
+        response = await post(["secret" * 11])
+        assert response.status_code == 422
+        assert "at most 64 characters" in response.text
+        assert "secret" not in response.text
+        assert mock_mq.publish.await_count == 1
+
     async def test_empty_turns_list_is_rejected(self, client):
         response = await client.post("/v1/conversations/conv-1/turns", json={"turns": []})
         assert response.status_code == 422

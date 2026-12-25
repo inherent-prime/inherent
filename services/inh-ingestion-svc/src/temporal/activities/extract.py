@@ -32,7 +32,7 @@ import re
 import threading
 import time
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from typing import Any, NamedTuple
@@ -52,10 +52,23 @@ from inh_contracts.file_types import all_mime_types, get_spec_for_upload
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from src.temporal.activities.notebook import extract_notebook_text
 from src.temporal.lineage import track_event
 from src.temporal.models import ExtractTextInput, ExtractTextOutput
 
 logger = structlog.get_logger(__name__)
+
+
+class ExtractedDocument(NamedTuple):
+    """What an extractor returns when it has facts to record besides text.
+
+    ``metadata`` is merged into the document's ``metadata`` JSONB (#191). Use
+    it for anything that describes the file but is not its content, so it can
+    never be searched or quoted as if the document said it.
+    """
+
+    text: str
+    metadata: dict[str, Any]
 
 
 @activity.defn
@@ -168,9 +181,10 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
     # Extractors are synchronous and CPU-bound; running one on the event loop
     # stalls health checks and every other activity (#128).
     if extractor is EXTRACTORS["audio_asr"]:
-        text = await _run_asr_with_heartbeat(extractor, content, input.original_filename)
+        extracted = await _run_asr_with_heartbeat(extractor, content, input.original_filename)
     else:
-        text = await asyncio.to_thread(extractor, content, input.original_filename)
+        extracted = await asyncio.to_thread(extractor, content, input.original_filename)
+    text, metadata = extracted if isinstance(extracted, ExtractedDocument) else (extracted, None)
 
     # Run data quality checks on extracted text
     from src.services.quality import DataQualityService
@@ -215,7 +229,7 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
     staging = get_staging_service()
     staging.write_text(input.workflow_run_id, text)
 
-    return ExtractTextOutput(text_length=len(text))
+    return ExtractTextOutput(text_length=len(text), metadata=metadata)
 
 
 def _decode_text(content: bytes) -> str:
@@ -281,7 +295,8 @@ def _extract_json_text(content: bytes) -> str:
 
 
 # Extraction dispatch table (#117): one entry per FileTypeSpec.extractor key
-# in inh_contracts.FILE_TYPE_REGISTRY. Adding a sibling format (#118 XLSX,
+# in inh_contracts.FILE_TYPE_REGISTRY. An extractor returns the text, or an
+# ExtractedDocument when it also has metadata to record. Adding a sibling format (#118 XLSX,
 # #119 PPTX, ...) means adding ONE FileTypeSpec entry (services/inh-contracts)
 # and ONE function + entry here -- `test_every_registry_extractor_key_is_wired`
 # fails CI if the two ever disagree. Every extractor has the uniform
@@ -292,7 +307,7 @@ def _extract_json_text(content: bytes) -> str:
 # untouched. Lambdas also defer name lookup to call time, so this table can
 # sit above the helper functions it references without a definition-order
 # NameError at import.
-EXTRACTORS: dict[str, Callable[[bytes, str], str]] = {
+EXTRACTORS: dict[str, Callable[[bytes, str], str | ExtractedDocument]] = {
     "text_passthrough": lambda content, filename: _decode_text(content),
     "json_pretty": lambda content, filename: _extract_json_text(content),
     "html": lambda content, filename: _extract_html_text(content),
@@ -317,10 +332,13 @@ EXTRACTORS: dict[str, Callable[[bytes, str], str]] = {
     # missing faster-whisper → placeholder, same shape as OCR; #428: an
     # installed-but-failing ASR fails the document instead).
     "audio_asr": lambda content, filename: _extract_audio_text(content, filename),
+    "ipynb": lambda content, filename: extract_notebook_text(content),  # #123
 }
 
 
-def _resolve_extractor(content_type: str, filename: str = "") -> Callable[[bytes, str], str]:
+def _resolve_extractor(
+    content_type: str, filename: str = ""
+) -> Callable[[bytes, str], str | ExtractedDocument]:
     """Resolve the extractor function for `content_type`, or fail loudly.
 
     Two distinct, explicit failure modes -- both DETERMINISTIC (the same
@@ -1709,11 +1727,17 @@ def _extract_html_text(content: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _eml_attachment_label(part: email.message.EmailMessage) -> str:
+# Bounds on what one email can put in the document's metadata (#191).
+_MAX_ATTACHMENT_NAMES = 100
+_MAX_ATTACHMENT_NAME_CHARS = 255
+
+
+def _eml_attachment_label(part: email.message.MIMEPart) -> str:
     """A human-readable label for an EML attachment part, used only to name
-    what was elided -- never its content (#124: "silently including their
-    filenames as if they were content is not [defensible]" only applies to
-    dumping them into the body; a clearly labeled filename listing is fine).
+    what was elided -- never its content (#124).
+
+    The sender chooses this string, so it goes to metadata and never into the
+    searchable text (#191).
     """
     filename = part.get_filename()
     if filename:
@@ -1722,9 +1746,8 @@ def _eml_attachment_label(part: email.message.EmailMessage) -> str:
         # A forwarded/embedded email with no explicit filename -- label it
         # with its own Subject so it's still identifiable. Deliberately does
         # NOT look any deeper than this one header: #124 scopes nested
-        # message/rfc822 parts to "first level only", and `iter_attachments`
-        # below already only walks the OUTER message's immediate children,
-        # so this function never gets asked about a grandchild part.
+        # message/rfc822 parts to "first level only", and `_eml_attachments`
+        # never opens one, so this function is not asked about its parts.
         try:
             nested = part.get_payload(0)
             # get_payload(0) is typed to possibly return a raw `str` (the
@@ -1737,7 +1760,42 @@ def _eml_attachment_label(part: email.message.EmailMessage) -> str:
     return "(unnamed attachment)"
 
 
-def _extract_eml_text(content: bytes, filename: str) -> str:
+def _eml_attachments(
+    part: email.message.MIMEPart, body: Any, in_alternative: bool = False
+) -> Iterator[email.message.MIMEPart]:
+    """Every part whose content is left out of the text, at any MIME depth.
+
+    Mail clients nest attachments (Apple Mail puts them inside the HTML
+    alternative), which ``iter_attachments`` does not look into. Skipped: other
+    versions of the body, and images the HTML body shows inline. A forwarded
+    message counts as one attachment and is not opened.
+    """
+    in_related = part.get_content_subtype() == "related"
+    in_alternative = in_alternative or part.get_content_subtype() == "alternative"
+    for child in part.iter_parts():
+        # A multipart part can itself be the attachment, such as a saved message.
+        if child.get_content_maintype() == "multipart" and not child.is_attachment():
+            yield from _eml_attachments(child, body, in_alternative)
+        elif child is body:
+            continue
+        elif not child.is_attachment() and (
+            in_related or (in_alternative and child.get_content_maintype() == "text")
+        ):
+            continue
+        else:
+            yield child
+
+
+def _clean_attachment_name(name: str) -> str:
+    """Drop unprintable characters and bound the length.
+
+    NUL and lone surrogates, which a crafted header can contain, would make
+    PostgreSQL refuse the whole JSONB value and fail the document.
+    """
+    return "".join(c for c in name if c.isprintable())[:_MAX_ATTACHMENT_NAME_CHARS]
+
+
+def _extract_eml_text(content: bytes, filename: str) -> ExtractedDocument:
     """Extract text from an RFC 822 (.eml) email message (#124).
 
     An email is a tree, not a document -- three deliberate decisions:
@@ -1750,14 +1808,15 @@ def _extract_eml_text(content: bytes, filename: str) -> str:
        `email.policy.default`'s `EmailMessage.get_content()` already decodes
        quoted-printable/base64 Content-Transfer-Encoding and any declared
        charset for us -- no manual decode step needed here.
-    3. Attachments (v1): NOT extracted. Their filenames (and a count) are
-       recorded in a clearly labeled, separate section so an agent knows
-       content was elided -- this is explicitly NOT the same as silently
-       including filenames as if they were body content. Nested
-       message/rfc822 parts are inspected one level only: `iter_attachments`
-       walks the OUTER message's immediate children only, so an email
-       forwarded as an attachment is listed by name but never recursed into
-       for its own body/attachments.
+    3. Attachments (v1): NOT extracted. The text ends with their count, so an
+       agent knows content was elided; their names go to metadata as
+       ``{"attachments": {"count": N, "names": [...]}}``. A name is chosen by
+       the sender and can read like a statement, so in the text it could be
+       retrieved as something the email said (#191). The key is written even
+       for zero attachments, so re-ingesting replaces an older list. Nested
+       message/rfc822 parts are not opened: an email forwarded as an
+       attachment is listed by name but never recursed into for its own
+       body/attachments (see `_eml_attachments`).
 
     Raises nothing on its own for a missing body or missing headers -- an
     email with truly no headers, body, or attachments extracts to an empty
@@ -1787,7 +1846,7 @@ def _extract_eml_text(content: bytes, filename: str) -> str:
             body_text = raw_body
 
     attachments = (
-        [_eml_attachment_label(part) for part in msg.iter_attachments()]
+        [_eml_attachment_label(part) for part in _eml_attachments(msg, body_part)]
         if msg.is_multipart()
         else []
     )
@@ -1798,11 +1857,13 @@ def _extract_eml_text(content: bytes, filename: str) -> str:
     if body_text.strip():
         sections.append(body_text.strip())
     if attachments:
-        sections.append(
-            f"[{len(attachments)} attachment(s) not extracted: {', '.join(attachments)}]"
-        )
+        sections.append(f"[{len(attachments)} attachment(s) not extracted]")
 
-    return "\n\n".join(sections)
+    names = [_clean_attachment_name(name) for name in attachments[:_MAX_ATTACHMENT_NAMES]]
+    return ExtractedDocument(
+        text="\n\n".join(sections),
+        metadata={"attachments": {"count": len(attachments), "names": names}},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2606,8 +2667,8 @@ async def _run_blocking_with_heartbeat(func: Callable[..., Any], *args: Any) -> 
 
 
 async def _run_asr_with_heartbeat(
-    extractor: Callable[[bytes, str], str], content: bytes, filename: str
-) -> str:
+    extractor: Callable[[bytes, str], str | ExtractedDocument], content: bytes, filename: str
+) -> str | ExtractedDocument:
     """Run the ASR extractor on its thread and heartbeat until it finishes (#429).
 
     Heartbeats start before the ASR thread picks the file up, so a file

@@ -303,11 +303,14 @@ services:
       - "127.0.0.1:18002:8000"
       - "127.0.0.1:19090:9090"
     environment:
-      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}
+      # Set APP_DATABASE_URL to run as a least-privilege role (#335).
+      DATABASE_URL: ${APP_DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}}
       WEAVIATE_URL: http://weaviate:8080
       WEAVIATE_API_KEY: ${WEAVIATE_API_KEY:?WEAVIATE_API_KEY must be set}
       MQ_BACKEND: redis
       REDIS_URL: redis://valkey:6379
+      # `-` and not `:-`: an empty value turns the event off (#450).
+      MQ_WORKSPACE_PURGED_TOPIC: ${MQ_WORKSPACE_PURGED_TOPIC-core.workspace.purged.v1}
       STORAGE_BACKEND: s3
       STORAGE_BUCKET: ${AWS_S3_BUCKET:-inherent-documents}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-S3RVER}
@@ -333,6 +336,9 @@ services:
       EMBEDDING_MODEL_ID: ${EMBEDDING_MODEL_ID:-BAAI/bge-small-en-v1.5}
       MONGODB_URI: mongodb://mongodb:27017
       MONGODB_DB_NAME: main
+      # Days until stored chunks of never-indexed failed documents are deleted
+      # (#454). 0 = never. Deleting cannot be undone.
+      FAILED_CHUNK_RETENTION_DAYS: ${FAILED_CHUNK_RETENTION_DAYS:-0}
       LOG_LEVEL: INFO
       # Speech-to-text settings (#430). Read only by the -asr image
       # (INHERENT_ASR set); the default image ignores them and stores a
@@ -383,7 +389,8 @@ services:
       PORT: 8080
       MCP_PORT: 8001
       ENVIRONMENT: development
-      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}
+      # Set APP_DATABASE_URL to run as a least-privilege role (#335).
+      DATABASE_URL: ${APP_DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}}
       MONGODB_URI: mongodb://mongodb:27017
       MONGODB_DB_NAME: main
       WEAVIATE_URL: http://weaviate:8080

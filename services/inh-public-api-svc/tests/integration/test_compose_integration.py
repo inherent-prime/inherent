@@ -149,22 +149,24 @@ def _upload(client: httpx.Client, filename: str, content_type: str) -> str:
     return document_id
 
 
-def _search_query(client: httpx.Client, query: str) -> dict:
+def _search_query(client: httpx.Client, query: str, document_ids: list[str] | None = None) -> dict:
     resp = client.post(
         f"{API_URL}/v1/search",
         headers={**HEADERS, "Content-Type": "application/json"},
-        json={"query": query, "limit": 20},
+        json={"query": query, "limit": 20, "document_ids": document_ids},
     )
     assert resp.status_code == 200, f"search failed: {resp.status_code} {resp.text}"
     return resp.json()
 
 
-def _wait_until_searchable(client: httpx.Client, document_id: str, query: str) -> dict:
+def _wait_until_searchable(
+    client: httpx.Client, document_id: str, query: str, *, only_this_document: bool = False
+) -> dict:
     """Poll /v1/search until ``document_id`` appears in results; return last body."""
     deadline = time.monotonic() + TIMEOUT
     last_body: dict = {}
     while time.monotonic() < deadline:
-        last_body = _search_query(client, query)
+        last_body = _search_query(client, query, [document_id] if only_this_document else None)
         if document_id in {r["document_id"] for r in last_body["results"]}:
             return last_body
         time.sleep(3)
@@ -186,6 +188,9 @@ def test_multi_format_uploads_become_searchable(client: httpx.Client) -> None:
             client,
             document_id,
             query="Inherent knowledge base sample document content",
+            # The retrieval-eval corpus in the same workspace can fill the
+            # first 20 results of such a broad query.
+            only_this_document=True,
         )
 
 

@@ -113,7 +113,9 @@ from inh_contracts.events import CHUNKING_STRATEGIES
 from inh_contracts.file_types import (
     explicitly_unsupported_message_for_extension,
     explicitly_unsupported_message_for_mime,
+    get_narrower_spec,
     get_spec_for_extension,
+    junk_file_message,
     legacy_format_hint_for_mime,
     mcp_mime_types,
     mime_type_for_extension,
@@ -121,6 +123,7 @@ from inh_contracts.file_types import (
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool, ToolAnnotations
+from pydantic import ValidationError
 from sqlalchemy import text
 
 from src.api.v1.whoami import build_whoami
@@ -135,7 +138,7 @@ from src.mcp_server.audit import (
 )
 from src.middleware.request_context import current_correlation_id
 from src.models.api_key import APIKeyInfo
-from src.models.conversation import ConversationTurnIn
+from src.models.conversation import ConversationTurnBatchRequest, ConversationTurnIn
 from src.models.document import (
     DEFAULT_MAX_CHARS,
     MAX_CHUNK_CONTENT_CHARS,
@@ -145,6 +148,7 @@ from src.models.document import (
     windowed_document_context,
 )
 from src.models.evals import FeedbackRequest
+from src.models.search import SearchResult
 from src.services.auth import (
     describe_workspace_denial,
     get_authorized_workspace_ids,
@@ -159,11 +163,13 @@ from src.services.eval_capture import capture_enabled, capture_search_event, pur
 from src.services.eval_feedback import EventNotFoundError, submit_feedback
 from src.services.eval_scorecard import build_scorecard
 from src.services.lineage import build_lineage
+from src.services.quality_gate import evaluate as evaluate_quality
 from src.services.search import (
     SearchService,
     TagFilterError,
     build_search_request,
     get_search_service,
+    merge_page,
 )
 from src.services.verify import verify_claim
 from src.services.workspace_provisioning import (
@@ -333,6 +339,13 @@ _SEARCH_INPUT_SCHEMA = {
             "{field: [values]} (any-of). Requires the (single) searched workspace to be "
             "bound to a vertical pack; an unknown field name is rejected with a message "
             "naming the pack's actual fields.",
+        },
+        "user_tags": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional: only return memories and conversation turns that have at "
+            "least one of these tags (the `tags` given to remember or "
+            "append_conversation_turns). Matches whole tags, ignoring case.",
         },
         # include_context / context_window were advertised but never honored by
         # _run_search (a silent no-op). Use the dedicated get_document_context
@@ -622,10 +635,14 @@ async def _run_search(
     if error:
         return [], [], error, None
 
-    request = build_search_request(arguments)
+    try:
+        request = build_search_request(arguments)
+    except ValidationError as exc:
+        # Names the bad fields only, like append_conversation_turns.
+        return [], workspace_ids, f"Error: invalid search: {_validation_problems(exc)}", None
     search_service: SearchService = await get_search_service()
 
-    tagged: list[tuple[str, object]] = []
+    tagged: list[tuple[str, SearchResult]] = []
     event_id: str | None = None
     single_workspace = len(workspace_ids) == 1
     for workspace_id in workspace_ids:
@@ -665,8 +682,8 @@ async def _run_search(
             # this cannot turn into a search failure.
             await purge_expired_events(workspace_id)
 
-    tagged.sort(key=_search_rank_key)
-    return tagged[: request.limit], workspace_ids, None, event_id
+    page = merge_page(tagged, request.limit)
+    return page, workspace_ids, None, event_id
 
 
 def _coverage_note(workspace_ids: list[str]) -> str:
@@ -686,18 +703,6 @@ def _coverage_note(workspace_ids: list[str]) -> str:
     if not workspace_ids:
         return ""
     return f" across your {len(workspace_ids)} authorized workspaces ({', '.join(workspace_ids)})"
-
-
-def _search_rank_key(pair: tuple[str, object]) -> tuple[float, str, str]:
-    """Stable sort key for merged multi-workspace results (#28).
-
-    Sort by score descending, then by (chunk_id, document_id) so equal-scored
-    results at the top-k cutoff order deterministically across identical
-    requests — matching the REST path. Workspaces are iterated in a set's
-    (nondeterministic) order, so score alone is not stable.
-    """
-    result = pair[1]
-    return (-result.score, result.chunk_id, result.document_id)  # type: ignore[attr-defined]
 
 
 async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
@@ -732,12 +737,17 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
 
     query = arguments.get("query", "")
     note = _coverage_note(workspace_ids)
+    # Same verdict REST returns (#407), but no fallback retry runs here.
+    verdict = evaluate_quality(
+        [result for _, result in tagged], build_search_request(arguments)
+    ).model_dump()
     if not tagged:
         return _structured(
             f"No results found for: {query}{note}",
             {
                 "query": query,
                 "results": [],
+                "quality_verdict": verdict,
                 "workspaces_searched": workspace_ids,
                 "event_id": event_id,
             },
@@ -765,6 +775,7 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
                 # original file, distinct from source_uri above.
                 "source_url": result.source_url,
                 "content_hash": result.content_hash,
+                "user_tags": result.user_tags,
             }
         )
 
@@ -773,6 +784,7 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
         {
             "query": query,
             "results": structured_results,
+            "quality_verdict": verdict,
             "workspaces_searched": workspace_ids,
             "event_id": event_id,
         },
@@ -1102,6 +1114,7 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         storage_bucket=fields.get("storage_bucket"),
         storage_url=fields.get("storage_url"),
         chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
+        keep_metadata=True,
     )
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1592,13 +1605,26 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
     # outcome both issues forbid. Sourced from the SAME
     # inh_contracts.EXPLICITLY_UNSUPPORTED table REST's intake_document
     # reads, so the two surfaces cannot drift on which formats this covers.
+    # Junk names (#162) go first, as in intake_document, so both surfaces give
+    # the same reason whatever content_type was declared.
     rejection_message = (
-        declared_content_type and explicitly_unsupported_message_for_mime(declared_content_type)
-    ) or explicitly_unsupported_message_for_extension(filename)
+        junk_file_message(filename)
+        or (
+            declared_content_type and explicitly_unsupported_message_for_mime(declared_content_type)
+        )
+        or explicitly_unsupported_message_for_extension(filename)
+    )
     if rejection_message is not None:
         return [TextContent(type="text", text=f"Error: {rejection_message}")]
 
     content_type = declared_content_type or _default_upload_content_type(filename)
+    # A notebook declared as plain JSON is still a notebook (#123), and an email
+    # declared as plain text is still an email, which only REST accepts (#191).
+    # Same rule REST applies in resolve_upload_spec; applied here so the check
+    # below judges the real type.
+    narrower_spec = get_narrower_spec(content_type, filename)
+    if narrower_spec is not None:
+        content_type = narrower_spec.mime_types[0]
 
     if content_type not in SUPPORTED_TEXT_MIME_TYPES:
         message = (
@@ -1832,6 +1858,11 @@ def standalone_memory_conversation_id(text: str) -> str:
     return f"{_STANDALONE_MEMORY_PREFIX}{_sha256_hex(text)[:32]}"
 
 
+def _validation_problems(exc: ValidationError) -> str:
+    """Name the bad fields only; the message must not echo the caller's text."""
+    return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:5])
+
+
 async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
     """Handle remember: save a short memory into the caller's workspace (#308).
 
@@ -1850,7 +1881,8 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
     a retried call publishes the identical turn and the workflow drops it as
     a duplicate (``ConversationMemoryWorkflow.add_turn``). The flip side, by
     design: remembering the exact same text twice in one conversation stores
-    it once.
+    it once. ``tags`` are not part of the id: saving the text again with other
+    tags replaces the tags of the stored memory (#449).
 
     Workspace auth and role rules are the ones ``upload_document`` uses
     (``_resolve_single_workspace_for_upload``): an explicit ``workspace_id``
@@ -1871,15 +1903,21 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
     conversation_id = arguments.get("conversation_id") or standalone_memory_conversation_id(text)
     # Same (conversation, text) -> same turn_id -> a retry is a no-op downstream.
     turn_key = f"{conversation_id}\n{text}"
-    turn = ConversationTurnIn(
-        turn_id=f"remember-{_sha256_hex(turn_key)[:32]}",
-        # The memory is a statement made for the user, so it is stored as the
-        # user's turn; ConversationTurnIn allows only "user" / "assistant".
-        role="user",
-        text=text,
-        ts=datetime.now(timezone.utc).isoformat(),
-        client="mcp:remember",
-    )
+    try:
+        turn = ConversationTurnIn(
+            turn_id=f"remember-{_sha256_hex(turn_key)[:32]}",
+            # The memory is a statement made for the user, so it is stored as the
+            # user's turn; ConversationTurnIn allows only "user" / "assistant".
+            role="user",
+            text=text,
+            ts=datetime.now(timezone.utc).isoformat(),
+            client="mcp:remember",
+            tags=arguments.get("tags"),
+        )
+    except ValidationError as exc:
+        return [
+            TextContent(type="text", text=f"Error: memory not saved: {_validation_problems(exc)}")
+        ]
     try:
         accepted = await intake_turns(
             workspace_id=workspace_id,
@@ -1905,6 +1943,54 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
     )
 
 
+async def _handle_append_conversation_turns(
+    key_info: APIKeyInfo, arguments: dict
+) -> list[TextContent]:
+    """Handle append_conversation_turns: save real conversation turns (#436).
+
+    The MCP twin of ``POST /v1/conversations/{external_id}/turns``: same
+    request model and same ``intake_turns`` service. Workspace and role rules
+    are those of ``remember``.
+    """
+    conversation_id = arguments.get("conversation_id")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return [TextContent(type="text", text="Error: conversation_id is required")]
+    try:
+        batch = ConversationTurnBatchRequest(turns=arguments.get("turns"))  # type: ignore[arg-type]
+    except ValidationError as exc:
+        problems = _validation_problems(exc)
+        return [
+            TextContent(type="text", text=f"Error: turns must be a list of valid turns: {problems}")
+        ]
+
+    workspace_id, error = await _resolve_single_workspace_for_upload(
+        key_info, arguments.get("workspace_id")
+    )
+    if error:
+        return [TextContent(type="text", text=error)]
+    assert workspace_id is not None  # narrowed by the error check above
+
+    try:
+        accepted = await intake_turns(
+            workspace_id=workspace_id,
+            user_id=key_info.user_id,
+            external_id=conversation_id,
+            turns=batch.turns,
+        )
+    except (BadRequestError, ServiceUnavailableError) as exc:
+        return [TextContent(type="text", text=f"Error: turns not saved: {exc.detail}")]
+
+    return _structured(
+        f"Accepted {accepted.accepted} turn(s) for conversation '{conversation_id}' in "
+        f"workspace '{workspace_id}'. They become searchable after a short processing delay.",
+        {
+            "workspace_id": accepted.workspace_id,
+            "conversation_id": accepted.external_id,
+            "accepted": accepted.accepted,
+        },
+    )
+
+
 # =============================================================================
 # Tool registry — THE single place a tool exists (#100)
 # =============================================================================
@@ -1912,6 +1998,11 @@ async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextCo
 # permission enforcement, and dispatch all derive from this dict, so a tool can
 # never be advertised-but-unusable or callable-but-hidden. Defined after the
 # handlers so the entries can reference them directly.
+
+_TAGS_DESCRIPTION = (
+    "Optional: tags to find it by later, with user_tags in search_documents. At most 10, "
+    "each up to 64 characters; case is ignored. {what} again with other tags replaces them."
+)
 
 _TOOLS: dict[str, ToolDef] = {
     "whoami": ToolDef(
@@ -1932,6 +2023,8 @@ _TOOLS: dict[str, ToolDef] = {
         "keyword search. Omit workspace_id to search every workspace your key is authorized "
         "for (a workspace-scoped key: exactly its bound workspace). A single-workspace search "
         "returns an event_id in the structured result -- pass it to report_feedback afterwards. "
+        "Check quality_verdict before citing results: insufficient_evidence means they may not "
+        "answer the query. "
         "Requires 'search' permission.",
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
@@ -1943,7 +2036,9 @@ _TOOLS: dict[str, ToolDef] = {
         description="Memory primitive: retrieve evidence chunks for a query (canonical "
         "agent search). Same parameters and behaviour as search_documents; returns "
         "structured results with scores, provenance, and (for a single-workspace search) "
-        "an event_id for report_feedback. Requires 'search' permission.",
+        "an event_id for report_feedback. Check quality_verdict before citing results: "
+        "insufficient_evidence means they may not answer the query. "
+        "Requires 'search' permission.",
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_search,
@@ -2327,7 +2422,9 @@ _TOOLS: dict[str, ToolDef] = {
                     "would turn every filename-based derivation into the same fixed "
                     "value regardless of the real extension. A value YOU declare "
                     "explicitly is always honored as-is and never re-derived from "
-                    "the filename.",
+                    "the filename, except application/json for an .ipynb file, "
+                    "which is stored as a notebook, and text/plain for an .eml "
+                    "file, which is refused (email is REST-only).",
                 },
                 "workspace_id": {
                     "type": "string",
@@ -2410,6 +2507,11 @@ _TOOLS: dict[str, ToolDef] = {
                     "to (same id as POST /v1/conversations/{id}/turns). Omit for a "
                     "standalone memory.",
                 },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": _TAGS_DESCRIPTION.format(what="Saving the same text"),
+                },
                 "workspace_id": {
                     "type": "string",
                     "description": "Optional: target workspace. Required if your key "
@@ -2420,6 +2522,68 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_remember,
+        annotations=_WRITE_IDEMPOTENT,
+    ),
+    "append_conversation_turns": ToolDef(
+        description="Save turns of a conversation, with who said what, so it can be "
+        "searched in later sessions. Use remember instead for a single fact or note. "
+        "Reuse the same conversation_id for the whole conversation. Safe to retry: a "
+        "turn_id that was already saved is ignored, except for its tags, so give every "
+        "turn its own stable turn_id. Turns are searchable with search_documents after a short processing "
+        "delay. Requires 'write' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "conversation_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Your id for this conversation (same id as "
+                    "POST /v1/conversations/{id}/turns)",
+                },
+                "turns": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "The turns to add, oldest first",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "turn_id": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Unique within the conversation",
+                            },
+                            "role": {"type": "string", "enum": ["user", "assistant"]},
+                            "text": {"type": "string", "minLength": 1},
+                            "ts": {
+                                "type": "string",
+                                "description": "When the turn was produced (ISO 8601)",
+                            },
+                            "client": {
+                                "type": "string",
+                                "description": "Optional: name of the application",
+                            },
+                            "tags": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": _TAGS_DESCRIPTION.format(
+                                    what="Sending the same turn_id"
+                                ),
+                            },
+                        },
+                        "required": ["turn_id", "role", "text", "ts"],
+                    },
+                },
+                "workspace_id": {
+                    "type": "string",
+                    "description": "Optional: target workspace. Required if your key "
+                    "can write to more than one workspace.",
+                },
+            },
+            "required": ["api_key", "conversation_id", "turns"],
+        },
+        permission="write",
+        handler=_handle_append_conversation_turns,
         annotations=_WRITE_IDEMPOTENT,
     ),
 }

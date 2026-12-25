@@ -132,6 +132,7 @@ Allowed MIME types: `text/plain`, `text/markdown`, `text/csv`, `text/html`,
 (ODT), `application/yaml`/`text/yaml`, `application/toml`,
 `application/xml`/`text/xml`, source code (`text/x-python` and other
 language-specific aliases — see the extension allowlist below),
+`application/x-ipynb+json` (Jupyter notebook),
 `application/x-subrip` (SRT), `text/vtt` (WebVTT), `audio/mpeg` / `audio/mp3` (MP3),
 `audio/wav` / `audio/x-wav` (WAV), `audio/mp4` / `audio/x-m4a` (M4A) — see the full
 [supported file types](../reference/file-types.md) reference for extensions,
@@ -327,7 +328,7 @@ curl -s -X POST "$API_BASE/v1/documents" \
   "type": "https://api.inherent.sh/errors/bad-request",
   "title": "Bad Request",
   "status": 400,
-  "detail": "Unsupported file type 'application/octet-stream'. Allowed types: text/plain, text/markdown, text/csv, text/html, application/pdf, application/json, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.openxmlformats-officedocument.presentationml.presentation, image/png, image/jpeg, image/webp, image/tiff, image/bmp, message/rfc822, application/epub+zip, application/rtf, text/rtf, application/vnd.oasis.opendocument.text, application/yaml, text/yaml, application/toml, application/xml, text/xml, text/x-python, application/javascript, text/javascript, application/typescript, text/x-go, text/x-java-source, text/x-rustsrc, text/x-csrc, text/x-chdr, text/x-c++src, text/x-csharp, text/x-ruby, text/x-php, text/x-swift, text/x-kotlin, text/x-scala, application/x-sh, text/x-sh, application/sql, text/x-sql, text/x-r-source, text/x-lua, application/x-subrip, text/vtt, audio/mpeg, audio/mp3, audio/wav, audio/x-wav, audio/mp4, audio/x-m4a"
+  "detail": "Unsupported file type 'application/octet-stream'. Allowed types: text/plain, text/markdown, text/csv, text/html, application/pdf, application/json, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.openxmlformats-officedocument.presentationml.presentation, image/png, image/jpeg, image/webp, image/tiff, image/bmp, message/rfc822, application/epub+zip, application/rtf, text/rtf, application/vnd.oasis.opendocument.text, application/yaml, text/yaml, application/toml, application/xml, text/xml, text/x-python, application/javascript, text/javascript, application/typescript, text/x-go, text/x-java-source, text/x-rustsrc, text/x-csrc, text/x-chdr, text/x-c++src, text/x-csharp, text/x-ruby, text/x-php, text/x-swift, text/x-kotlin, text/x-scala, application/x-sh, text/x-sh, application/sql, text/x-sql, text/x-r-source, text/x-lua, application/x-subrip, text/vtt, audio/mpeg, audio/mp3, audio/wav, audio/x-wav, audio/mp4, audio/x-m4a, application/x-ipynb+json"
 }
 ```
 
@@ -945,7 +946,7 @@ curl -s -X POST "$API_BASE/v1/conversations/session-42/turns" \
   -H "Content-Type: application/json" \
   -d '{
     "turns": [
-      {"turn_id": "t1", "role": "user", "text": "What'"'"'s our refund policy?", "ts": "2026-08-31T10:00:00Z", "client": "agent-cli"},
+      {"turn_id": "t1", "role": "user", "text": "What'"'"'s our refund policy?", "ts": "2026-08-31T10:00:00Z", "client": "agent-cli", "tags": ["refunds"]},
       {"turn_id": "t2", "role": "assistant", "text": "Refunds are processed within 5 business days.", "ts": "2026-08-31T10:00:03Z"}
     ]
   }' | jq .
@@ -964,7 +965,11 @@ curl -s -X POST "$API_BASE/v1/conversations/session-42/turns" \
 
 Processing happens asynchronously — turns buffer server-side and flush in size-or-idle batches, so
 `GET` immediately after `POST` may not yet reflect the latest turns. A duplicate `turn_id` (a retry
-of this same request) is a no-op — safe to resend.
+of this same request) is a no-op — safe to resend. After you delete the conversation, sending the
+same `turn_id` stores the turn again.
+
+`tags` are optional. Search with `"user_tags": ["refunds"]` to get only turns with that tag; the
+rules are in [Turn tags](../reference/rest-api.md#turn-tags).
 
 ### Get conversation stats
 
@@ -1013,7 +1018,12 @@ endpoints live on the ingestion service (write/admin plane) and use `$INGEST_KEY
 **Status lifecycle:** `pending` (recorded, never retried) → `retrying` (a retry was triggered,
 `POST .../retry`) → `resolved` (a workflow run for this document completed successfully and the
 document is processed again) or `pending` again (the retry attempt itself failed to even start —
-see below) or `abandoned` (an operator gave up on it via `POST .../abandon`). `resolved` is set
+see below) or `abandoned` (an operator gave up on it via `POST .../abandon`). Two more states
+close a job that is no longer an open failure (#370): `superseded` (a newer job for the same
+document holds the current failure; it keeps the `retry_count`) and `expired` (the document was
+deleted). A job is only `expired` if the document is known to have existed when the job was
+recorded; jobs from older versions carry no such proof and stay `pending`. The worker closes such jobs every 60 seconds; list them with `status=superseded` or
+`status=expired`. `resolved` is set
 automatically — there is no endpoint for it. It is written best-effort by the document-ingestion
 workflow's success path, keyed on the job's `document_id`: a successful ingestion resolves every
 one of that document's rows in either unresolved status — `retrying` (#249) **and** `pending`
@@ -1055,7 +1065,7 @@ curl -s "$INGEST_BASE/dead-letter?workspace_id=$WORKSPACE_ID&status=pending&limi
       "workspace_id": "ws_local_001",
       "user_id": "user_local_001",
       "workflow_run_id": "ingest-3fa85f64-5717-4562-b3fc-2c963f66afa6",
-      "original_message": { "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "workspace_id": "ws_local_001" },
+      "original_message": { "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "workspace_id": "ws_local_001", "_document_existed": true },
       "error_message": "Embedding service timeout",
       "error_type": "TimeoutError",
       "retry_count": 0,
@@ -1107,9 +1117,57 @@ Returns **409** if the job is not in a retriable status — which now includes a
 auto-resolved because the document was repaired another way (#287), so a stale payload cannot be
 replayed over a healthy document. Returns **404** if missing or not owned by `workspace_id`,
 **500** if the re-trigger fails (and resets the job's status back to `pending` so
-it can be retried again). On success the job's status becomes `retrying`; it transitions on its
+it can be retried again). A job that cannot be replayed also returns **409**: a failed
+conversation flush, a message that is not a valid upload event, or a document known to be deleted. On success the job's status becomes `retrying`; it transitions on its
 own to `resolved` once the re-triggered workflow run completes successfully — see the status
 lifecycle note above.
+
+### Retry all pending jobs of a workspace
+
+Retries a workspace's `pending` jobs, newest first, with the same rules as the single retry. Each
+call examines at most `limit` jobs (1–200, default 50). To continue, pass the returned
+`next_before_id` as `before_id`; `null` means there is nothing left. A job that fails again gets a
+new, higher id, so this loop always ends.
+
+```bash
+curl -s -X POST "$INGEST_BASE/dead-letter/retry?workspace_id=$WORKSPACE_ID&limit=50" \
+  -H "X-API-Key: $INGEST_KEY" \
+  | jq .
+```
+
+**Expected response:**
+
+```json
+{
+  "workspace_id": "ws_local_001",
+  "examined": 2,
+  "retried": 1,
+  "skipped": 1,
+  "failed": 0,
+  "next_before_id": null,
+  "results": [
+    {
+      "job_id": 12,
+      "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+      "outcome": "retried",
+      "reason": null,
+      "workflow_id": "ingest-3fa85f64-5717-4562-b3fc-2c963f66afa6"
+    },
+    {
+      "job_id": 9,
+      "document_id": "conv_1f2e3d",
+      "outcome": "skipped",
+      "reason": "conversation flush: it has no source document to re-ingest",
+      "workflow_id": null
+    }
+  ]
+}
+```
+
+`retried` means the workflow was started, not that it finished. `skipped` starts nothing.
+`failed` means the workflow could not be started; the job stays retriable. One failing job never
+stops the others. Skipped conversation flushes and invalid messages stay `pending` until you
+abandon them.
 
 ### Abandon a job
 
@@ -1262,6 +1320,7 @@ depend on it.
 | `sample.txt` | `text/plain` | `docs/examples/sample-documents/sample.txt` |
 | `sample.md` | `text/markdown` | `docs/examples/sample-documents/sample.md` |
 | `sample.json` | `application/json` | `docs/examples/sample-documents/sample.json` |
+| `sample.ipynb` | `application/x-ipynb+json` | `docs/examples/sample-documents/sample.ipynb` |
 | `sample.csv` | `text/csv` | `docs/examples/sample-documents/sample.csv` |
 | `sample.html` | `text/html` | `docs/examples/sample-documents/sample.html` |
 | `sample.pdf` | `application/pdf` | `docs/examples/sample-documents/sample.pdf` |
@@ -1292,6 +1351,21 @@ The pre-existing `sample.pdf` / `sample.docx` / `sample.xlsx` above are
 deliberately left untouched by that lane: `services/inh-ingestion-svc/tests/test_extraction_by_type.py`
 pins their exact sheet names, merged-cell markers and header row, and they feed
 the extraction/chunking quality eval corpus.
+
+### Retrieval-eval fixtures
+
+These exist for the retrieval-eval corpus
+(`services/inh-public-api-svc/tests/evals/corpus/qrels.jsonl`), which names rows
+and sentences in them. Don't edit one without updating its judgments. All
+people, vendors and figures are invented.
+
+| File | Shape |
+|---|---|
+| `travel-expenses.csv` | 90 expense rows, about 10 chunks |
+| `lab-instruments.xlsx` | Two sheets: 70 calibration rows, 12 spend rows |
+| `cold-store-thread.eml` | Reply thread longer than one chunk |
+| `catering-order.eml` | One short message that shares a sender with the thread |
+| `warehouse-move.pptx` | Seven slides, five with speaker notes |
 
 ### Generate sample PDF (requires `enscript` + `ps2pdf`)
 

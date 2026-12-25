@@ -4,14 +4,21 @@ Reads chunks from staging (instead of receiving them via gRPC).
 Uses shared connection pools from shared_services.
 """
 
+import asyncio
 import time
 
 import structlog
+from inh_contracts.conversation import USER_TAGS_AT_KEY
 from inh_contracts.events import CONTRACT_VERSION
 from temporalio import activity
 
 from src.models.document import DocumentChunk, DocumentUploadMessage
-from src.services.database import StoreProcessedDocumentInfo
+from src.services.database import (
+    DatabaseService,
+    StoreProcessedDocumentInfo,
+    WorkspacePurgedError,
+)
+from src.services.weaviate import WeaviateService
 from src.temporal.models import StoreDocumentInput, StoreDocumentOutput
 
 logger = structlog.get_logger(__name__)
@@ -79,6 +86,11 @@ def _risk_metadata(chunk_dict: dict) -> dict | None:
         metadata["role"] = chunk_dict.get("role")
         metadata["turn_ts"] = chunk_dict.get("turn_ts")
         metadata["client"] = chunk_dict.get("client")
+        # An empty list is kept: its time stops an older message from bringing
+        # removed tags back (#449).
+        if chunk_dict.get("user_tags") is not None:
+            metadata["user_tags"] = chunk_dict["user_tags"]
+            metadata[USER_TAGS_AT_KEY] = chunk_dict.get(USER_TAGS_AT_KEY, 0)
 
     return metadata or None
 
@@ -288,6 +300,42 @@ async def store_in_postgresql(input: StoreDocumentInput) -> StoreDocumentOutput:
         raise
 
 
+# Waits between the tries of `_refuse_if_purged`; shorter than the heartbeat timeout.
+_PURGE_CLEANUP_BACKOFF_SECONDS = (1, 3, 9)
+
+
+async def _refuse_if_purged(
+    db_service: DatabaseService, weaviate_service: WeaviateService, workspace_id: str
+) -> None:
+    """Raise WorkspacePurgedError for a purged workspace, once its collection is gone (#450).
+
+    This write, or an earlier attempt of it, may have recreated the collection
+    after the purge deleted it. A failed delete is raised as it is, so Temporal
+    retries it. It is also retried here, because a purge closes the workflow,
+    and Temporal does not retry the activities of a closed workflow.
+    """
+
+    async def check() -> None:
+        if await db_service.get_workspace_purge_status(workspace_id) is None:
+            return
+        await weaviate_service.delete_workspace_collection(workspace_id)
+        raise WorkspacePurgedError(workspace_id)
+
+    for delay in _PURGE_CLEANUP_BACKOFF_SECONDS:
+        try:
+            return await check()
+        except WorkspacePurgedError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "Purge check or cleanup failed, trying again",
+                workspace_id=workspace_id,
+                error=str(e),
+            )
+            await asyncio.sleep(delay)
+    await check()
+
+
 @activity.defn
 async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
     """Store document chunks in Weaviate for semantic search.
@@ -371,6 +419,7 @@ async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
         # but this is a real, not hypothetical, TOCTOU window -- not "one
         # round trip" the way the Postgres-side fence is.
         db_service = get_db_service()
+        await _refuse_if_purged(db_service, weaviate_service, input.workspace_id)
         if not await db_service.is_active_run(input.document_id, input.workflow_run_id):
             duration_ms = int((time.monotonic() - start) * 1000)
             logger.warning(
@@ -418,9 +467,9 @@ async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
         # Idempotent reindex: delete any existing chunks for this document
         # before writing the new ones. Without this, re-processing that
         # produces fewer chunks leaves stale higher-index chunks orphaned
-        # (deterministic UUIDs only overwrite matching indexes). Use the
-        # graceful variant so a Weaviate hiccup during delete doesn't
-        # hard-fail the activity; we log and proceed to the write.
+        # (deterministic UUIDs only overwrite matching indexes). A failed
+        # delete raises so Temporal retries: writing anyway would report
+        # success while the leftover old chunks stay searchable (#223).
         #
         # append (#306): SKIP the delete entirely -- a previous flush's
         # objects must survive this one (same "extend, don't fork" reasoning
@@ -428,33 +477,37 @@ async def store_in_weaviate(input: StoreDocumentInput) -> StoreDocumentOutput:
         # already assigned this flush's chunk_index values continuing from
         # the document's current chunk_count, so there is no index collision
         # to worry about even without the delete.
-        if not input.append:
-            deleted_ok, deleted_count = await weaviate_service.delete_document_chunks_graceful(
-                workspace_id=input.workspace_id,
-                document_id=input.document_id,
-                user_id=input.user_id,
-            )
-            if not deleted_ok:
-                logger.warning(
-                    "Could not delete existing Weaviate chunks before reindex (non-fatal)",
-                    document_id=input.document_id,
+        try:
+            if not input.append:
+                # Refuse a collection written by another (or an unknown) embedding
+                # model before the delete. The write checks this too, but by then
+                # the old vectors are gone, and ensure_tenant_ready only logs it.
+                # Inside the try, because it creates a missing collection.
+                await weaviate_service.ensure_workspace_collection(input.workspace_id)
+                await weaviate_service.delete_document_chunks_with_tenant(
                     workspace_id=input.workspace_id,
+                    document_id=input.document_id,
                     user_id=input.user_id,
                 )
 
-        await weaviate_service.store_chunks_with_tenant(
-            chunks=chunks,
-            document_id=input.document_id,
-            workspace_id=input.workspace_id,
-            user_id=input.user_id,
-            original_filename=input.original_filename,
-            content_type=input.content_type,
-            # Provenance (#41): record where the source bytes live.
-            source_uri=input.storage_path,
-            # Source link (inherent#391): the connector's link back to the
-            # original file, distinct from source_uri above.
-            source_url=input.source_url,
-        )
+            await weaviate_service.store_chunks_with_tenant(
+                chunks=chunks,
+                document_id=input.document_id,
+                workspace_id=input.workspace_id,
+                user_id=input.user_id,
+                original_filename=input.original_filename,
+                content_type=input.content_type,
+                # Provenance (#41): record where the source bytes live.
+                source_uri=input.storage_path,
+                # Source link (inherent#391): the connector's link back to the
+                # original file, distinct from source_uri above.
+                source_url=input.source_url,
+            )
+        finally:
+            # Embedding takes a while, and Weaviate cannot join the PostgreSQL
+            # transaction. If a purge started meanwhile it may already have
+            # deleted the collection, and this write recreated it (#450).
+            await _refuse_if_purged(db_service, weaviate_service, input.workspace_id)
 
         duration_ms = int((time.monotonic() - start) * 1000)
 

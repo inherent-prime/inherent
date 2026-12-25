@@ -234,6 +234,7 @@ async def test_worker_manager_starts_asr_worker():
     manager = TemporalWorkerManager(settings)
     with (
         patch("src.temporal.shared_services.initialize", new=MagicMock()),
+        patch("src.temporal.shared_services.get_weaviate_service", new=MagicMock()),
         patch("src.temporal.shared_services.shutdown", new=MagicMock()),
         patch("src.temporal.worker._cleanup_stale_staging", new=AsyncMock()),
         patch("src.temporal.worker.create_temporal_client", new=AsyncMock()),
@@ -252,8 +253,8 @@ async def test_worker_manager_starts_asr_worker():
     assert len(asr_calls) == 1
     assert asr_calls[0].kwargs["activities"] == [extract_text]
     assert asr_calls[0].kwargs["max_concurrent_activities"] == 1
-    # All three workers (ingestion, ASR, audit) are entered and drained.
-    assert instance.__aenter__.await_count == 3
+    # All four workers (ingestion, ASR, OCR, audit) are entered and drained.
+    assert instance.__aenter__.await_count == 4
 
 
 async def test_audio_storage_read_heartbeats_and_does_not_block_loop(

@@ -27,8 +27,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.config.settings import Settings
+from src.services.redaction_patterns import RedactionDetectorError
 from src.temporal.activities.conversation_chunk import chunk_conversation
-from src.temporal.activities.redact import redact_turns
+from src.temporal.activities.redact import redact_tags, redact_turns
+from src.temporal.activities.store import _risk_metadata
 from src.temporal.models import (
     ChunkConversationInput,
     ConversationTurnMeta,
@@ -55,7 +57,8 @@ def _settings(**overrides) -> Settings:
 
 def _mock_db(chunk_count: int = 0):
     db = MagicMock()
-    db.get_document_chunk_count = AsyncMock(return_value=chunk_count)
+    db.get_next_chunk_index = AsyncMock(return_value=chunk_count)
+    db.get_stored_turns = AsyncMock(return_value=(0, set()))
     db.record_redaction_failure = AsyncMock(return_value=1)
     return db
 
@@ -388,3 +391,63 @@ class TestChunkConversationTurnAwareChunking:
             )
         )
         assert out.chunk_count == 0
+
+
+class TestUserTags:
+    """#449: tags take the same path as the text."""
+
+    async def test_only_tags_that_pass_redaction_are_staged_on_every_chunk(self, monkeypatch):
+        settings = _settings(max_chunk_size=60, chunk_overlap=0)
+        monkeypatch.setattr("src.config.settings.get_settings", lambda: settings)
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        output = await redact_turns(
+            RedactTurnsInput(
+                turns=[
+                    RedactTurnInput(
+                        turn_id="long",
+                        text="The review moved to Friday. " * 10,
+                        user_tags=["Q3 Plan", secret, "q3 plan"],
+                    ),
+                    RedactTurnInput(turn_id="plain", text="No tags here."),
+                    RedactTurnInput(turn_id="removed", text="Tags removed.", user_tags=[]),
+                ],
+                workflow_run_id="run",
+                workspace_id="ws",
+                document_id="doc",
+            )
+        )
+        assert [t.user_tags for t in output.redacted_turns] == [["q3 plan"], None, []]
+
+        staging = _mock_staging()
+        monkeypatch.setattr("src.temporal.shared_services.get_db_service", _mock_db)
+        monkeypatch.setattr("src.temporal.shared_services.get_staging_service", lambda: staging)
+        await chunk_conversation(
+            ChunkConversationInput(
+                workflow_run_id="run",
+                document_id="doc",
+                workspace_id="ws",
+                redacted_turns=output.redacted_turns,
+                turn_meta=[
+                    ConversationTurnMeta(turn_id=t, ts="2026-12-24T00:00:00Z", user_tags_at=5)
+                    for t in ("long", "plain", "removed")
+                ],
+            )
+        )
+        metadata = [_risk_metadata(c) for c in staging.write_chunks.call_args[0][1]]
+        tags = {
+            turn: [m.get("user_tags") for m in metadata if m["turn_id"] == turn]
+            for turn in ("long", "plain", "removed")
+        }
+        assert len(tags["long"]) > 1
+        assert all(t == ["q3 plan"] for t in tags["long"])
+        # An empty list is stored with its time, so an old message can't undo it.
+        assert tags["plain"] == [None] and tags["removed"] == [[]]
+        times = {m["turn_id"]: m.get("user_tags_at") for m in metadata}
+        assert times == {"long": 5, "plain": None, "removed": 5}
+
+    def test_tag_that_cannot_be_checked_is_dropped(self, monkeypatch):
+        def broken(text, extra):
+            raise RedactionDetectorError("test", ValueError())
+
+        monkeypatch.setattr("src.temporal.activities.redact.redact_text", broken)
+        assert redact_tags(["billing"], []) == []

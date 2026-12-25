@@ -78,3 +78,47 @@
 {"query_id": "q52", "query": "walkthrough transcript covering ingestion indexing and retrieval", "document_id": "sample.vtt", "chunk_index": 0, "relevance": 3, "category": "multi_doc_crowding"}
 {"query_id": "q53", "query": "was any chunk overlap used in the earlier superseded release", "document_id": "release-notes-v1.txt", "chunk_index": 0, "relevance": 3, "category": "stale_version"}
 {"query_id": "q53", "query": "was any chunk overlap used in the earlier superseded release", "document_id": "release-notes-v2.txt", "chunk_index": 0, "relevance": 2, "category": "stale_version"}
+{"query_id": "q54", "query": "who paid for the ferry crossing to Bergen", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "Jonah Okafor,Field Engineering,Bergen,Ferry"}
+{"query_id": "q55", "query": "why was the hotel expense in Turin rejected", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "over the nightly cap"}
+{"query_id": "q56", "query": "how much did the Ghent Sensor Days conference ticket cost", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "Ghent Sensor Days,640.00"}
+{"query_id": "q57", "query": "which expense claim is still waiting for an original receipt", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "EXP-2084"}
+{"query_id": "q58", "query": "what is the status of expense EXP-2057", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "142.37,reimbursed"}
+{"query_id": "q59", "query": "list taxi trips claimed by the sales department", "document_id": "travel-expenses.csv", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": ["Sales,Lisbon,Taxi", "Sales,Porto,Taxi", "Sales,Gdansk,Taxi", "Sales,Ghent,Taxi", "Sales,Aarhus,Taxi"]}
+{"query_id": "q60", "query": "what was the Q3 2026 lab spend for the Rotterdam site", "document_id": "lab-instruments.xlsx", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "52866"}
+{"query_id": "q61", "query": "which instrument failed calibration and needs a retest", "document_id": "lab-instruments.xlsx", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "INS-548 | Spectrophotometer | Lab C | 2026-04-11 | on hold | E. Novak | 4.7 | fail - lamp replaced, retest required"}
+{"query_id": "q62", "query": "when is instrument INS-523 next due", "document_id": "lab-instruments.xlsx", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "INS-523 | Autoclave | Sterile prep | 2026-02-20 | 2026-05-21"}
+{"query_id": "q63", "query": "why does the autoclave have a shorter calibration interval", "document_id": "lab-instruments.xlsx", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "steam load"}
+{"query_id": "q64", "query": "how much does the Gdansk lab spend on service contracts", "document_id": "lab-instruments.xlsx", "chunk_index": 0, "relevance": 3, "category": "tabular", "answer": "9300"}
+{"query_id": "q65", "query": "who sent the thread about the cold store 3 temperature alarm", "document_id": "cold-store-thread.eml", "chunk_index": 0, "relevance": 3, "category": "email", "answer": "From: Mira Solberg"}
+{"query_id": "q66", "query": "what caused the freezer to warm up overnight", "document_id": "cold-store-thread.eml", "chunk_index": 0, "relevance": 3, "category": "email", "answer": "defrost relay"}
+{"query_id": "q67", "query": "which sample racks may have been damaged when the cold store got warm", "document_id": "cold-store-thread.eml", "chunk_index": 0, "relevance": 3, "category": "email", "answer": "racks 7 and 8"}
+{"query_id": "q68", "query": "why did the temperature alarm reach us forty minutes late", "document_id": "cold-store-thread.eml", "chunk_index": 0, "relevance": 3, "category": "email", "answer": "only looks at air temperature"}
+{"query_id": "q69", "query": "how many vegetarian guests are coming to the customer open day", "document_id": "catering-order.eml", "chunk_index": 0, "relevance": 3, "category": "email", "answer": "14 are vegetarian"}
+{"query_id": "q70", "query": "which entrance should the caterer deliver to", "document_id": "catering-order.eml", "chunk_index": 0, "relevance": 3, "category": "email", "answer": "west entrance"}
+{"query_id": "q71", "query": "when does the Kade Street lease end", "document_id": "warehouse-move.pptx", "chunk_index": 0, "relevance": 3, "category": "slides", "answer": "30 September 2026"}
+{"query_id": "q72", "query": "which carrier won the transport tender for the warehouse move", "document_id": "warehouse-move.pptx", "chunk_index": 0, "relevance": 3, "category": "slides", "answer": "InterNord Haulage"}
+{"query_id": "q73", "query": "how many loading docks does the new warehouse have", "document_id": "warehouse-move.pptx", "chunk_index": 0, "relevance": 3, "category": "slides", "answer": "Five loading docks"}
+{"query_id": "q74", "query": "what happens if the fire inspection is late", "document_id": "warehouse-move.pptx", "chunk_index": 0, "relevance": 3, "category": "slides", "answer": "Late fire inspection would block occupancy"}
+{"query_id": "q75", "query": "what decisions does the steering group have to make", "document_id": "warehouse-move.pptx", "chunk_index": 0, "relevance": 3, "category": "slides", "answer": "Decisions needed today"}
+{"query_id": "q76", "query": "chocolate souffle recipe", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q77", "query": "who won the 1966 world cup final", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q78", "query": "how do I prune an apple tree in winter", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q79", "query": "best beaches to visit in Thailand", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q80", "query": "what are the symptoms of iron deficiency", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q81", "query": "how many moons does Jupiter have", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q82", "query": "plot summary of Romeo and Juliet", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q83", "query": "how to knit a scarf for beginners", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q84", "query": "what is the capital of Mongolia", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q85", "query": "how do I change the oil in a motorcycle", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q86", "query": "mortgage interest rates for first time buyers", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q87", "query": "guitar chords for a beginner blues song", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q88", "query": "how do vaccines train the immune system", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q89", "query": "why did the Roman empire fall", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q90", "query": "what breed of dog is good for a small apartment", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q91", "query": "how to remove a red wine stain from a carpet", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention", "off_topic": true}
+{"query_id": "q92", "query": "how much did the helicopter charter to Oslo cost", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention"}
+{"query_id": "q93", "query": "what is the parental leave policy for the sales department", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention"}
+{"query_id": "q94", "query": "which laser cutter is due for calibration", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention"}
+{"query_id": "q95", "query": "what is the emergency evacuation plan for cold store 3", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention"}
+{"query_id": "q96", "query": "how many parking spaces does the new warehouse have", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention"}
+{"query_id": "q97", "query": "what is the hourly wage of the temporary forklift drivers", "document_id": "sample.txt", "chunk_index": 0, "relevance": 0, "category": "abstention"}

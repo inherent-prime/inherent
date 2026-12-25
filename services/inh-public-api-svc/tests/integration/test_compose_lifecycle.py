@@ -114,11 +114,14 @@ def client() -> Iterator[httpx.Client]:
         yield c
 
 
-def _search(client: httpx.Client, query: str) -> dict:
+def _search(client: httpx.Client, query: str, *, document_id: str | None = None) -> dict:
+    payload: dict[str, str | int | list[str]] = {"query": query, "limit": 20}
+    if document_id is not None:
+        payload["document_ids"] = [document_id]
     resp = client.post(
         f"{API_URL}/v1/search",
         headers={**HEADERS, "Content-Type": "application/json"},
-        json={"query": query, "limit": 20},
+        json=payload,
     )
     assert resp.status_code == 200, f"search failed: {resp.status_code} {resp.text}"
     return resp.json()
@@ -154,13 +157,19 @@ def _upload_bytes(client: httpx.Client, content: bytes, filename: str, content_t
 
 
 def _await_searchable(
-    client: httpx.Client, document_id: str, query: str, label: str, *, min_chunks: int = 1
+    client: httpx.Client,
+    document_id: str,
+    query: str,
+    label: str,
+    *,
+    min_chunks: int = 1,
+    scope_to_document: bool = False,
 ) -> dict:
     """Wait for distinct chunks of this document to appear in search."""
     deadline = time.monotonic() + TIMEOUT
     last: dict = {}
     while time.monotonic() < deadline:
-        last = _search(client, query)
+        last = _search(client, query, document_id=document_id if scope_to_document else None)
         hits = {r["chunk_id"] for r in last["results"] if r["document_id"] == document_id}
         if len(hits) >= min_chunks:
             return last
@@ -230,8 +239,11 @@ def test_upload_delete_gone_from_search_and_404(
     )
 
     # Positive control: it has to be findable before "it is gone" means anything.
+    # Scope the probe so search diversification cannot fill the page with other documents.
     _await_status(client, document_id, "processed", "delete probe")
-    before = _await_searchable(client, document_id, query, "delete probe", min_chunks=min_chunks)
+    before = _await_searchable(
+        client, document_id, query, "delete probe", min_chunks=min_chunks, scope_to_document=True
+    )
     assert any(
         sentinel in (r.get("content") or "") for r in before["results"]
     ), f"probe indexed but its sentinel is absent from the retrieved content: {before}"
@@ -247,13 +259,12 @@ def test_upload_delete_gone_from_search_and_404(
         f"(the document row survived its own deletion): {resp.text}"
     )
 
-    # Vector store: polled, because eviction is only as synchronous as
-    # Weaviate's own indexing. Exceeding TIMEOUT here is a real finding
-    # (deleted content still being served), not a flaky test.
+    # Keep the same document filter. It matches the ID on indexed chunks, so
+    # any surviving chunk is still eligible even after the metadata row is gone.
     deadline = time.monotonic() + TIMEOUT
     last: dict = {}
     while time.monotonic() < deadline:
-        last = _search(client, query)
+        last = _search(client, query, document_id=document_id)
         hits = [
             r
             for r in last["results"]

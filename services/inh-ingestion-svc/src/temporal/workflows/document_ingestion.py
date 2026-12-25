@@ -28,7 +28,11 @@ with workflow.unsafe.imports_passed_through():
     from src.temporal.activities.chunk import chunk_text
     from src.temporal.activities.cleanup import cleanup_staging
     from src.temporal.activities.completion import publish_completion
-    from src.temporal.activities.dead_letter import record_dead_letter, resolve_dead_letter_jobs
+    from src.temporal.activities.dead_letter import (
+        check_dead_letter_replay,
+        record_dead_letter,
+        resolve_dead_letter_jobs,
+    )
     from src.temporal.activities.extract import extract_text
     from src.temporal.activities.fetch import fetch_document
     from src.temporal.activities.status import create_pending_document, set_document_status
@@ -37,6 +41,7 @@ with workflow.unsafe.imports_passed_through():
     from src.temporal.activities.tenant import ensure_tenant_ready, update_workspace_stats
     from src.temporal.document_failure import DOCUMENT_INGESTION_FAILED_TYPE
     from src.temporal.models import (
+        PUBLISH_COMPLETION_MAX_ATTEMPTS,
         ChunkTextInput,
         CleanupStagingInput,
         CreatePendingDocumentInput,
@@ -53,7 +58,7 @@ with workflow.unsafe.imports_passed_through():
         UpdateStatsInput,
         WorkflowResult,
     )
-    from src.temporal.task_queues import asr_task_queue
+    from src.temporal.task_queues import asr_task_queue, ocr_task_queue
     from src.temporal.weaviate_store_budget import (
         weaviate_store_heartbeat_timeout,
         weaviate_store_timeout,
@@ -84,6 +89,15 @@ def _is_audio_content_type(content_type: str, filename: str = "") -> bool:
     return spec is not None and spec.extractor == "audio_asr"
 
 
+def _is_ocr_image(content_type: str, filename: str = "") -> bool:
+    """True for uploads that extract_text sends to image OCR (#446).
+
+    Uses the same lookup as extract_text, so routing and extraction agree.
+    """
+    spec = get_spec_for_upload(content_type, filename)
+    return spec is not None and spec.extractor == "image_ocr"
+
+
 def _extract_timeout_for_content_type(content_type: str, filename: str = "") -> timedelta:
     """Activity start_to_close timeout for extract_text (#128).
 
@@ -111,6 +125,11 @@ FETCH_RETRY_POLICY = RetryPolicy(
 # extract_text on the ASR task queue. Runs started before this change replay
 # without it and keep their original activity options (deterministic replay).
 _ASR_TASK_QUEUE_PATCH_ID = "asr-task-queue-429"
+
+# #370: a dead-letter replay checks its job before it touches the document.
+_REPLAY_CHECK_PATCH_ID = "dead-letter-replay-check-370"
+# #446: same, for image extract_text on the OCR task queue.
+_OCR_TASK_QUEUE_PATCH_ID = "ocr-task-queue-446"
 
 # #429: extract_text heartbeats every ~15s while audio is queued or
 # transcribing; a worker that dies mid-transcription is noticed after this
@@ -236,6 +255,10 @@ class DocumentIngestionWorkflow:
             # the producer trace id (#411), or it silently changes behaviour.
             "chunking_strategy": input.chunking_strategy,
             "correlation_id": input.correlation_id,
+            # Same for the uploader and the source link: without them a retried
+            # document lost both (#370).
+            "uploaded_by": input.uploaded_by,
+            "source_url": input.source_url,
         }
 
     async def _record_dead_letter_best_effort(
@@ -369,7 +392,7 @@ class DocumentIngestionWorkflow:
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(
-                    maximum_attempts=3,
+                    maximum_attempts=PUBLISH_COMPLETION_MAX_ATTEMPTS,
                     initial_interval=timedelta(seconds=1),
                     maximum_interval=timedelta(seconds=10),
                     backoff_coefficient=2.0,
@@ -401,6 +424,27 @@ class DocumentIngestionWorkflow:
         # raise so Temporal close status is Failed (not Completed with a
         # success=False payload that monitoring never looks at).
         terminal_failure: ApplicationError | None = None
+
+        # Must come before the claim below, which overwrites who owned the
+        # document. Deliberately outside the try: an outdated replay changes
+        # nothing, and a new dead-letter row here would make the old payload look
+        # current. If the check itself cannot run, the workflow fails and the job
+        # stays 'retrying', so it can be retried again.
+        if input.dead_letter_job_id is not None and workflow.patched(_REPLAY_CHECK_PATCH_ID):
+            stop_reason = await workflow.execute_activity(
+                check_dead_letter_replay,
+                input.dead_letter_job_id,
+                start_to_close_timeout=timedelta(seconds=15),
+                schedule_to_close_timeout=timedelta(minutes=10),
+                retry_policy=RetryPolicy(maximum_interval=timedelta(seconds=30)),
+            )
+            if stop_reason:
+                workflow.logger.info(f"Dead-letter replay stopped: {stop_reason}")
+                return WorkflowResult(
+                    document_id=input.document_id,
+                    success=False,
+                    error=f"Replay stopped: {stop_reason}",
+                )
 
         try:
             # Create a minimal 'processing' row up front so the document is
@@ -515,9 +559,9 @@ class DocumentIngestionWorkflow:
             self._current_step = "extracting_text"
 
             # #429: audio goes to the dedicated ASR task queue (see
-            # src/temporal/task_queues.py) with a heartbeat_timeout. Only
-            # audio consults the patch marker, so non-audio histories are
-            # unchanged.
+            # src/temporal/task_queues.py) with a heartbeat_timeout. #446:
+            # images go to the OCR one. Each patch marker is consulted only
+            # for its own file type, so other histories are unchanged.
             # None = Temporal's default (the workflow's own task queue, no
             # heartbeat timeout), i.e. exactly the pre-#429 options.
             extract_task_queue: str | None = None
@@ -527,6 +571,10 @@ class DocumentIngestionWorkflow:
             ) and workflow.patched(_ASR_TASK_QUEUE_PATCH_ID):
                 extract_task_queue = asr_task_queue(workflow.info().task_queue)
                 extract_heartbeat_timeout = _AUDIO_EXTRACT_HEARTBEAT_TIMEOUT
+            elif _is_ocr_image(input.content_type, input.original_filename) and workflow.patched(
+                _OCR_TASK_QUEUE_PATCH_ID
+            ):
+                extract_task_queue = ocr_task_queue(workflow.info().task_queue)
 
             extract_output = await workflow.execute_activity(
                 extract_text,
@@ -639,6 +687,8 @@ class DocumentIngestionWorkflow:
                 # Source link (inherent#391): carried through to the store
                 # activities unchanged.
                 source_url=input.source_url,
+                # None for a run whose extract_text result predates this field.
+                metadata=extract_output.metadata,
             )
 
             # Execute PostgreSQL and Weaviate storage in parallel

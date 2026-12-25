@@ -1935,6 +1935,46 @@
               ]
             },
             {
+              "name": "Retry All Dead-letter Jobs",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [],
+                "url": {
+                  "raw": "{{ingest_base}}/dead-letter/retry?workspace_id={{workspace_id}}&limit=50",
+                  "host": [
+                    "{{ingest_base}}"
+                  ],
+                  "path": [
+                    "dead-letter",
+                    "retry"
+                  ],
+                  "query": [
+                    {
+                      "key": "workspace_id",
+                      "value": "{{workspace_id}}"
+                    },
+                    {
+                      "key": "limit",
+                      "value": "50"
+                    }
+                  ]
+                },
+                "description": "Retry a workspace's `pending` dead-letter jobs, newest first (#370). Returns one result per job. To continue, pass `next_before_id` from the response as `before_id`; null means done."
+              },
+              "response": []
+            },
+            {
               "name": "Abandon Dead-letter Job",
               "event": [
                 {

@@ -665,12 +665,16 @@ class TestDeadLetterRetrySupersedePolicy:
             mock_db.get_dead_letter_job = AsyncMock(
                 return_value={
                     "id": 1,
+                    "document_id": "doc_001",
                     "status": "pending",
+                    "retry_count": 0,
                     "workspace_id": "ws_001",
                     "original_message": _DEAD_LETTER_ORIGINAL_MESSAGE,
                 }
             )
-            mock_db.increment_dead_letter_retry = AsyncMock()
+            mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
+            mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
+            mock_db.get_dead_letter_replay_blocker = AsyncMock(return_value=None)
             mock_db.update_dead_letter_status = AsyncMock()
             mock_get_db.return_value = mock_db
 
@@ -714,12 +718,16 @@ class TestDeadLetterRetrySupersedePolicy:
                 mock_db.get_dead_letter_job = AsyncMock(
                     return_value={
                         "id": 1,
+                        "document_id": "doc_001",
                         "status": "pending",
+                        "retry_count": 0,
                         "workspace_id": "ws_001",
                         "original_message": _DEAD_LETTER_ORIGINAL_MESSAGE,
                     }
                 )
-                mock_db.increment_dead_letter_retry = AsyncMock()
+                mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
+                mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
+                mock_db.get_dead_letter_replay_blocker = AsyncMock(return_value=None)
                 mock_db.update_dead_letter_status = AsyncMock()
                 mock_get_db.return_value = mock_db
 
@@ -729,7 +737,9 @@ class TestDeadLetterRetrySupersedePolicy:
                 )
 
             assert resp.status_code == 500
-            mock_db.update_dead_letter_status.assert_awaited_once_with(1, "pending")
+            mock_db.update_dead_letter_status.assert_awaited_once_with(
+                1, "pending", expected_status="retrying"
+            )
 
             # The actual Temporal call must NOT have asked to supersede.
             from temporalio.common import WorkflowIDConflictPolicy
@@ -815,6 +825,23 @@ class TestAdminPurgeWorkspace:
         assert resp.json()["status"] == "purging"
         assert resp.json()["residue"] is None
 
+    @pytest.mark.parametrize("status", ["FAILED", "TERMINATED", "TIMED_OUT", "CANCELED"])
+    def test_get_status_of_a_purge_that_stopped(self, client: TestClient, status: str):
+        """It must not look like it is still running (#450)."""
+        from temporalio.client import WorkflowExecutionStatus
+
+        client._mock_handle.describe = AsyncMock(
+            return_value=MagicMock(status=WorkflowExecutionStatus[status])
+        )
+
+        resp = client.get(
+            "/admin/workspaces/ws_001/purge/purge-ws_001",
+            headers={"X-API-Key": VALID_API_KEY},
+        )
+
+        assert resp.json()["status"] == "failed"
+        assert resp.json()["verified"] is None
+
     def test_get_status_completed_returns_report(self, client: TestClient):
         from temporalio.client import WorkflowExecutionStatus
 
@@ -832,6 +859,7 @@ class TestAdminPurgeWorkspace:
                 revoked_api_keys=1,
                 cancelled_ingestion_workflows=0,
                 audit_logs_purged=True,
+                uploaded_files_bucket="uploads",
             )
         )
 
@@ -852,6 +880,9 @@ class TestAdminPurgeWorkspace:
         assert body["status"] == "completed"
         assert body["verified"] is True
         assert body["residue"] == {"processed_documents": 0}
+        assert body["checked_stores"] == ["processed_documents"]
+        assert body["uploaded_files_bucket"] == "uploads"
+        assert "uploaded_files" in body["not_checked"]  # a result from before #464
         # Receipt surfaced verbatim -- content-free by construction (see
         # DatabaseService.record_purge_receipt), never document text.
         assert body["receipt"]["operator"] == "op@example.com"

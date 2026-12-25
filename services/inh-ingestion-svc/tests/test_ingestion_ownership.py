@@ -366,11 +366,24 @@ _OWNED_DOC = {
 }
 _OWNED_JOB = {
     "id": 1,
+    "retry_count": 0,
     "workspace_id": "ws_owner",
     "user_id": "user_owner",
     "document_id": "doc1",
     "status": "pending",
-    "original_message": {"document_id": "doc1"},
+    "original_message": {
+        "event_type": "document.uploaded",
+        "document_id": "doc1",
+        "workspace_id": "ws_owner",
+        "user_id": "user_owner",
+        "filename": "a.txt",
+        "original_filename": "a.txt",
+        "content_type": "text/plain",
+        "size_bytes": 1,
+        "storage_backend": "local",
+        "storage_path": "ws_owner/a.txt",
+        "timestamp": "2026-01-01T00:00:00Z",
+    },
 }
 
 
@@ -510,7 +523,9 @@ class TestDeadLetterJobOwnership:
         fake_trigger.trigger_workflow_async = AsyncMock(return_value="ingest-doc1")
         mock_db = MagicMock()
         mock_db.get_dead_letter_job = AsyncMock(return_value=dict(_OWNED_JOB))
-        mock_db.increment_dead_letter_retry = AsyncMock()
+        mock_db.increment_dead_letter_retry = AsyncMock(return_value=True)
+        mock_db.reconcile_dead_letter_jobs = AsyncMock(return_value={})
+        mock_db.get_dead_letter_replay_blocker = AsyncMock(return_value=None)
         with patch("src.temporal.shared_services.get_db_service", return_value=mock_db):
             # app.state.trigger is set at startup; swap it directly on the
             # running app instance so this test asserts purely on the

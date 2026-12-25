@@ -1,5 +1,6 @@
 """Tests for Weaviate service."""
 
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -26,6 +27,7 @@ class TestWeaviateService:
         settings = MagicMock(spec=Settings)
         settings.weaviate_url = "http://localhost:8080"
         settings.weaviate_api_key = None
+        settings.weaviate_grpc_port = 50051
         return settings
 
     @pytest.fixture
@@ -103,9 +105,12 @@ class TestWeaviateService:
         weaviate_service.client.collections.get.return_value = mock_collection
         mock_collection.with_tenant.return_value = mock_tenant_collection
 
-        mock_result = MagicMock()
-        mock_result.successful = 5
-        mock_tenant_collection.data.delete_many.return_value = mock_result
+        mock_tenant_collection.query.fetch_objects.return_value.objects = [
+            MagicMock(uuid=uuid.uuid4(), properties={"document_id": document_id}) for i in range(5)
+        ]
+        mock_tenant_collection.data.delete_many.return_value = MagicMock(
+            matches=5, successful=5, failed=0
+        )
 
         count = await weaviate_service.delete_document_chunks_with_tenant(
             document_id, workspace_id, user_id
@@ -158,7 +163,7 @@ class TestWeaviateService:
 
         mock_obj = MagicMock()
         mock_obj.uuid = "uuid1"
-        mock_obj.properties = {"chunk_index": 0}
+        mock_obj.properties = {"document_id": document_id, "chunk_index": 0}
 
         mock_results = MagicMock()
         mock_results.objects = [mock_obj]
@@ -220,8 +225,33 @@ class TestWeaviateService:
         """Test failure when deleting collection."""
         weaviate_service.client.collections.exists.side_effect = Exception("Failed")
 
-        result = await weaviate_service.delete_workspace_collection("ws1")
-        assert result is False
+        # Raises: False means "no such collection" to the workspace purge (#450).
+        with pytest.raises(Exception, match="Failed"):
+            await weaviate_service.delete_workspace_collection("ws1")
+
+    def test_residue_count_is_zero_only_for_a_missing_collection(self, weaviate_service):
+        """#450: the purge treats 0 as proof that nothing is left."""
+        collections = weaviate_service.client.collections
+        collections.exists.return_value = False
+        assert weaviate_service.workspace_collection_object_count("ws1") == 0
+
+        collections.exists.return_value = True
+        collection = collections.get.return_value
+        collection.tenants.get.return_value = {}
+        assert weaviate_service.workspace_collection_object_count("ws1") == 1
+
+        collection.tenants.get.return_value = {
+            "a": MagicMock(activity_status=TenantActivityStatus.ACTIVE),
+            "b": MagicMock(activity_status=TenantActivityStatus.INACTIVE),
+        }
+        collection.with_tenant.return_value.aggregate.over_all.return_value.total_count = 5
+        assert weaviate_service.workspace_collection_object_count("ws1") == 6
+        collection.with_tenant.assert_called_once_with("a")
+
+    def test_residue_count_raises_when_weaviate_cannot_answer(self, weaviate_service):
+        weaviate_service.client.collections.exists.side_effect = ConnectionError("down")
+        with pytest.raises(ConnectionError):
+            weaviate_service.workspace_collection_object_count("ws1")
 
     @pytest.mark.asyncio
     async def test_deactivate_user_tenant_failure(self, weaviate_service):

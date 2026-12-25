@@ -282,6 +282,11 @@ class ConversationTurnMessage(BaseModel):
     client: str | None = Field(
         None, description="Caller-supplied client/application label, e.g. 'agent-cli'"
     )
+    user_tags: list[str] | None = Field(
+        None,
+        description="Raw (pre-redaction) tags of the turn (#449). None = not given; an empty "
+        "list removes the tags of a turn that is already stored.",
+    )
     timestamp: str = Field(..., description="ISO 8601 timestamp of the publish event")
     contract_version: str = Field(
         CONTRACT_VERSION,
@@ -350,6 +355,42 @@ class DocumentDeletedMessage(BaseModel):
                 "workspace_id": "507f1f77bcf86cd799439012",
                 "external_id": None,
                 "deleted_at": "2026-12-19T10:30:00Z",
+            }
+        }
+    )
+
+
+class WorkspacePurgedMessage(BaseModel):
+    """Schema for a full workspace purge, published to core.workspace.purged.v1 (#450).
+
+    Ingestion publishes this after an operator's purge emptied PostgreSQL,
+    Weaviate, the uploaded files in S3 and (unless retained) the audit logs for
+    the workspace. No ``document.deleted`` is sent for the purged documents, so
+    a consumer that mirrors documents, usage or conversations must drop
+    EVERYTHING it holds for ``workspace_id``.
+
+    Delivery is best-effort: the purge does not fail when publishing does. A
+    retry or a rerun of the purge can deliver the event more than once, so
+    treat it as idempotent.
+    """
+
+    event_type: Literal["workspace.purged"] = Field(..., description="Event type identifier")
+    workspace_id: str = Field(..., description="Workspace whose data was purged")
+    purged_at: str = Field(..., description="ISO 8601 timestamp the purge finished at")
+    contract_version: str = Field(
+        CONTRACT_VERSION,
+        description="Semantic version of the purge-event contract. Defaults so "
+        "messages produced without it still validate.",
+    )
+    # An operator purge has no request trace today; see CorrelationId above.
+    correlation_id: CorrelationId = None
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "event_type": "workspace.purged",
+                "workspace_id": "507f1f77bcf86cd799439012",
+                "purged_at": "2026-12-19T10:30:00Z",
             }
         }
     )

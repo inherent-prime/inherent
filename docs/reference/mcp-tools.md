@@ -321,7 +321,7 @@ naming the two settings, never a fabricated identity.
   exactly its one workspace — a `workspace_id` naming any other workspace
   is rejected, even one the key's owner also owns. A user-scoped key
   (`workspace_id` unset on the key) may use any workspace its owner owns.
-- **All 20 tools** are advertised and callable, including the 4 excluded
+- **All 22 tools** are advertised and callable, including the 4 excluded
   from HTTP (below) — unaffected by the HTTP transport's existence.
 
 ## Surface difference: HTTP vs stdio
@@ -359,7 +359,7 @@ name list maintained separately):
 
 ## Tools
 
-The full, stdio-side catalogue (all 21 tools). The **HTTP** column marks
+The full, stdio-side catalogue (all 22 tools). The **HTTP** column marks
 whether a tool is also on the Streamable HTTP surface (see
 [Surface difference](#surface-difference-http-vs-stdio) above). On
 stdio every tool requires `api_key` (string) as a schema argument; on HTTP
@@ -375,7 +375,7 @@ Clients use them to decide which calls need a confirmation. All tools set
 | Kind | Hints | Tools |
 | --- | --- | --- |
 | Read-only | `readOnlyHint: true` | `search_documents`, `search_memory`, `get_citations`, `list_documents`, `get_document`, `list_chunks`, `get_document_context`, `explain_lineage`, `verify_claim`, `get_retrieval_health`, `list_workspaces`, `whoami`, vertical-pack profile tools |
-| Write, idempotent | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` | `remember`, `report_feedback` |
+| Write, idempotent | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` | `remember`, `append_conversation_turns`, `report_feedback` |
 | Write, additive | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false` | `create_chunk`, `create_workspace` |
 | Destructive | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` | `delete_document`, `delete_chunk`, `edit_chunk`, `upload_document` (filename dedup replaces content) |
 | Destructive, not idempotent | `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` | `refresh_stale_source` (replaces chunks, discarding manual edits) |
@@ -388,7 +388,7 @@ new tool cannot ship without them.
 
 | Tool | HTTP | Parameters | Purpose | REST twin |
 | --- | --- | --- | --- | --- |
-| `search_documents` | ✅ | `query` (required); `workspace_id`, `limit` (10), `min_score` (0.0), `document_ids[]`, `search_mode` (`semantic`/`hybrid`/`keyword`), `alpha` (0.7) | Search chunks; with no `workspace_id`, fans out across every workspace the key is authorized for (its one bound workspace if scoped, otherwise every workspace its owner owns). A single-workspace call also mints an eval capture event and returns its id as `event_id` (#241) — pass it to `report_feedback` | `POST /v1/search` |
+| `search_documents` | ✅ | `query` (required); `workspace_id`, `limit` (10), `min_score` (0.0), `document_ids[]`, `user_tags[]` (only memories and turns with one of these [tags](rest-api.md#turn-tags)), `search_mode` (`semantic`/`hybrid`/`keyword`), `alpha` (0.7) | Search chunks; with no `workspace_id`, fans out across every workspace the key is authorized for (its one bound workspace if scoped, otherwise every workspace its owner owns). A single-workspace call also mints an eval capture event and returns its id as `event_id` (#241) — pass it to `report_feedback` | `POST /v1/search` |
 | `search_memory` | ❌ | same as `search_documents` | Memory-primitive alias — identical behavior, including `event_id` capture | `POST /v1/search` |
 | `get_citations` | ❌ | same as `search_documents` | Search returning claim-level citation objects (spans, score, provenance, freshness). Retrieves through the same shared path as `search_documents`, but does NOT mint an eval capture event — capture is opt-in at that call site (#241 review), and get_citations has never returned an `event_id` an agent could give feedback against | `POST /v1/search` |
 | `report_feedback` | ❌ | `event_id`, `verdict` (`answered`/`partial`/`not_relevant`) required; `useful_chunk_ids[]`, `note` | Record a verdict on a captured search event (the `event_id` from `search_documents` / `search_memory`, or from `POST /v1/search`); builds the workspace eval set | `POST /v1/evals/feedback` |
@@ -412,7 +412,8 @@ new tool cannot ship without them.
 | Tool | HTTP | Parameters | Purpose | REST twin |
 | --- | --- | --- | --- | --- |
 | `upload_document` | ✅ | `filename`, `content` (required); `content_type` (optional — omit it: derived from `filename`'s extension, see below), `workspace_id`, `chunking_strategy` (optional: `tokens` / `sentences` / `paragraphs`, same as REST) | **Text-only** ingestion sharing REST's validate/dedup/store/enqueue pipeline. Binary formats (PDF/DOCX/PNG) and JSON are REST-only — use `POST /v1/documents`. If the key owns several workspaces, `workspace_id` is required | `POST /v1/documents` |
-| `remember` | ✅ | `text` (required); `conversation_id`, `workspace_id` | Save a short memory (fact, decision, note). Publishes it as one turn through the conversation ingestion path (same service as REST), so it is redacted, chunked and stored like any conversation and is searchable after the workflow's idle flush. `conversation_id` appends to that conversation; omitted, the memory gets its own conversation `memory-<sha256(text)[:32]>`. Idempotent: `turn_id` hashes (conversation, text), so a retry is dropped as a duplicate. Workspace and role rules match `upload_document` (a viewer is refused; with several writable workspaces, `workspace_id` is required). Returns `workspace_id`, `conversation_id`, `turn_id`, `accepted`. No `tags` yet | `POST /v1/conversations/{id}/turns` |
+| `remember` | ✅ | `text` (required); `conversation_id`, `workspace_id`, `tags[]` | Save a short memory (fact, decision, note). Publishes it as one turn through the conversation ingestion path (same service as REST), so it is redacted, chunked and stored like any conversation and is searchable after the workflow's idle flush. `conversation_id` appends to that conversation; omitted, the memory gets its own conversation `memory-<sha256(text)[:32]>`. Idempotent: `turn_id` hashes (conversation, text), so a retry is dropped as a duplicate; after its conversation is deleted, the same text is saved again. Workspace and role rules match `upload_document` (a viewer is refused; with several writable workspaces, `workspace_id` is required). Returns `workspace_id`, `conversation_id`, `turn_id`, `accepted`. `tags`: up to 10, found with `user_tags` in search; saving the same text in the same conversation with other tags replaces them (see [Turn tags](rest-api.md#turn-tags)) | `POST /v1/conversations/{id}/turns` |
+| `append_conversation_turns` | ✅ | `conversation_id`, `turns[]` (required; each `turn_id`, `role` = `user`/`assistant`, `text`, `ts`, optional `client` and [`tags[]`](rest-api.md#turn-tags)); `workspace_id` | Save real conversation turns with their roles. Same service and turn shape as REST. Over HTTP it also has the same quota checks as REST: `calls_per_*` and `writes_per_day` apply, `max_documents` does not. Over stdio no tool is checked against quotas. A `turn_id` already saved in the conversation is ignored, except that its `tags` replace the saved ones, so a retry is safe. One invalid turn rejects the whole call. Workspace and role rules match `remember`. Searchable after the workflow's idle flush. Returns `workspace_id`, `conversation_id`, `accepted` | `POST /v1/conversations/{id}/turns` |
 | `create_workspace` | ✅ | `name` (required); `description` | Create a workspace owned by the signed-in user. **OAuth only** (needs the user's Clerk id, the token `sub`) and `kb:write`; workspace-scoped keys and plain API keys are refused. Delegates to the host app (`POST $INTG_SVC_URL/internal/workspaces`, `X-Service-Secret`) because ownership and plan limits live there. Returns `workspace_id`, `name`, `description`, `role: "owner"`. Host plan-limit/entitlement messages pass through; an unknown user, invalid input, or host outage return a plain error (outage: "try again later"). Unset `INTG_SVC_URL`/`ENGINE_SERVICE_SECRET` = "not available on this deployment" | None (host-app feature) |
 | `create_chunk` | ✅ | `document_id`, `content` (required) | Append a chunk at `max(chunk_index)+1`; PG then Weaviate (compensated on vector failure) | `POST /v1/chunks/{document_id}` |
 | `edit_chunk` | ✅ | `document_id`, `chunk_index`, `content` (required) | Edit by stable `chunk_index`; re-embeds. Vector failure restores prior PG content | `PATCH /v1/chunks/{document_id}/index/{chunk_index}` |
@@ -438,7 +439,9 @@ own MIME type, not a fixed first entry (#197: a `.go` upload with
 `content_type` omitted resolves to `text/x-go`, not `text/x-python`).
 
 If you DO declare `content_type` explicitly, it is always honored exactly as
-given and never re-derived from the filename — so an explicit
+given and never re-derived from the filename — except `application/json` for an
+`.ipynb` file, stored as a notebook (#123), and `text/plain` for an `.eml` file,
+refused because email is REST-only (#191) — so an explicit
 `content_type` that disagrees with the extension (e.g. declaring
 `text/markdown` for a `.go` file) is accepted as declared, not silently
 corrected. This is why the tool schema carries no `default` for
@@ -487,6 +490,12 @@ reintroduced through the schema). Omit the field; do not pass
   Pass a non-null `event_id` to `report_feedback` to close the loop; see
   [ADR 0003](../adr/0003-traffic-mined-retrieval-evals.md) for the flywheel
   this feeds.
+- `search_documents`, `search_memory` and the vertical-pack search tools return
+  `quality_verdict` (#407), the same object as REST. When its `reason_code` is
+  `no_relevant_results`, nothing returned is about the query: treat it as "not
+  found" instead of citing the results. See
+  [Search ranking](search-ranking.md#when-nothing-is-relevant-407). MCP never runs
+  REST's fallback retry.
 - **Capture is opt-in at the shared retrieval call site, not implicit for
   every caller of it (#241 review).** `search_documents` / `search_memory`
   request capture explicitly; `get_citations` shares the identical retrieval
@@ -499,8 +508,8 @@ reintroduced through the schema). Omit the field; do not pass
   single bounded fallback retry before capturing (`quality_verdict` populated,
   and the captured results/latency are the fallback's when one ran, see
   `docs/developer/search-sequence.md`); MCP's `search_documents` /
-  `search_memory` call `SearchService.search` directly, with no quality gate
-  on that path at all. The two transports therefore capture different
+  `search_memory` capture before they compute the verdict they return, and
+  never run a fallback. The two transports therefore capture different
   *inputs* for the same query even though they write through the identical
   `capture_search_event` helper and record field list. Segmenting eval
   analytics by `quality_verdict` must account for this — every `mcp` row will

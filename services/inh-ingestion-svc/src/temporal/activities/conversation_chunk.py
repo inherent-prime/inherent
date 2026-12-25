@@ -33,7 +33,7 @@ exactly one chunk; a turn long enough to exceed the max-chunk-size budget is
 split into several chunks *within* that turn (using the same size-based,
 word-boundary-respecting splitter `chunk_text` uses for oversized text), but
 every one of those sub-chunks still carries that SAME turn's turn_index/
-role/ts/client -- it is never merged with a neighboring turn's text.
+role/ts/client/tags -- it is never merged with a neighboring turn's text.
 
 Every chunk records `turn_index` (the turn's position in the ORIGINAL
 buffered flush, 0-based), `role`, `ts`, and `client` in `ChunkData.metadata`
@@ -45,7 +45,7 @@ already established, extended rather than forked).
 Chunk indexing (append mode)
 -------------------------------
 `chunk_index` is GLOBAL and CONTINUES from this conversation document's
-current `chunk_count` (read once, up front, before any chunk is produced) --
+highest stored `chunk_index` (read once, up front, before any chunk is produced) --
 never restarts at 0 -- so `store_processed_document`/`store_chunks_with_tenant`
 called with `append=True` can insert this flush's chunks without colliding
 with (or needing to independently recompute an offset against) chunks a
@@ -61,6 +61,7 @@ includes the first activity's freshly-committed rows).
 from __future__ import annotations
 
 import structlog
+from inh_contracts.conversation import USER_TAGS_AT_KEY
 from temporalio import activity
 
 from src.temporal.lineage import track_event
@@ -114,7 +115,15 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
     # this must happen here and not inside store_in_postgresql/
     # store_in_weaviate. 0 for a brand-new conversation (no row yet).
     db = get_db_service()
-    start_index = await db.get_document_chunk_count(input.document_id)
+    start_index = await db.get_next_chunk_index(input.document_id)
+
+    # A retried turn can reach a later workflow run, which has no memory of the
+    # turns before it. Leave out what is stored so it isn't stored twice (#444).
+    stored_turn_count, already_stored = await db.get_stored_turns(
+        document_id=input.document_id,
+        workspace_id=input.workspace_id or "",
+        turn_ids=[t.turn_id for t in input.redacted_turns],
+    )
 
     # Single pass: for each turn (in order), split its text into one or more
     # word-boundary-respecting pieces (usually exactly one -- see
@@ -127,7 +136,13 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
     # content_risk/chunking_strategy, extended here rather than forked).
     chunks_dicts: list[dict] = []
     chunk_index = start_index
+    new_turn_ids: set[str] = set()
     for turn in input.redacted_turns:
+        # The second check covers a duplicate inside one very large batch: the
+        # workflow only remembers the latest `_SEEN_TURN_IDS_BOUND` ids.
+        if turn.turn_id in already_stored or turn.turn_id in new_turn_ids:
+            continue
+        new_turn_ids.add(turn.turn_id)
         # `turn.original_index` is this turn's position in the ORIGINAL
         # pre-drop batch (redact.py stamps it) -- NOT its position in this
         # (possibly filtered) `redacted_turns` list. Re-deriving it from
@@ -157,6 +172,9 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
                     "role": turn.role,
                     "turn_ts": ts,
                     "client": client,
+                    # Every piece of a split turn gets the turn's tags (#449).
+                    "user_tags": turn.user_tags,
+                    USER_TAGS_AT_KEY: meta.user_tags_at if meta is not None else 0,
                 }
             )
             chunk_index += 1
@@ -165,6 +183,7 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
         "chunk_conversation: batch chunked",
         document_id=input.document_id,
         turns_in=len(input.redacted_turns),
+        turns_already_stored=len(already_stored),
         chunk_count=len(chunks_dicts),
         start_index=start_index,
     )
@@ -172,7 +191,11 @@ async def _chunk_conversation_inner(input: ChunkConversationInput) -> ChunkConve
     staging = get_staging_service()
     staging.write_chunks(input.workflow_run_id, chunks_dicts)
 
-    return ChunkConversationOutput(chunk_count=len(chunks_dicts))
+    return ChunkConversationOutput(
+        chunk_count=len(chunks_dicts),
+        already_stored_turn_ids=sorted(already_stored),
+        turn_count=stored_turn_count + len(new_turn_ids),
+    )
 
 
 def _split_turn_text(text: str, max_size: int, overlap: int) -> list[tuple[str, int, int]]:

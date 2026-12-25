@@ -77,10 +77,19 @@ def golden_corpus() -> dict:
           match), and ``multi_doc_crowding`` (2+ genuinely relevant documents
           where one has many more chunks than the other, so a naive
           score-sorted top-k can crowd the shorter document out entirely --
-          the scenario per-document diversification, #146, exists to fix).
+          the scenario per-document diversification, #146, exists to fix),
+          and ``tabular`` / ``email`` / ``slides`` (multi-chunk CSV+XLSX, EML
+          and PPTX fixtures, so a chunking change for those formats moves a
+          metric, #199).
           Permission/tenancy boundaries are deliberately NOT a category here
           -- that's owned by the ``security`` marker suite (auth/tenancy
           isolation), not the ranking-quality corpus.
+        - ``answer``: ``{query_id: [text, ...]}`` for queries that name the text
+          a returned chunk must contain to really answer them. Any one of the
+          texts is enough (``qrels.jsonl`` may give a single string).
+        - ``off_topic``: ids of the ``abstention`` queries about something the
+          corpus does not cover at all (as opposed to a covered subject whose
+          specific fact is missing).
         - ``sample_dir``: path to the shared sample-document fixtures.
     """
     judgments = _load_qrels()
@@ -89,11 +98,18 @@ def golden_corpus() -> dict:
     relevance: dict[str, dict[str, int]] = {}
     relevant: dict[str, set[str]] = {}
     category: dict[str, str] = {}
+    answer: dict[str, list[str]] = {}
+    off_topic: set[str] = set()
 
     for j in judgments:
         qid = j["query_id"]
         queries.setdefault(qid, j["query"])
         category.setdefault(qid, j.get("category", "general"))
+        if "answer" in j:
+            texts = j["answer"]
+            answer[qid] = [texts] if isinstance(texts, str) else texts
+        if j.get("off_topic"):
+            off_topic.add(qid)
         rel = int(j["relevance"])
         relevance.setdefault(qid, {})[j["document_id"]] = rel
         if rel > 0:
@@ -105,5 +121,7 @@ def golden_corpus() -> dict:
         "relevance": relevance,
         "relevant": relevant,
         "category": category,
+        "answer": answer,
+        "off_topic": off_topic,
         "sample_dir": SAMPLE_DIR,
     }

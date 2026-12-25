@@ -18,6 +18,7 @@ from inh_contracts.file_types import (
     ExtensionMismatchError,
     check_extension_consistency,
     explicitly_unsupported_message_for_mime,
+    junk_file_message,
     legacy_format_hint_for_mime,
     mime_type_for_extension,
     resolve_upload_spec,
@@ -67,6 +68,8 @@ async def intake_document(
     independent signals describe an upload (declared content type, filename,
     actual bytes), and any pairwise disagreement among them is now caught:
 
+    0. Refuse files an OS or Office creates on its own (``.DS_Store``,
+       ``Thumbs.db``, ``~$report.docx``, ...) by name (#162).
     1. Validate ``content_type`` against ``ALLOWED_MIME_TYPES`` (derived from
        the FILE_TYPE_REGISTRY single source of truth, see constants.py). A
        DELIBERATELY-unsupported format with a real replacement (legacy .doc,
@@ -108,12 +111,18 @@ async def intake_document(
        raising (the file IS stored, so this is not a request failure).
 
     Raises:
-        BadRequestError: unsupported content type, a filename extension that
+        BadRequestError: a junk file name (#162), unsupported content type, a filename extension that
             contradicts the declared type, empty content, content over the
             size limit, or bytes whose magic signature contradicts the
             declared content type (#117).
         ServiceUnavailableError: S3 upload or pending-row persistence failed.
     """
+    # --- 0. Refuse OS junk files (#162) --------------------------------------
+    junk_message = junk_file_message(filename)
+    if junk_message is not None:
+        logger.info("Rejected junk file upload", workspace_id=workspace_id, filename=filename)
+        raise BadRequestError(detail=junk_message)
+
     # --- 1. Validate content type -------------------------------------------
     # Checked BEFORE the generic registry lookup below (#124/#126): a format
     # that is deliberately unsupported but has a real replacement (legacy

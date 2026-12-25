@@ -11,10 +11,12 @@ Supports dual-namespace operation:
 import asyncio
 import contextlib
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from temporalio.client import Client
+from temporalio.client import Client, WorkflowExecutionStatus
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import Worker
 
 from src.config.settings import Settings
@@ -22,17 +24,22 @@ from src.temporal.activities import (
     cancel_inflight_ingestion,
     chunk_conversation,
     chunk_text,
+    claim_conversation_run,
     cleanup_staging,
+    count_uploaded_files,
     create_pending_document,
     ensure_tenant_ready,
     extract_text,
     fetch_document,
+    find_stored_turns,
     mark_workspace_purged,
     mark_workspace_purging,
     publish_completion,
+    publish_workspace_purged,
     purge_audit_logs,
     purge_postgres_documents,
     purge_postgres_side_tables,
+    purge_uploaded_files,
     purge_weaviate_collection,
     record_chunk_edit_weaviate_failure,
     record_dead_letter,
@@ -46,6 +53,7 @@ from src.temporal.activities import (
     tag_chunks,
     update_chunk_postgresql,
     update_chunk_weaviate,
+    update_turn_tags,
     update_workspace_stats,
     verify_purge,
 )
@@ -54,7 +62,12 @@ from src.temporal.activities.audit_activities import (
     validate_audit_event,
     write_audit_log_to_mongo,
 )
-from src.temporal.task_queues import ASR_WORKER_MAX_CONCURRENT_ACTIVITIES, asr_task_queue
+from src.temporal.activities.dead_letter import check_dead_letter_replay
+from src.temporal.task_queues import (
+    ASR_WORKER_MAX_CONCURRENT_ACTIVITIES,
+    asr_task_queue,
+    ocr_task_queue,
+)
 from src.temporal.workflows import (
     ChunkEditWorkflow,
     ConversationMemoryWorkflow,
@@ -66,48 +79,54 @@ from src.temporal.workflows.audit_log import WriteAuditLogWorkflow
 logger = structlog.get_logger(__name__)
 
 
-# Process-level claim: the ASR activity runs on a single-thread executor, so a
-# second ASR poller in the same process would make its transcription wait
-# inside its own StartToClose timeout (#429). Worker mode with
-# INGESTION_API_KEY starts both run_temporal_worker and the API lifespan's
-# TemporalWorkerManager; only the first caller gets an ASR worker.
+# Process-level claim: transcription and OCR are limited per process, so a
+# second poller in the same process would make its files wait inside their own
+# StartToClose timeout (#429, #446). Worker mode with INGESTION_API_KEY starts
+# both run_temporal_worker and the API lifespan's TemporalWorkerManager; only
+# the first caller gets these workers.
 # (The duplicated *ingestion* worker in that mode is pre-existing and out of
 # scope here.)
-_asr_worker_claimed = False
+_media_workers_claimed = False
 
 
-def _release_asr_worker_claim() -> None:
-    global _asr_worker_claimed
-    _asr_worker_claimed = False
+def _release_media_workers_claim() -> None:
+    global _media_workers_claimed
+    _media_workers_claimed = False
 
 
-def _create_asr_worker(client: Client, settings: Settings) -> Worker | None:
-    """Worker for the dedicated audio-transcription task queue (#429).
+def _create_media_workers(client: Client, settings: Settings) -> list[Worker]:
+    """Workers for the audio-transcription (#429) and image-OCR (#446) queues.
 
-    Polls ``<TEMPORAL_TASK_QUEUE>-asr`` for ``extract_text`` only, one
-    activity at a time, so audio never holds the main worker's activity
-    slots and queued audio waits on the Temporal server (schedule-to-start)
-    instead of inside its own StartToClose timeout. Runs in the same process
-    as the ingestion worker -- no extra container -- and scaling worker
-    replicas scales ASR with it. See src/temporal/task_queues.py.
+    Each polls its own queue for ``extract_text`` only and takes no more files
+    than it can process at once. Waiting files therefore stay on the Temporal
+    server (schedule-to-start) instead of using up their own StartToClose
+    timeout or the main worker's activity slots. They run in the same process
+    as the ingestion worker -- no extra container -- so adding replicas scales
+    them too. See src/temporal/task_queues.py.
 
-    Returns None when this process already owns an ASR worker.
+    Returns an empty list when this process already owns them.
     """
-    global _asr_worker_claimed
-    if _asr_worker_claimed:
-        logger.info("ASR worker already running in this process; not starting a second")
-        return None
+    global _media_workers_claimed
+    if _media_workers_claimed:
+        logger.info("ASR and OCR workers already running in this process; not starting more")
+        return []
     # Claim only after construction succeeds, so a failing Worker() cannot
-    # strand the claim. Whoever receives a Worker owns the claim and must call
-    # _release_asr_worker_claim() on every later failure/shutdown path.
-    worker = Worker(
-        client,
-        task_queue=asr_task_queue(settings.temporal_task_queue),
-        activities=[extract_text],
-        max_concurrent_activities=ASR_WORKER_MAX_CONCURRENT_ACTIVITIES,
-    )
-    _asr_worker_claimed = True
-    return worker
+    # strand the claim. Whoever receives the workers owns the claim and must
+    # call _release_media_workers_claim() on every later failure/shutdown path.
+    workers = [
+        Worker(
+            client,
+            task_queue=task_queue,
+            activities=[extract_text],
+            max_concurrent_activities=max_concurrent,
+        )
+        for task_queue, max_concurrent in (
+            (asr_task_queue(settings.temporal_task_queue), ASR_WORKER_MAX_CONCURRENT_ACTIVITIES),
+            (ocr_task_queue(settings.temporal_task_queue), settings.ocr_max_concurrency),
+        )
+    ]
+    _media_workers_claimed = True
+    return workers
 
 
 # All activities registered with the ingestion worker
@@ -125,12 +144,16 @@ _ALL_ACTIVITIES: list[Callable[..., Any]] = [
     update_chunk_postgresql,
     update_chunk_weaviate,
     record_chunk_edit_weaviate_failure,
+    check_dead_letter_replay,
     record_dead_letter,
     resolve_dead_letter_jobs,
     publish_completion,
-    # Conversation ingestion (#306, #307)
+    # Conversation ingestion (#306, #307, #444, #445, #449)
     redact_turns,
     chunk_conversation,
+    claim_conversation_run,
+    find_stored_turns,
+    update_turn_tags,
     # Vertical pack tagging (inherent#390)
     tag_chunks,
     # Workspace purge (inherent#395)
@@ -142,8 +165,11 @@ _ALL_ACTIVITIES: list[Callable[..., Any]] = [
     revoke_workspace_api_keys,
     purge_weaviate_collection,
     purge_audit_logs,
+    purge_uploaded_files,
+    count_uploaded_files,
     verify_purge,
     record_purge_receipt,
+    publish_workspace_purged,
 ]
 
 # All workflows registered with the ingestion worker
@@ -166,8 +192,30 @@ _AUDIT_WORKFLOWS = [
 ]
 
 
-async def _cleanup_stale_staging(settings: Settings) -> None:
-    """Delete staging rows older than 1 hour. Safety net for crashed workflows.
+# Younger runs are not checked, to save Temporal calls: a run that ends normally
+# deletes its own staging rows long before this.
+_STAGING_MIN_AGE = timedelta(hours=1)
+
+# When Temporal no longer knows a run at all (its history passed the namespace
+# retention, or Temporal was reset), delete its rows only after this long.
+_STAGING_UNKNOWN_RUN_AGE = timedelta(days=7)
+
+
+async def _staging_run_has_ended(client: Client, run_id: str, created_at: datetime) -> bool:
+    """Ask Temporal whether the run that wrote these staging rows is over."""
+    async for execution in client.list_workflows(f'RunId = "{run_id}"'):
+        return execution.status not in (None, WorkflowExecutionStatus.RUNNING)
+    return created_at < datetime.now(UTC) - _STAGING_UNKNOWN_RUN_AGE
+
+
+async def _cleanup_stale_staging(settings: Settings, client: Client) -> None:
+    """Delete staging rows left behind by runs that ended without their cleanup.
+
+    Asks Temporal instead of using an age limit (#370). No age proves that a run
+    is over: one Weaviate store attempt may take 2 hours and there are 5, audio
+    extraction may take 3 x 1 hour, and an activity can wait on a busy task queue
+    without any limit. Deleting the rows of an open run makes its next activity
+    retry fail. If Temporal cannot be reached, nothing is deleted.
 
     Called once at worker startup (below) AND repeatedly by
     _periodic_staging_cleanup -- see that function's docstring for why a
@@ -179,14 +227,61 @@ async def _cleanup_stale_staging(settings: Settings) -> None:
         staging = StagingService(settings)
         staging.connect()
         try:
-            deleted = staging.cleanup_stale(max_age_hours=1)
+            deleted = 0
+            for run_id, created_at in staging.list_old_runs(_STAGING_MIN_AGE):
+                if await _staging_run_has_ended(client, run_id, created_at):
+                    staging.cleanup(run_id)
+                    deleted += 1
             if deleted > 0:
-                logger.info("Cleaned stale staging rows", deleted=deleted)
+                logger.info("Cleaned stale staging rows", runs=deleted)
         finally:
             staging.disconnect()
     except Exception as e:
-        # Non-fatal — table may not exist yet on first run
-        logger.debug("Staging cleanup skipped", error=str(e))
+        # Non-fatal: the next pass tries again.
+        logger.warning("Staging cleanup skipped", error=str(e))
+
+
+async def _ingestion_is_open(client: Client, document_id: str) -> bool:
+    """Whether Temporal has an open ingestion run for this document."""
+    try:
+        description = await client.get_workflow_handle(f"ingest-{document_id}").describe()
+    except RPCError as e:
+        if e.status == RPCStatusCode.NOT_FOUND:
+            return False
+        raise
+    return description.status in (None, WorkflowExecutionStatus.RUNNING)
+
+
+async def _delete_expired_failed_chunks(settings: Settings, client: Client) -> None:
+    """Delete stored chunks of failed runs after the retention period (#454).
+
+    Off unless FAILED_CHUNK_RETENTION_DAYS is set. PostgreSQL decides which
+    documents qualify; on top of that there must be no open run and no vectors
+    in Weaviate, because search reads neighbouring chunks of every hit from
+    PostgreSQL. If any check fails, the chunks are kept until the next pass.
+    """
+    from src.temporal.shared_services import get_db_service, get_weaviate_service
+
+    try:
+        days = settings.failed_chunk_retention_days
+        if days <= 0:
+            return
+        db_service, weaviate_service = get_db_service(), get_weaviate_service()
+        for doc in await db_service.list_expired_failed_chunk_documents(days):
+            try:
+                if await _ingestion_is_open(client, doc["document_id"]):
+                    continue
+                # Every writer of vectors changes PostgreSQL first, so the delete
+                # below also notices vectors written after this count.
+                if await asyncio.to_thread(weaviate_service.count_document_chunks, **doc):
+                    continue
+                await db_service.delete_expired_failed_chunks(doc["document_id"], days)
+            except Exception as e:
+                logger.warning(
+                    "Kept chunks of a failed run", document_id=doc["document_id"], error=str(e)
+                )
+    except Exception as e:
+        logger.warning("Failed-chunk retention skipped", error=str(e))
 
 
 # How often the periodic staging sweep (below) runs, in addition to the
@@ -208,9 +303,11 @@ _STAGING_SWEEP_INTERVAL_SECONDS = 900  # 15 minutes
 
 
 async def _periodic_staging_cleanup(
-    settings: Settings, interval_seconds: int = _STAGING_SWEEP_INTERVAL_SECONDS
+    settings: Settings,
+    client: Client,
+    interval_seconds: float = _STAGING_SWEEP_INTERVAL_SECONDS,
 ) -> None:
-    """Run _cleanup_stale_staging on a fixed interval until cancelled.
+    """Run the staging sweep and failed-chunk retention on an interval until cancelled.
 
     Callers own the task's lifecycle: create with asyncio.create_task, cancel
     (and await, suppressing CancelledError) on shutdown -- see run_worker's
@@ -218,7 +315,49 @@ async def _periodic_staging_cleanup(
     """
     while True:
         await asyncio.sleep(interval_seconds)
-        await _cleanup_stale_staging(settings)
+        await _cleanup_stale_staging(settings, client)
+        await _delete_expired_failed_chunks(settings, client)
+
+
+# Often enough for an alert on the backlog; both queries only read rows that are
+# still unresolved.
+_DEAD_LETTER_INTERVAL_SECONDS = 60
+
+
+async def _maintain_dead_letters() -> None:
+    """Close outdated dead-letter rows, then refresh the backlog gauge (#370).
+
+    Never raises: on an error the gauge keeps its last value until the next pass.
+    """
+    from src.services.metrics import DEAD_LETTER_JOBS
+    from src.temporal.shared_services import get_db_service
+
+    try:
+        db_service = get_db_service()
+        await db_service.reconcile_dead_letter_jobs()
+        counts = await db_service.count_unresolved_dead_letter_jobs()
+        for (status, kind), total in counts.items():
+            DEAD_LETTER_JOBS.labels(status=status, kind=kind).set(total)
+    except Exception as e:
+        logger.warning("Dead-letter maintenance failed", error=str(e))
+
+
+async def _periodic_dead_letter_maintenance(
+    interval_seconds: float = _DEAD_LETTER_INTERVAL_SECONDS,
+) -> None:
+    """Run _maintain_dead_letters now and then on an interval until cancelled."""
+    while True:
+        await _maintain_dead_letters()
+        await asyncio.sleep(interval_seconds)
+
+
+async def _stop_background_tasks(*tasks: asyncio.Task) -> None:
+    """Cancel the periodic tasks and wait until they have stopped."""
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 async def create_temporal_client(settings: Settings) -> Client:
@@ -296,14 +435,19 @@ async def run_worker(
     # Initialize shared connection pools for activities
     shared_services.initialize(settings)
 
+    # Connect to Weaviate now instead of on the first document, so its warning
+    # about unstamped collections shows at startup (#408). An unavailable
+    # Weaviate returns None here and is retried by the first activity.
+    await asyncio.to_thread(shared_services.get_weaviate_service)
+
+    client = await create_temporal_client(settings)
+
     # Clean up stale staging rows on startup, then keep sweeping periodically
     # for the lifetime of this worker (#110 blocker 2) -- a startup-only
     # sweep is not sufficient once a terminated (superseded) workflow can
     # orphan staging rows during normal operation, not only on a crash.
-    await _cleanup_stale_staging(settings)
-    staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(settings))
+    await _cleanup_stale_staging(settings, client)
 
-    client = await create_temporal_client(settings)
     # Registered so the cancel_inflight_ingestion purge activity (inherent#395)
     # can cancel a sibling workflow without opening a second gRPC channel.
     shared_services.set_temporal_client(client)
@@ -322,12 +466,13 @@ async def run_worker(
         max_concurrent_workflow_tasks=settings.temporal_max_concurrent_workflow_tasks,
     )
 
-    asr_worker = _create_asr_worker(client, settings)
+    media_workers = _create_media_workers(client, settings)
 
     logger.info(
         "Starting Temporal ingestion worker",
         task_queue=settings.temporal_task_queue,
         asr_task_queue=asr_task_queue(settings.temporal_task_queue),
+        ocr_task_queue=ocr_task_queue(settings.temporal_task_queue),
         workflows=[w.__name__ for w in _ALL_WORKFLOWS],
         activities=[a.__name__ if hasattr(a, "__name__") else str(a) for a in _ALL_ACTIVITIES],
     )
@@ -356,23 +501,14 @@ async def run_worker(
             audit_client_created_here=audit_client_created_here,
             exc_info=True,
         )
-        # Await the cancellation (consistent with the other two cancel sites
-        # in this file, #110 follow-up review item 7) -- cancel() alone only
-        # schedules cancellation, it doesn't wait for the task to actually
-        # stop. Harmless either way here (the task just stops sweeping), but
-        # inconsistency invites someone to later "fix" one site and miss the
-        # others.
-        staging_sweep_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await staging_sweep_task
         try:
             shared_services.shutdown()
         except Exception:
             logger.debug("Error shutting down shared_services during cleanup", exc_info=True)
         # Drop references so the gRPC channels can be GC'd
         audit_client = None
-        if asr_worker is not None:
-            _release_asr_worker_claim()
+        if media_workers:
+            _release_media_workers_claim()
         raise
 
     logger.info(
@@ -382,25 +518,26 @@ async def run_worker(
         activities=[a.__name__ if hasattr(a, "__name__") else str(a) for a in _AUDIT_ACTIVITIES],
     )
 
+    # Started last, so a failure above cannot leave them running.
+    staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(settings, client))
+    dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
+
     try:
         if shutdown_event:
             async with contextlib.AsyncExitStack() as stack:
-                for w in (ingestion_worker, asr_worker, audit_worker):
-                    if w is not None:
-                        await stack.enter_async_context(w)
+                for w in (ingestion_worker, *media_workers, audit_worker):
+                    await stack.enter_async_context(w)
                 await shutdown_event.wait()
                 logger.info("Shutdown signal received, stopping workers...")
         else:
             # Run all workers concurrently
             await asyncio.gather(
-                *(w.run() for w in (ingestion_worker, asr_worker, audit_worker) if w is not None)
+                *(w.run() for w in (ingestion_worker, *media_workers, audit_worker))
             )
     finally:
-        if asr_worker is not None:
-            _release_asr_worker_claim()
-        staging_sweep_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await staging_sweep_task
+        if media_workers:
+            _release_media_workers_claim()
+        await _stop_background_tasks(staging_sweep_task, dead_letter_task)
         shared_services.shutdown()
 
     logger.info("Temporal workers stopped")
@@ -426,11 +563,12 @@ class TemporalWorkerManager:
         self._client: Client | None = None
         self._audit_client: Client | None = None
         self._worker: Worker | None = None
-        self._asr_worker: Worker | None = None
+        self._media_workers: list[Worker] = []
         self._audit_worker: Worker | None = None
         self._worker_task: asyncio.Task | None = None
         self._shutdown_event: asyncio.Event | None = None
         self._staging_sweep_task: asyncio.Task | None = None
+        self._dead_letter_task: asyncio.Task | None = None
 
     async def start(self) -> None:
         """Start the Temporal workers (ingestion + audit)."""
@@ -443,15 +581,18 @@ class TemporalWorkerManager:
         # Initialize shared connection pools for activities
         shared_services.initialize(self.settings)
 
+        # Same as run_worker: show the unstamped-collections warning now (#408).
+        await asyncio.to_thread(shared_services.get_weaviate_service)
+
+        self._client = await create_temporal_client(self.settings)
+
         # Clean up stale staging rows on startup, then keep sweeping
         # periodically for as long as this manager runs (#110 blocker 2) --
         # see _periodic_staging_cleanup's docstring for why a startup-only
         # sweep no longer bounds the leak once TERMINATE_EXISTING can
         # supersede (and thus orphan the staging of) a workflow run.
-        await _cleanup_stale_staging(self.settings)
-        self._staging_sweep_task = asyncio.create_task(_periodic_staging_cleanup(self.settings))
+        await _cleanup_stale_staging(self.settings, self._client)
 
-        self._client = await create_temporal_client(self.settings)
         self._audit_client = await create_audit_temporal_client(self.settings)
         shared_services.set_temporal_client(self._client)
 
@@ -464,7 +605,7 @@ class TemporalWorkerManager:
             max_concurrent_workflow_tasks=self.settings.temporal_max_concurrent_workflow_tasks,
         )
 
-        self._asr_worker = _create_asr_worker(self._client, self.settings)
+        self._media_workers = _create_media_workers(self._client, self.settings)
 
         try:
             self._audit_worker = Worker(
@@ -477,45 +618,51 @@ class TemporalWorkerManager:
             self._shutdown_event = asyncio.Event()
             self._worker_task = asyncio.create_task(
                 self._run_with_shutdown(
-                    self._worker, self._asr_worker, self._audit_worker, self._shutdown_event
+                    self._worker, self._media_workers, self._audit_worker, self._shutdown_event
                 )
             )
         except BaseException:
-            # We own the ASR claim until _run_with_shutdown takes over.
-            if self._asr_worker is not None:
-                _release_asr_worker_claim()
-                self._asr_worker = None
+            # We own the claim until _run_with_shutdown takes over.
+            if self._media_workers:
+                _release_media_workers_claim()
+                self._media_workers = []
             raise
+
+        # Started last, so a failure above cannot leave them running.
+        self._staging_sweep_task = asyncio.create_task(
+            _periodic_staging_cleanup(self.settings, self._client)
+        )
+        self._dead_letter_task = asyncio.create_task(_periodic_dead_letter_maintenance())
 
         logger.info(
             "Temporal workers started",
             ingestion_queue=self.settings.temporal_task_queue,
             asr_queue=asr_task_queue(self.settings.temporal_task_queue),
+            ocr_queue=ocr_task_queue(self.settings.temporal_task_queue),
             audit_queue=self.settings.temporal_audit_task_queue,
         )
 
     async def _run_with_shutdown(
         self,
         worker: Worker,
-        asr_worker: Worker | None,
+        media_workers: list[Worker],
         audit_worker: Worker,
         shutdown_event: asyncio.Event,
     ) -> None:
-        """Run the ingestion, ASR (#429) and audit workers with graceful shutdown.
+        """Run the ingestion, ASR/OCR (#429, #446) and audit workers with graceful shutdown.
 
         Uses ``async with`` so the Temporal SDK properly drains
         in-flight activities before exiting.
         """
         try:
             async with contextlib.AsyncExitStack() as stack:
-                for w in (worker, asr_worker, audit_worker):
-                    if w is not None:
-                        await stack.enter_async_context(w)
+                for w in (worker, *media_workers, audit_worker):
+                    await stack.enter_async_context(w)
                 await shutdown_event.wait()
                 logger.info("Shutdown signal received, draining workers...")
         finally:
-            if asr_worker is not None:
-                _release_asr_worker_claim()
+            if media_workers:
+                _release_media_workers_claim()
 
     async def stop(self) -> None:
         """Stop the Temporal worker gracefully.
@@ -536,27 +683,28 @@ class TemporalWorkerManager:
             await self._worker_task
         except asyncio.CancelledError:
             pass
-
-        if self._staging_sweep_task is not None:
-            self._staging_sweep_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._staging_sweep_task
+        finally:
+            # Also when a worker crashed: its error is raised after the cleanup.
+            for task in (self._staging_sweep_task, self._dead_letter_task):
+                if task is not None:
+                    await _stop_background_tasks(task)
             self._staging_sweep_task = None
+            self._dead_letter_task = None
 
-        self._worker_task = None
-        self._worker = None
-        if self._asr_worker is not None:
-            _release_asr_worker_claim()
-        self._asr_worker = None
-        self._audit_worker = None
-        self._client = None
-        self._audit_client = None
-        self._shutdown_event = None
+            self._worker_task = None
+            self._worker = None
+            if self._media_workers:
+                _release_media_workers_claim()
+            self._media_workers = []
+            self._audit_worker = None
+            self._client = None
+            self._audit_client = None
+            self._shutdown_event = None
 
-        # Clean up shared connection pools
-        from src.temporal import shared_services
+            # Clean up shared connection pools
+            from src.temporal import shared_services
 
-        shared_services.shutdown()
+            shared_services.shutdown()
 
         logger.info("Temporal worker stopped")
 

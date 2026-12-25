@@ -6,6 +6,8 @@ Verifies construction, optional/nullable fields, and dataclass identity for all
 
 import dataclasses
 
+import pytest
+
 from src.temporal.models import (
     ChunkData,
     ChunkEditInput,
@@ -319,6 +321,17 @@ class TestExtractTextOutput:
     def test_construction(self):
         obj = ExtractTextOutput(text_length=3500)
         assert obj.text_length == 3500
+
+    @pytest.mark.parametrize("recorded", ['{"text_length": 7}', '{"text_length": 7, "new": 1}'])
+    def test_results_from_other_versions_still_load(self, recorded):
+        """#191: a running workflow replays results recorded before `metadata`
+        existed, and during a rollout one version reads the other's results."""
+        from temporalio.api.common.v1 import Payload
+        from temporalio.converter import default
+
+        payload = Payload(metadata={"encoding": b"json/plain"}, data=recorded.encode())
+        [obj] = default().payload_converter.from_payloads([payload], [ExtractTextOutput])
+        assert obj == ExtractTextOutput(text_length=7, metadata=None)
 
 
 # ---------------------------------------------------------------------------

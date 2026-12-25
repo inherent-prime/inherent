@@ -95,6 +95,13 @@ WORKFLOW_START_LATENCY = Histogram(
     buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
 )
 
+# Completion events (core.document.processed.v1) given up on after the last
+# attempt. Downstream services never hear about these documents (#447).
+COMPLETION_PUBLISH_EXHAUSTED_TOTAL = Counter(
+    "ingestion_completion_publish_exhausted_total",
+    "Completion events dropped because every publish attempt failed",
+)
+
 # Number of pending (delivered-but-unACKed) messages on an MQ stream/group.
 # A persistently growing value indicates the consumer is falling behind
 # (backpressure building up). Set best-effort via XPENDING.
@@ -102,6 +109,17 @@ MQ_STREAM_PENDING = Gauge(
     "ingestion_mq_stream_pending",
     "Number of pending (unacknowledged) messages on the MQ stream",
     ["stream", "group"],
+)
+
+# Dead-letter rows that still need attention, over all workspaces (#370). Set by
+# a background task in the worker, because worker mode serves /metrics from a
+# thread with no per-scrape hook. Every replica reports the same database-wide
+# number, so aggregate with max(), not sum(). `kind` separates conversation
+# flushes, which a retry cannot fix. No workspace label: it would be unbounded.
+DEAD_LETTER_JOBS = Gauge(
+    "ingestion_dead_letter_jobs",
+    "Unresolved dead-letter jobs, by status and kind",
+    ["status", "kind"],
 )
 
 # ── Redaction Metrics (#307) ─────────────────────────────────────────

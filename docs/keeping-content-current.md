@@ -81,7 +81,8 @@ guarantee:
   instead of superseding: replaying a dead-lettered payload never terminates
   a healthy run for the same document, since the payload being replayed may
   be exactly the stale content that healthy run is correcting. A collision
-  there resets the job to `pending` and returns `500`.
+  there leaves the job retriable and returns `500`. The bulk retry
+  (`POST /dead-letter/retry`) follows the same rule for each job.
 
 ### Correcting a corpus that already forked
 
@@ -112,8 +113,10 @@ citations, and `GET /v1/documents/{id}/lineage`.
 - **It measures time since ingestion, not the document's own age or authority.**
   A freshly uploaded ten-year-old policy is not stale; an unchanged, still-current
   document re-ingested a year ago is.
-- **It never filters, drops, or re-ranks.** Ranking is by score alone. A stale
-  chunk and a current chunk with the same score sort identically.
+- **It never filters or drops, and by default does not re-rank.** A stale chunk
+  and a current chunk with the same score sort identically unless the operator
+  sets `STALE_RESULT_WEIGHT`, see
+  [Search ranking](reference/search-ranking.md#down-weight-stale-results-161).
 - **A reindex or refresh clears it**, because `ingested_at` is re-stamped.
 - **Conversations are exempt.** A conversation grows by appending each flush's
   new chunks; earlier flushes' chunks deliberately keep their original
@@ -121,10 +124,8 @@ citations, and `GET /v1/documents/{id}/lineage`.
   stale — and no refresh path exists to clear it. `is_stale` is always `false`
   on a conversation chunk. Only file documents are aged.
 
-Acting on the flag is the consuming application's job. Recency- and
-authority-aware ranking is tracked as
-[#161](https://github.com/inherent-prime/inherent/issues/161) — an open request,
-not current behavior.
+Acting on the flag is otherwise the consuming application's job. There is no way
+to mark a document as superseded; delete the old one instead.
 
 ## No version history
 
@@ -149,8 +150,10 @@ one:
   other operational file becomes searchable chunks like everything else.
   Manifests are especially damaging: they usually contain the eval questions
   themselves, so they match strongly on keyword and hybrid modes and displace
-  the real answers. There are no ingestion exclusion rules today — the
-  candidate set is exactly what you uploaded. Tracked as
+  the real answers. Upload refuses only
+  [system junk files](reference/file-types.md#validation-at-upload) such as
+  `.DS_Store`; there are no per-workspace exclusion rules, so filter anything
+  else before uploading. Tracked as
   [#162](https://github.com/inherent-prime/inherent/issues/162).
 - **Upload one revision per document.** If the corpus contains superseded
   material, either upload only the current revision or expect both to be

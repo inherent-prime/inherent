@@ -4,11 +4,12 @@ import asyncio
 import json
 import time
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from inh_contracts.conversation import is_conversation
+from inh_contracts.conversation import USER_TAG_INDEX_PREFIX, is_conversation
 from inh_contracts.embedding.identity import decode_identity, resolve_identity
 from inh_contracts.naming import (
     WORKSPACE_COLLECTION_PREFIX,
@@ -34,6 +35,15 @@ logger = get_logger(__name__)
 # this the same value that used to live directly on the field means a
 # deployment with no override configured is byte-for-byte unaffected.
 DEFAULT_HYBRID_ALPHA = 0.7
+
+# Objects read or deleted per request when walking one document's vectors.
+# Under Weaviate's default QUERY_MAXIMUM_RESULTS (10000). Smaller pages are
+# slower for large documents: Weaviate sorts every remaining match per page.
+_ID_PAGE_SIZE = 5000
+
+# Most rows one filtered search reads while skipping rows that match the
+# filter only by word (#223), so it stays bounded.
+_MAX_FILTER_ROWS = 2000
 
 
 class TagFilterError(ValueError):
@@ -64,6 +74,7 @@ __all__ = [
     "get_search_service",
     "close_search_service",
     "build_search_request",
+    "merge_page",
 ]
 
 
@@ -85,6 +96,7 @@ _SEARCH_REQUEST_FIELDS: tuple[str, ...] = (
     # silently dropping it. See server.py's _run_search for the friendly
     # TagFilterError -> "Error: ..." mapping (never a raw 500/traceback).
     "filters",
+    "user_tags",
 )
 
 
@@ -135,6 +147,57 @@ def chunk_vector_uuid(workspace_id: str, user_id: str, document_id: str, chunk_i
             f"{workspace_id}:{user_id}:{document_id}:{chunk_index}",
         )
     )
+
+
+def merge_page(items: list[tuple[str, SearchResult]], limit: int) -> list[tuple[str, SearchResult]]:
+    """Merge results of several workspaces into one ranked page (REST and MCP).
+
+    Ties break on chunk and document id so identical requests rank identically
+    (#13, #28). Which results make the page is decided on relevance alone, so the
+    stale down-weight (#161) can reorder the page but never push a result out.
+    It is computed again here because it depends on the lowest score of the page
+    that is returned, not of each workspace's own page.
+    Items are ``(workspace_id, result)``.
+    """
+
+    def _key(result: SearchResult, score: float) -> tuple[float, str, str]:
+        return (-score, result.chunk_id, result.document_id)
+
+    page = sorted(items, key=lambda item: _key(item[1], item[1].relevance_score))[:limit]
+    weighted = _weigh_stale([result for _, result in page], settings.stale_result_weight)
+    merged = [(workspace_id, result) for (workspace_id, _), result in zip(page, weighted)]
+    return sorted(merged, key=lambda item: _key(item[1], item[1].score))
+
+
+def _weigh_stale(results: list[SearchResult], weight: float) -> list[SearchResult]:
+    """Shrink each stale result's lead over the lowest score in ``results`` (#161).
+
+    ``score = lowest + weight * (score - lowest)`` for stale results; order is
+    kept. Measured from the lowest score instead of from zero because semantic
+    scores all sit in a narrow high band: multiplying the raw score pushes a
+    stale result that is the only right answer below unrelated ones.
+
+    Always starts from the unweighted score, so weighing twice is safe.
+    """
+    if weight >= 1.0 or not any(r.is_stale for r in results):
+        return results
+    lowest = min(r.relevance_score for r in results)
+
+    def _weighted(r: SearchResult) -> SearchResult:
+        if not r.is_stale:
+            return r
+        unweighted = r.relevance_score
+        score = round(lowest + weight * (unweighted - lowest), 4)
+        citation = r.citation and r.citation.model_copy(update={"score": score})
+        return r.model_copy(
+            update={"score": score, "unweighted_score": unweighted, "citation": citation}
+        )
+
+    return [_weighted(r) for r in results]
+
+
+class _NoUserTagsPropertyError(Exception):
+    """The collection was created before user_tags existed (#449)."""
 
 
 class SearchService:
@@ -259,17 +322,42 @@ class SearchService:
     ) -> int:
         """Delete a document's objects from its workspace collection (#87).
 
-        Issues a tenant-scoped Weaviate batch delete matching
-        ``document_id == :document_id`` — the same scoping ingestion used to
-        write the objects, so a delete can never reach outside the tenant.
+        Finds the document's object ids in the uploader's tenant, then deletes
+        by id, so another document with a similar id is never touched (#223).
         ``user_id`` must be the STORED document's uploader (vectors live in
         that user's tenant), not necessarily the caller.
 
-        Returns the number of objects deleted. A collection that was never
-        created (workspace with nothing ingested) counts as already clean (0).
+        Returns the number of objects deleted. A collection or tenant that was
+        never created (nothing ingested) counts as already clean (0).
         Any other Weaviate failure raises so the caller aborts BEFORE deleting
         the database row — orphaned vectors must not survive a "deleted"
         document.
+        """
+        deleted = 0
+        async for object_ids in self.iter_document_object_ids(workspace_id, user_id, document_id):
+            deleted += await self._delete_objects(workspace_id, user_id, document_id, object_ids)
+
+        logger.info(
+            "Deleted document vectors from Weaviate",
+            document_id=document_id,
+            workspace_id=workspace_id,
+            deleted=deleted,
+        )
+        return deleted
+
+    async def iter_document_object_ids(
+        self, workspace_id: str, user_id: str, document_id: str
+    ) -> AsyncIterator[list[str]]:
+        """Yield pages of object ids whose document_id is EXACTLY ``document_id``.
+
+        In collections created before #223 the ``where`` filter compares words,
+        not the whole string ("conv-ws-chat" also matches "conv-ws-chat-2"), so
+        the full id is compared here. Pages follow the object id instead of an
+        offset: Weaviate rejects offsets past QUERY_MAXIMUM_RESULTS, and the
+        caller may delete a page before asking for the next one.
+
+        A missing collection or tenant yields nothing (nothing was ever stored
+        there); any other failure raises.
         """
         collection_name = _get_workspace_collection_name(workspace_id)
         tenant_name = _get_user_tenant_name(user_id)
@@ -277,39 +365,82 @@ class SearchService:
         _require_safe_name(tenant_name, "tenant")
 
         client = await self._get_client()
+        by_document = self._format_where(["document_id"], "Equal", document_id)
+        where = by_document
+        while True:
+            query = f"""
+            {{
+                Get {{
+                    {collection_name}(
+                        tenant: "{tenant_name}"
+                        where: {where}
+                        sort: [{{ path: ["_id"], order: asc }}]
+                        limit: {_ID_PAGE_SIZE}
+                    ) {{
+                        document_id
+                        _additional {{ id }}
+                    }}
+                }}
+            }}
+            """
+            response = await client.post("/v1/graphql", json={"query": query})
+            # A Weaviate with no collections at all answers 422, not an error row.
+            if response.status_code == 422 and "no graphql provider present" in response.text:
+                return
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"Weaviate lookup failed ({response.status_code}): {response.text[:500]}"
+                )
+            data = response.json()
+            if data.get("errors"):
+                message = data["errors"][0].get("message", "unknown")
+                if (
+                    self._is_missing_collection(message, collection_name)
+                    or f'tenant not found: "{tenant_name}"' in message
+                ):
+                    return
+                raise RuntimeError(f"Weaviate lookup failed for {document_id}: {message}")
+
+            rows = ((data.get("data") or {}).get("Get") or {}).get(collection_name)
+            if not isinstance(rows, list):
+                # Never read an unexpected answer as "no vectors".
+                raise RuntimeError(f"Unconfirmed Weaviate lookup for document {document_id}")
+            exact = [r["_additional"]["id"] for r in rows if r.get("document_id") == document_id]
+            if exact:
+                yield exact
+            if len(rows) < _ID_PAGE_SIZE:
+                return
+            after = self._format_where(["_id"], "GreaterThan", rows[-1]["_additional"]["id"])
+            where = f"{{ operator: And, operands: [{by_document}, {after}] }}"
+
+    async def _delete_objects(
+        self, workspace_id: str, user_id: str, document_id: str, object_ids: list[str]
+    ) -> int:
+        """Batch-delete objects by id; raise unless Weaviate confirms all of them."""
+        collection_name = _get_workspace_collection_name(workspace_id)
+        client = await self._get_client()
         deleted = 0
         remaining = None
         while True:
             response = await client.request(
                 "DELETE",
                 "/v1/batch/objects",
-                params={"tenant": tenant_name},
+                params={"tenant": _get_user_tenant_name(user_id)},
                 json={
                     "match": {
                         "class": collection_name,
                         "where": {
-                            "path": ["document_id"],
-                            "operator": "Equal",
-                            "valueText": document_id,
+                            "path": ["_id"],
+                            "operator": "ContainsAny",
+                            "valueTextArray": object_ids,
                         },
                     },
                     "output": "minimal",
                 },
             )
-
             if response.status_code != 200:
-                body = response.text
-                # Nothing was ever ingested for this workspace → no collection to
-                # clean. Weaviate phrases this as "could not find class <name>".
-                if collection_name in body and "could not find class" in body.lower():
-                    logger.info(
-                        "No Weaviate collection for workspace; nothing to delete",
-                        workspace_id=workspace_id,
-                        document_id=document_id,
-                    )
-                    return deleted
                 raise RuntimeError(
-                    f"Weaviate batch delete failed ({response.status_code}): {body[:500]}"
+                    f"Weaviate batch delete failed ({response.status_code}): {response.text[:500]}"
                 )
 
             # Weaviate can report zero failures even when its batch limit left matches (#413).
@@ -327,18 +458,10 @@ class SearchService:
             deleted += successful
             pending = matches - successful
             if not pending:
-                break
+                return deleted
             if not successful or (remaining is not None and pending >= remaining):
                 raise RuntimeError(f"Weaviate delete made no progress for document {document_id}")
             remaining = pending
-
-        logger.info(
-            "Deleted document vectors from Weaviate",
-            document_id=document_id,
-            workspace_id=workspace_id,
-            deleted=deleted,
-        )
-        return deleted
 
     async def upsert_chunk_vector(
         self,
@@ -609,9 +732,7 @@ class SearchService:
             )
             request = request.model_copy(update={"alpha": effective_alpha})
         results = await self._search_weaviate(workspace_id, user_id, request, query_vector)
-        # Advanced-methods dispatch point (#47). NO-OP by default — when the
-        # experimental flags are off (the default) this returns results
-        # unchanged. See _apply_advanced_methods.
+        # Opt-in methods (#47, #161). NO-OP by default. See _apply_advanced_methods.
         results = self._apply_advanced_methods(results, request)
         processing_time = (time.time() - start_time) * 1000
         return SearchResponse(
@@ -627,23 +748,18 @@ class SearchService:
         results: list[SearchResult],
         request: SearchRequest,
     ) -> list[SearchResult]:
-        """Dispatch point for advanced retrieval methods (#47) — NO-OP scaffolding.
+        """Dispatch point for opt-in retrieval methods, all off by default.
 
-        Advanced retrieval methods (cross-encoder rerank, GraphRAG-style graph
-        index, hierarchical index) are EXPERIMENTAL, OFF BY DEFAULT, and NOT yet
-        implemented. They are gated by the ``enable_reranker`` /
-        ``enable_graphrag_index`` / ``enable_hierarchy_index`` settings flags and
-        by the eval-gate policy (no method on-by-default without a documented
-        eval improvement vs the hybrid baseline #45 + maintainer approval; see
-        docs/advanced-indexes.md).
+        Implemented: the stale down-weight (#161, ``STALE_RESULT_WEIGHT``). It
+        reorders the page and never removes a result.
 
-        This method is deliberately side-effect-free: when a flag is on it only
-        logs that the method is enabled-but-not-implemented and returns
-        ``results`` UNCHANGED. When every flag is off (the default) it returns
-        ``results`` unchanged without logging. No graph/rerank/hierarchy logic is
-        performed here.
+        Scaffolding only (#47): cross-encoder rerank, GraphRAG-style graph index
+        and hierarchical index. Their flags log that the method is not
+        implemented and change nothing. No method may default on without a
+        documented eval improvement vs the hybrid baseline (#45) and maintainer
+        approval; see docs/advanced-indexes.md.
         """
-        # NOTE: scaffolding only — these branches must NOT mutate ``results``.
+        # NOTE: scaffolding only — these three branches must NOT mutate ``results``.
         if settings.enable_reranker:
             logger.info(
                 "advanced method 'reranker' enabled but not implemented (scaffolding)",
@@ -662,7 +778,15 @@ class SearchService:
                 search_mode=request.search_mode,
                 issue="#47",
             )
-        return results
+        return self._down_weight_stale(results, settings.stale_result_weight)
+
+    @staticmethod
+    def _down_weight_stale(results: list[SearchResult], weight: float) -> list[SearchResult]:
+        """Rank stale results lower within one workspace's page (#161)."""
+        weighted = _weigh_stale(results, weight)
+        if weighted is results:
+            return results  # keep an order that is not by score (diversification)
+        return sorted(weighted, key=lambda r: r.score, reverse=True)
 
     @staticmethod
     def _is_missing_collection(text: str, collection_name: str) -> bool:
@@ -750,44 +874,11 @@ class SearchService:
         resolve_identity(persisted=persisted, current=current, collection_name=collection_name)
         self._identity_checked.add(collection_name)
 
-    async def _search_weaviate(
-        self,
-        workspace_id: str,
-        user_id: str,
-        request: SearchRequest,
-        query_vector: list[float] | None = None,
-    ) -> list[SearchResult]:
-        """Execute the requested search mode against a workspace-specific Weaviate collection.
-
-        Permission scoping (#45): the query is always tenant-scoped to
-        ``user_id`` and targets only ``workspace_id``'s collection, so results
-        cannot cross authorization (asserted indirectly by the tenant/collection
-        name guards below).
-        """
+    async def _run_search_query(
+        self, collection_name: str, graphql_query: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """POST one search query; return its rows ([] when nothing is indexed yet)."""
         client = await self._get_client()
-
-        # Compute the query vector here (offloaded to a thread) if the caller
-        # didn't precompute it, so _build_graphql never does a blocking embed on
-        # the event loop (#19). embed_query_vector returns None for keyword mode.
-        if query_vector is None and request.search_mode != "keyword":
-            query_vector = await asyncio.to_thread(self.embed_query_vector, request)
-
-        collection_name = _get_workspace_collection_name(workspace_id)
-        tenant_name = _get_user_tenant_name(user_id)
-
-        _require_safe_name(collection_name, "collection")
-        _require_safe_name(tenant_name, "tenant")
-
-        # #311 item 4: assert the collection's persisted embedding identity
-        # BEFORE issuing the vector query -- only relevant when a query
-        # vector is actually used (semantic/hybrid); pure keyword (BM25)
-        # search never touches the vector space. A mismatch raises here,
-        # failing fast instead of returning plausible-looking noise.
-        if query_vector is not None:
-            await self._ensure_identity_checked(collection_name)
-
-        graphql_query = self._build_graphql(collection_name, tenant_name, request, query_vector)
-
         try:
             response = await client.post("/v1/graphql", json=graphql_query)
             response.raise_for_status()
@@ -821,9 +912,88 @@ class SearchService:
                 or "tenant not found" in message
             ):
                 return []
+            if 'Cannot query field "user_tags"' in message:
+                raise _NoUserTagsPropertyError(message)
             raise httpx.HTTPError(f"Weaviate GraphQL error: {message}")
 
-        chunks = data.get("data", {}).get("Get", {}).get(collection_name, []) or []
+        return data.get("data", {}).get("Get", {}).get(collection_name, []) or []
+
+    async def _search_weaviate(
+        self,
+        workspace_id: str,
+        user_id: str,
+        request: SearchRequest,
+        query_vector: list[float] | None = None,
+    ) -> list[SearchResult]:
+        """Execute the requested search mode against a workspace-specific Weaviate collection.
+
+        Permission scoping (#45): the query is always tenant-scoped to
+        ``user_id`` and targets only ``workspace_id``'s collection, so results
+        cannot cross authorization (asserted indirectly by the tenant/collection
+        name guards below).
+        """
+        # Compute the query vector here (offloaded to a thread) if the caller
+        # didn't precompute it, so _build_graphql never does a blocking embed on
+        # the event loop (#19). embed_query_vector returns None for keyword mode.
+        if query_vector is None and request.search_mode != "keyword":
+            query_vector = await asyncio.to_thread(self.embed_query_vector, request)
+
+        collection_name = _get_workspace_collection_name(workspace_id)
+        tenant_name = _get_user_tenant_name(user_id)
+
+        _require_safe_name(collection_name, "collection")
+        _require_safe_name(tenant_name, "tenant")
+
+        # #311 item 4: assert the collection's persisted embedding identity
+        # BEFORE issuing the vector query -- only relevant when a query
+        # vector is actually used (semantic/hybrid); pure keyword (BM25)
+        # search never touches the vector space. A mismatch raises here,
+        # failing fast instead of returning plausible-looking noise.
+        if query_vector is not None:
+            await self._ensure_identity_checked(collection_name)
+
+        # Exact document_id and tag filters (#218, #223). In collections created
+        # before #223 the server-side `where` clause compares words, so
+        # "conv-ws-chat" also returns "conv-ws-chat-2". Compare whole values
+        # here, and ask again for more rows while those foreign ones leave the
+        # page short (a larger limit, not an offset: hybrid scores are only
+        # comparable within one query). Do NOT remove this as redundant: old
+        # collections keep the word index until reindexed.
+        filtered = bool(request.document_ids or request.filters or request.user_tags)
+        page_size = self._fetch_limit(request)
+        limit = page_size
+        with_user_tags = True
+        while True:
+            graphql_query = self._build_graphql(
+                collection_name,
+                tenant_name,
+                request,
+                query_vector,
+                fetch_limit=limit,
+                with_user_tags=with_user_tags,
+            )
+            try:
+                rows = await self._run_search_query(collection_name, graphql_query)
+            except _NoUserTagsPropertyError:
+                # A collection gets the property on its next write (#449). Until
+                # then no chunk in it has tags, and plain searches must still work.
+                if request.user_tags or not with_user_tags:
+                    return []
+                with_user_tags = False
+                continue
+            chunks = [r for r in rows if self._matches_filters(r, request)]
+            if not filtered or len(rows) < limit or len(chunks) >= page_size:
+                break
+            if limit >= _MAX_FILTER_ROWS:
+                logger.warning(
+                    "Filtered search stopped early: too many rows match the filter only by word",
+                    collection=collection_name,
+                    rows_read=len(rows),
+                    matched=len(chunks),
+                )
+                break
+            limit = min(limit * 4, _MAX_FILTER_ROWS)
+        chunks = chunks[:page_size]
 
         results: list[SearchResult] = []
         for chunk in chunks:
@@ -885,27 +1055,9 @@ class SearchService:
             if score < request.min_score:
                 continue
 
-            # Exact document_id post-filter (#218 follow-up). The Weaviate
-            # `where: ContainsAny` clause built in `_build_graphql` is NOT an
-            # exact match: `document_id` is a `DataType.TEXT` property that
-            # takes Weaviate's default `word` tokenization (see
-            # services/inh-ingestion-svc/src/services/weaviate.py
-            # `_get_chunk_properties`), and `ContainsAny` matches on TOKENS of
-            # the property, not the whole string. A hyphenated UUID such as
-            # "d48ddf8d-7758-4af6-8319-d4c0d29518ac" tokenizes into five
-            # pieces (d48ddf8d, 7758, 4af6, 8319, d4c0d29518ac); ContainsAny
-            # matches if ANY supplied token matches ANY stored token, so a
-            # chunk belonging to a completely different document that merely
-            # shares one token (e.g. another id containing "7758") passes the
-            # server-side filter. Re-checking the full id string here closes
-            # that gap so a caller who asked for specific document_ids never
-            # silently receives a document they did not ask for. Do NOT
-            # remove this as "redundant" with the `where` clause -- the
-            # server-side filter is a superset, not an exact match, until the
-            # collection's tokenization is migrated to `FIELD` (schema
-            # migration + full reindex, tracked separately; see #218).
-            if request.document_ids and chunk.get("document_id") not in request.document_ids:
-                continue
+            user_tags = [
+                tag.removeprefix(USER_TAG_INDEX_PREFIX) for tag in chunk.get("user_tags") or []
+            ] or None
 
             # Pass through any extra chunk fields (e.g. freshness metadata) so
             # downstream consumers keep them (#45). chunk_index is preserved for
@@ -917,6 +1069,7 @@ class SearchService:
                 "content",
                 "chunk_index",
                 "_additional",
+                "user_tags",  # raw value with the index prefix; the result has a clean one
             }
             for key, value in chunk.items():
                 if key not in _core_fields:
@@ -1044,6 +1197,7 @@ class SearchService:
                     content_risk=content_risk,
                     content_risk_reasons=content_risk_reasons,
                     tags=tags,
+                    user_tags=user_tags,
                     reuse_count=reuse_count,
                     citation=citation,
                 )
@@ -1143,29 +1297,17 @@ class SearchService:
                     diversified.append(buckets[doc_id].pop(0))
         return diversified
 
-    def _build_graphql(
-        self,
-        collection_name: str,
-        tenant_name: str,
-        request: SearchRequest,
-        query_vector: list[float] | None = None,
-    ) -> dict:
-        """Compose the GraphQL query body for the requested search mode.
-
-        ``query_vector`` is an optional precomputed embedding. When supplied it
-        is reused (avoiding a redundant embedding call); when ``None`` it is
-        computed here for semantic/hybrid modes (#13).
-        """
-        escaped_query = request.query.replace("\\", "\\\\").replace('"', '\\"')
+    @staticmethod
+    def _fetch_limit(request: SearchRequest) -> int:
+        """Rows to ask Weaviate for so client-side filtering can still fill the page."""
         # Over-fetch when a client-side filter is active: Weaviate returns
         # exactly `limit` rows, then filtering is applied client-side, so
         # without this a page could come back short even when more matches
         # exist. Two independent client-side filters need this:
         #   - min_score  (#31): rows below the threshold are dropped.
-        #   - document_ids (#218 follow-up): the server-side `where:
-        #     ContainsAny` clause is a token match, not exact (see the
-        #     document_id post-filter in _search_weaviate), so rows for a
-        #     token-colliding foreign document are dropped after the fact.
+        #   - document_ids (#218, #223): the server-side filter can match
+        #     other documents too (see _search_weaviate), so their rows are
+        #     dropped after the fact.
         # Results are truncated back to request.limit after filtering.
         needs_over_fetch = request.min_score > 0 or bool(request.document_ids)
         fetch_limit = min(100, request.limit * 3) if needs_over_fetch else request.limit
@@ -1179,6 +1321,27 @@ class SearchService:
                 fetch_limit,
                 min(100, request.limit * settings.diversification_over_fetch_multiplier),
             )
+        return fetch_limit
+
+    def _build_graphql(
+        self,
+        collection_name: str,
+        tenant_name: str,
+        request: SearchRequest,
+        query_vector: list[float] | None = None,
+        fetch_limit: int | None = None,
+        *,
+        with_user_tags: bool = True,
+    ) -> dict:
+        """Compose the GraphQL query body for the requested search mode.
+
+        ``query_vector`` is an optional precomputed embedding. When supplied it
+        is reused (avoiding a redundant embedding call); when ``None`` it is
+        computed here for semantic/hybrid modes (#13).
+        """
+        escaped_query = request.query.replace("\\", "\\\\").replace('"', '\\"')
+        if fetch_limit is None:
+            fetch_limit = self._fetch_limit(request)
         # Combine the document_ids filter (#218) with pack tag filters
         # (inherent#390 item 5) -- both apply together (ANDed) when both are
         # given, exactly like #218's own "keep document_ids working" bar.
@@ -1188,6 +1351,14 @@ class SearchService:
                 self._format_where(["document_id"], "ContainsAny", request.document_ids)
             )
         where_operands.extend(self._tag_filter_operands(request.filters))
+        if request.user_tags:
+            where_operands.append(
+                self._format_where(
+                    ["user_tags"],
+                    "ContainsAny",
+                    [USER_TAG_INDEX_PREFIX + tag for tag in request.user_tags],
+                )
+            )
 
         where_clause = ""
         if len(where_operands) == 1:
@@ -1240,6 +1411,7 @@ class SearchService:
                     content_risk
                     content_risk_reasons
                     tags
+                    {"user_tags" if with_user_tags else ""}
                     section_heading
                     chunking_strategy
                     reuse_count
@@ -1255,7 +1427,7 @@ class SearchService:
     # hint) so a typo or a future new operator fails loudly at call time
     # instead of being interpolated unchecked into a GraphQL query string
     # (#218 pattern sweep).
-    _WHERE_OPERATORS = frozenset({"Equal", "ContainsAny", "ContainsAll"})
+    _WHERE_OPERATORS = frozenset({"Equal", "ContainsAny", "ContainsAll", "GreaterThan"})
 
     @staticmethod
     def _validate_tag_filters(
@@ -1282,6 +1454,23 @@ class SearchService:
                 f"unknown filter field(s) {sorted(unknown)}; "
                 f"this pack's tag schema declares {sorted(vertical.tags.fields)}"
             )
+
+    @staticmethod
+    def _matches_filters(row: dict[str, Any], request: SearchRequest) -> bool:
+        """Whether a row matches document_ids and every tag filter by whole value."""
+        if request.document_ids and row.get("document_id") not in request.document_ids:
+            return False
+        # If ingestion could not add the user_tags property (#449), Weaviate may
+        # have created it itself, matching single words.
+        if request.user_tags:
+            wanted = {USER_TAG_INDEX_PREFIX + tag for tag in request.user_tags}
+            if not wanted & set(row.get("user_tags") or []):
+                return False
+        tags = row.get("tags") or []
+        return all(
+            any(f"{field}={v}" in tags for v in (value if isinstance(value, list) else [value]))
+            for field, value in (request.filters or {}).items()
+        )
 
     @staticmethod
     def _tag_filter_operands(filters: dict[str, str | list[str]] | None) -> list[str]:

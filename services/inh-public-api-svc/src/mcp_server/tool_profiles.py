@@ -76,6 +76,7 @@ from src.models.api_key import APIKeyInfo
 from src.services.auth import get_authorized_workspace_ids
 from src.services.data_plane import data_plane_user_id
 from src.services.database import get_database
+from src.services.quality_gate import evaluate as evaluate_quality
 from src.services.search import (
     TagFilterError,
     build_search_request,
@@ -194,10 +195,17 @@ def _make_profile_handler(profile: "ToolProfile", workspace_id: str):
         record_returned_chunk_ids([r.chunk_id for r in response.results if r.chunk_id])
         record_workspace_ids([workspace_id])
 
+        # Same verdict as search_documents and REST (#407); no fallback retry.
+        verdict = evaluate_quality(response.results, request).model_dump()
         if not response.results:
             return _structured(
                 f"No results found for: {query}",
-                {"query": query, "results": [], "workspace_id": workspace_id},
+                {
+                    "query": query,
+                    "results": [],
+                    "quality_verdict": verdict,
+                    "workspace_id": workspace_id,
+                },
             )
 
         summary = (
@@ -233,6 +241,7 @@ def _make_profile_handler(profile: "ToolProfile", workspace_id: str):
             {
                 "query": query,
                 "results": structured_results,
+                "quality_verdict": verdict,
                 "workspace_id": workspace_id,
             },
         )

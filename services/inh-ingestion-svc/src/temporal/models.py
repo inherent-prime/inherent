@@ -79,6 +79,10 @@ class DocumentIngestionInput:
     # events without one and for workflows started before this field existed.
     correlation_id: str | None = None
 
+    # Set when this run replays a dead-letter job (#370): the run first checks
+    # that the job's payload is still the current one.
+    dead_letter_job_id: int | None = None
+
 
 @dataclass
 class WorkflowResult:
@@ -126,6 +130,11 @@ class ResolveDeadLetterJobsInput:
     """
 
     document_id: str
+
+
+# Attempts Temporal makes to publish the completion event. The workflow's retry
+# policy and the activity's last-attempt check must agree on it.
+PUBLISH_COMPLETION_MAX_ATTEMPTS = 3
 
 
 @dataclass
@@ -231,6 +240,11 @@ class ExtractTextOutput:
     """
 
     text_length: int
+    # Facts about the file that are not its content (#191), e.g. an email's
+    # attachment names. Merged into processed_documents.metadata. Optional, so
+    # results recorded before this field existed still load. Keep it small: it
+    # is stored in the workflow history.
+    metadata: dict | None = None
 
 
 @dataclass
@@ -388,12 +402,12 @@ class StoreDocumentInput:
     # /v1/conversations/{external_id}/turns) that GET/DELETE resolve back to
     # this row. None for ordinary file documents.
     external_id: str | None = None
-    # Optional document-level metadata to persist verbatim into
-    # processed_documents.metadata (JSONB) -- used by ConversationMemoryWorkflow
-    # to record {"turn_count": ..., "last_flushed_at": ...} for
-    # GET /v1/conversations/{external_id}. None (default) leaves the column
-    # untouched on both insert and update, so a caller that never passes it
-    # (every existing caller) sees no behavior change.
+    # Optional document-level metadata, merged key by key into
+    # processed_documents.metadata (JSONB). ConversationMemoryWorkflow records
+    # {"turn_count": ..., "last_flushed_at": ...} for
+    # GET /v1/conversations/{external_id}; DocumentIngestionWorkflow passes on
+    # what the extractor returned (#191). None (default) leaves the column
+    # untouched on both insert and update.
     metadata: dict | None = None
 
 
@@ -580,6 +594,8 @@ class RedactTurnInput:
     turn_id: str
     text: str
     role: str | None = None
+    # Raw tags (#449); unlike role, these ARE redacted.
+    user_tags: list[str] | None = None
 
 
 @dataclass
@@ -606,6 +622,8 @@ class RedactedTurn:
     # from `enumerate(redacted_turns)`, which would shift every surviving
     # turn after a drop down by the number of drops before it.
     original_index: int = 0
+    # Tags that passed redaction, in the form they are stored in (#449).
+    user_tags: list[str] | None = None
 
 
 @dataclass
@@ -688,6 +706,53 @@ class ConversationTurnSignal:
     ts: str
     user_id: str
     client: str | None = None
+    # The conversation this turn was addressed to (#443). The workflow rejects
+    # a turn meant for a different one. None = sent by a pre-#443 trigger.
+    workspace_id: str | None = None
+    external_id: str | None = None
+    # Raw tags (#449). None = not given, so a redelivery never removes tags.
+    user_tags: list[str] | None = None
+    # When the message was published, in epoch microseconds. Orders tag edits,
+    # because the queue can deliver an old message again. 0 = unknown, oldest.
+    user_tags_at: int = 0
+
+
+@dataclass
+class ClaimConversationRunInput:
+    """Input for the claim_conversation_run activity (#444)."""
+
+    document_id: str
+    workspace_id: str
+    workflow_run_id: str
+    workflow_start_time: datetime
+
+
+@dataclass
+class FindStoredTurnsInput:
+    """Input for the find_stored_turns activity (#445)."""
+
+    document_id: str
+    workspace_id: str
+    turn_ids: list[str]
+
+
+@dataclass
+class TurnTags:
+    """The new raw tags of one stored turn (#449)."""
+
+    turn_id: str
+    user_tags: list[str]
+    user_tags_at: int = 0
+
+
+@dataclass
+class UpdateTurnTagsInput:
+    """Input for the update_turn_tags activity (#449)."""
+
+    document_id: str
+    workspace_id: str
+    user_id: str
+    turns: list[TurnTags]
 
 
 @dataclass
@@ -728,6 +793,14 @@ class ConversationMemoryInput:
     flush_idle_seconds: int = 90
     continue_as_new_turns: int = 500
     idle_finalize_seconds: int = 24 * 3600
+    # Chosen by `conversation_trigger.py` (#443). None = the run was started
+    # before #443, so its document uses the legacy id.
+    document_id: str | None = None
+    # Turns the previous run had accepted but not stored yet (#444).
+    # `resent_turns` still need the was-it-deleted check (#445). Pre-redaction
+    # text, like the `add_turn` payloads already in this workflow's history.
+    pending_turns: list[ConversationTurnSignal] = field(default_factory=list)
+    resent_turns: list[ConversationTurnSignal] = field(default_factory=list)
 
 
 @dataclass
@@ -748,6 +821,7 @@ class ConversationTurnMeta:
     turn_id: str
     ts: str
     client: str | None = None
+    user_tags_at: int = 0  # see ConversationTurnSignal
 
 
 @dataclass
@@ -777,9 +851,16 @@ class ChunkConversationOutput:
     'chunks' key `chunk_text` uses, see staging.py) so
     `store_in_postgresql`/`store_in_weaviate` read them completely
     unmodified -- only the count crosses the gRPC boundary.
+
+    already_stored_turn_ids (#444): turns left out because an earlier run of
+        this conversation stored them.
+    turn_count: turns the conversation has stored, including this flush. None
+        in histories recorded before this field existed.
     """
 
     chunk_count: int = 0
+    already_stored_turn_ids: list[str] = field(default_factory=list)
+    turn_count: int | None = None
 
 
 # =============================================================================
@@ -802,6 +883,18 @@ class PurgeWorkspaceInput:
     workspace_id: str
     operator: str
     retain_audit_logs: bool = False
+    # Set by the workflow for `record_purge_receipt` only. That activity cannot
+    # take one more argument: Temporal decodes none of them to its type when a
+    # purge from an older version sends fewer.
+    uploaded_files_bucket: str | None = None
+
+
+@dataclass
+class UploadedFilesCheck:
+    """What a purge found in object storage. No bucket: it could not check (#464)."""
+
+    bucket: str | None = None
+    left: int = 0
 
 
 @dataclass
@@ -813,6 +906,8 @@ class PurgeWorkspaceResult:
     exists to produce. A non-zero entry means that store still has rows for
     this workspace and the operator should re-run the purge (every step is
     idempotent, so re-running is always safe).
+
+    `uploaded_files_bucket` is the only bucket that `residue` speaks for.
     """
 
     workspace_id: str
@@ -822,3 +917,4 @@ class PurgeWorkspaceResult:
     revoked_api_keys: int
     cancelled_ingestion_workflows: int
     audit_logs_purged: bool
+    uploaded_files_bucket: str | None = None

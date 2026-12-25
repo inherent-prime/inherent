@@ -1,5 +1,6 @@
 """Extended tests for Weaviate service."""
 
+import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -18,6 +19,7 @@ class TestWeaviateServiceExtended:
         settings = MagicMock(spec=Settings)
         settings.weaviate_url = "http://localhost:8080"
         settings.weaviate_api_key = None
+        settings.weaviate_grpc_port = 50051
         return settings
 
     @pytest.fixture
@@ -148,10 +150,14 @@ class TestWeaviateServiceExtended:
         mock_obj = MagicMock()
         mock_obj.uuid = "uuid1"
         mock_obj.metadata.score = 0.8
-        mock_obj.properties = {"content": "text"}
+        mock_obj.properties = {"content": "text", "workspace_id": "ws1"}
+        # Shares the word "ws1": Weaviate's word filter lets it through (#223).
+        other_workspace = MagicMock(
+            uuid="uuid2", properties={"content": "secret", "workspace_id": "ws1-b"}
+        )
 
         mock_results = MagicMock()
-        mock_results.objects = [mock_obj]
+        mock_results.objects = [other_workspace, mock_obj]
         mock_collection.query.bm25.return_value = mock_results
 
         results = await weaviate_service.search_chunks("query", "ws1")
@@ -192,9 +198,12 @@ class TestWeaviateServiceExtended:
         mock_collection = MagicMock()
         weaviate_service.client.collections.get.return_value = mock_collection
 
-        mock_result = MagicMock()
-        mock_result.successful = 10
-        mock_collection.data.delete_many.return_value = mock_result
+        mock_collection.query.fetch_objects.return_value.objects = [
+            MagicMock(uuid=uuid.uuid4(), properties={"document_id": "doc1"}) for i in range(10)
+        ]
+        mock_collection.data.delete_many.return_value = MagicMock(
+            matches=10, successful=10, failed=0
+        )
 
         count = await weaviate_service.delete_document_chunks("doc1")
 
