@@ -85,6 +85,10 @@ The cap is the spec's `max_size_bytes`, or the global 50 MB when unset.
 | mp3, wav, m4a | 50 MiB | `AUDIO_MAX_SIZE_BYTES` (#431) |
 | Every other format | 50 MiB | Global `MAX_UPLOAD_SIZE_BYTES` |
 
+EPUB and ODT files are ZIP archives, so ingestion also limits what they
+expand to: 20 MB of markup and 1,000,000 tags per file, counted while reading.
+A file over either limit is marked `failed` with the cause.
+
 Audio has its own cap so raising the global cap never admits longer
 recordings. How much audio fits in 50 MiB depends on the encoding:
 
