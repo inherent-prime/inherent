@@ -332,24 +332,48 @@ class TestSearchWeaviateBM25:
         assert results == []
 
     @pytest.mark.asyncio
+    async def test_document_ids_asks_for_more_rows_when_similar_ids_fill_the_page(
+        self, search_service
+    ):
+        """#223: foreign rows must not leave the page short of existing matches."""
+        collection = _get_workspace_collection_name("ws1")
+
+        def row(document_id: str, index: int) -> dict:
+            return {
+                "document_id": document_id,
+                "original_filename": "f.txt",
+                "content": "text",
+                "chunk_index": index,
+                "_additional": {"id": f"{document_id}-{index}", "score": "0.9"},
+            }
+
+        rows = [row("conv-ws-chat-2", i) for i in range(150)] + [row("conv-ws-chat", 0)]
+
+        async def post(path, json):
+            limit = int(re.search(r"limit: (\d+)", json["query"]).group(1))
+            response = MagicMock(status_code=200)
+            response.json.return_value = {"data": {"Get": {collection: rows[:limit]}}}
+            return response
+
+        search_service._client = MagicMock(post=AsyncMock(side_effect=post))
+        request = SearchRequest(
+            query="test", limit=5, document_ids=["conv-ws-chat"], search_mode="keyword"
+        )
+
+        results = await search_service._search_weaviate("ws1", "u1", request)
+
+        assert [r.document_id for r in results] == ["conv-ws-chat"]
+
+    @pytest.mark.asyncio
     async def test_document_ids_excludes_token_colliding_foreign_document(self, search_service):
-        """#218 follow-up: Weaviate's `where: ContainsAny` on `document_id` is a
-        TOKEN match, not an exact match -- `document_id` is `DataType.TEXT`
-        with Weaviate's default `word` tokenization (see
-        services/inh-ingestion-svc/src/services/weaviate.py
-        `_get_chunk_properties`). A hyphenated UUID such as
-        "d48ddf8d-7758-4af6-8319-d4c0d29518ac" tokenizes into five pieces
-        (d48ddf8d, 7758, 4af6, 8319, d4c0d29518ac); ContainsAny matches if
-        ANY token matches, so a chunk belonging to a DIFFERENT document that
-        merely shares one token (here "7758") can come back from Weaviate.
-        The public API must never silently return a document the caller did
-        not ask for -- this test fails without the exact client-side
-        document_id post-filter in _search_weaviate.
+        """#218/#223: on collections with the word index, a filter for
+        "conv-ws-chat" also returns "conv-ws-chat-2". The search must never
+        return a document the caller did not ask for.
         """
         workspace_id = "ws1"
         user_id = "u1"
-        requested_id = "d48ddf8d-7758-4af6-8319-d4c0d29518ac"
-        foreign_id = "aaaaaaaa-7758-bbbb-cccc-dddddddddddd"  # shares the "7758" token
+        requested_id = "conv-ws-chat"
+        foreign_id = "conv-ws-chat-2"
         request = SearchRequest(query="test", limit=5, document_ids=[requested_id])
 
         collection_name = _get_workspace_collection_name(workspace_id)

@@ -12,7 +12,7 @@ API_KEY = os.environ.get("INTEGRATION_API_KEY", "ink_dev_local_key_001")
 
 
 def test_live_identity_and_admin_surfaces() -> None:
-    """Prove compose enables admin and seeded identity flows through real storage."""
+    """The seeded workspace key can identify itself but cannot list the whole stack."""
     try:
         health = httpx.get(f"{API_URL}/health", timeout=5)
     except httpx.HTTPError as exc:
@@ -22,11 +22,13 @@ def test_live_identity_and_admin_surfaces() -> None:
 
     headers = {"X-API-Key": API_KEY}
     whoami = httpx.get(f"{API_URL}/v1/whoami", headers=headers, timeout=10)
-    workspaces = httpx.get(f"{API_URL}/v1/admin/workspaces", headers=headers, timeout=10)
-    keys = httpx.get(f"{API_URL}/v1/admin/keys", headers=headers, timeout=10)
+    assert whoami.status_code == 200
+    identity = whoami.json()
+    assert identity["workspace_id"]
+    assert identity["workspace_ids"] == [identity["workspace_id"]]
 
-    assert whoami.status_code == workspaces.status_code == keys.status_code == 200
-    assert whoami.json()["workspace_id"] in whoami.json()["workspace_ids"]
-    assert whoami.json()["workspace_id"] in {row["workspace_id"] for row in workspaces.json()}
-    assert whoami.json()["key_id"] in {row["key_id"] for row in keys.json()}
-    assert "key_hash" not in keys.text
+    # Compose enables both routes. A disabled route would return 404.
+    for path in ("/v1/admin/workspaces", "/v1/admin/keys"):
+        response = httpx.get(f"{API_URL}{path}", headers=headers, timeout=10)
+        assert response.status_code == 403, f"{path} returned {response.status_code}"
+        assert "key_hash" not in response.text

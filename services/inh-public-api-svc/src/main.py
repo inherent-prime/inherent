@@ -162,6 +162,19 @@ def create_app() -> FastAPI:
     return app
 
 
+def uvicorn_config(app: FastAPI) -> uvicorn.Config:
+    """In production uvicorn must not install its own text handlers: its lines
+    then reach the JSON handler from configure_logging.
+    """
+    return uvicorn.Config(
+        app,
+        host="0.0.0.0",  # nosec B104
+        port=settings.effective_api_port,
+        log_level=settings.log_level.lower(),
+        log_config=None if settings.is_production else uvicorn.config.LOGGING_CONFIG,
+    )
+
+
 async def run_api_server() -> None:
     """Run the REST API server."""
     app = create_app()
@@ -172,13 +185,7 @@ async def run_api_server() -> None:
 
         start_http_server(settings.metrics_port)
         logger.info("Prometheus metrics server started", port=settings.metrics_port)
-    config = uvicorn.Config(
-        app,
-        host="0.0.0.0",  # nosec B104
-        port=settings.effective_api_port,
-        log_level=settings.log_level.lower(),
-    )
-    server = uvicorn.Server(config)
+    server = uvicorn.Server(uvicorn_config(app))
     await server.serve()
 
 

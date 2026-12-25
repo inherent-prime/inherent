@@ -78,6 +78,7 @@ async def test_db_create_pending_returns_true_on_insert():
         yield session
 
     db.get_session = _gs
+    db._workspace_is_purged = lambda *_: False
 
     created = await db.create_pending_document(
         document_id="doc-1",
@@ -138,6 +139,7 @@ class TestCreatePendingDocumentClaimsFencingToken:
             yield session
 
         db.get_session = _gs
+        db._workspace_is_purged = lambda *_: False
         return db, executed
 
     @pytest.mark.asyncio

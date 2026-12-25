@@ -159,23 +159,23 @@ class StagingService:
 
         logger.debug("Cleaned up staging", workflow_run_id=workflow_run_id)
 
-    def cleanup_stale(self, max_age_hours: int = 1) -> int:
-        """Delete staging rows older than max_age_hours. Safety net for crashed workflows.
+    def list_old_runs(self, min_age: timedelta) -> list[tuple[str, datetime]]:
+        """List runs whose newest staging row is older than min_age, with that row's time.
 
-        Returns:
-            Number of rows deleted.
+        Age alone does not make a run dead: the caller must check that it has
+        ended before calling ``cleanup`` (#370).
         """
-        cutoff = datetime.now(UTC) - timedelta(hours=max_age_hours)
         with self._db.get_session() as session:
-            result = session.execute(
-                text("DELETE FROM ingestion_staging WHERE created_at < :cutoff"),
-                {"cutoff": cutoff},
-            )
-            session.commit()
-            deleted = int(result.rowcount or 0)
-
-        if deleted > 0:
-            logger.info(
-                "Cleaned up stale staging rows", deleted=deleted, max_age_hours=max_age_hours
-            )
-        return deleted
+            rows = session.execute(
+                text(
+                    """
+                    SELECT workflow_run_id, MAX(created_at) AS newest
+                    FROM ingestion_staging
+                    GROUP BY workflow_run_id
+                    HAVING MAX(created_at) < :cutoff
+                    ORDER BY newest
+                    """
+                ),
+                {"cutoff": datetime.now(UTC) - min_age},
+            ).fetchall()
+        return [(row.workflow_run_id, row.newest) for row in rows]

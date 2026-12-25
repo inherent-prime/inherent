@@ -15,6 +15,7 @@ Weaviate or TEI is required.
 
 from __future__ import annotations
 
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -127,6 +128,9 @@ async def test_delete_graceful_swallows_delete_error(mock_settings):
 
     collection = MagicMock()
     tenant_collection = MagicMock()
+    tenant_collection.query.fetch_objects.return_value.objects = [
+        MagicMock(uuid=uuid.uuid4(), properties={"document_id": "doc-1"})
+    ]
     tenant_collection.data.delete_many.side_effect = Exception("delete failed")
     collection.with_tenant.return_value = tenant_collection
     service.client.collections.get.return_value = collection
@@ -148,6 +152,9 @@ async def test_delete_with_tenant_propagates_error(mock_settings):
 
     collection = MagicMock()
     tenant_collection = MagicMock()
+    tenant_collection.query.fetch_objects.return_value.objects = [
+        MagicMock(uuid=uuid.uuid4(), properties={"document_id": "doc-1"})
+    ]
     tenant_collection.data.delete_many.side_effect = Exception("delete failed")
     collection.with_tenant.return_value = tenant_collection
     service.client.collections.get.return_value = collection

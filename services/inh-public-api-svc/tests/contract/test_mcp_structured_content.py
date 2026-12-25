@@ -66,13 +66,13 @@ def _search_response() -> SearchResponse:
 
 
 @contextmanager
-def _search_patches(workspace_ids: list[str]):
+def _search_patches(workspace_ids: list[str], response: SearchResponse | None = None):
     """One owned workspace by default -> a single-workspace search, which is
     the case that mints an ``event_id`` (capture enabled, write succeeds)."""
     db = AsyncMock()
     db.get_user_workspace_ids = AsyncMock(return_value=workspace_ids)
     search = AsyncMock()
-    search.search = AsyncMock(return_value=_search_response())
+    search.search = AsyncMock(return_value=response or _search_response())
     with ExitStack() as stack:
         stack.enter_context(patch.object(mcp_server, "get_database", AsyncMock(return_value=db)))
         stack.enter_context(
@@ -159,6 +159,25 @@ class TestHttpStructuredContent:
         assert result.structuredContent is not None
         assert result.structuredContent["event_id"] is None
         assert sorted(result.structuredContent["workspaces_searched"]) == ["ws-1", "ws-2"]
+
+    async def test_search_says_when_nothing_is_relevant(self):
+        """The same verdict REST returns, so an agent can answer "not found" (#407)."""
+        response = _search_response()
+        response.results = [
+            response.results[0].model_copy(update={"score": 0.74, "vector_similarity": 0.74})
+        ]
+        with _search_patches(["ws-1"], response):
+            result = await _call_http("search_documents", {"query": "souffle recipe"}, _key())
+
+        verdict = result.structuredContent["quality_verdict"]
+        assert verdict["verdict"] == "insufficient_evidence"
+        assert verdict["reason_code"] == "no_relevant_results"
+        # Flagged, not removed.
+        assert len(result.structuredContent["results"]) == 1
+
+    @pytest.mark.parametrize("name", ["search_documents", "search_memory"])
+    async def test_description_says_to_check_the_verdict(self, name):
+        assert "Check quality_verdict before citing" in mcp_server._TOOLS[name].description
 
     async def test_error_result_keeps_error_class_shape(self):
         with _search_patches(["ws-1"]):

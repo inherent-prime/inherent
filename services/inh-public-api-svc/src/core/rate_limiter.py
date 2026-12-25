@@ -5,6 +5,7 @@ Supports per-key rate limiting with configurable limits and windows.
 """
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -25,8 +26,12 @@ class RateLimitInfo:
 
     @property
     def reset_in_seconds(self) -> int:
-        """Seconds until the rate limit resets."""
-        return max(0, int(self.reset_at - time.time()))
+        """Whole seconds until the rate limit resets, rounded up.
+
+        Sent as Retry-After, so rounding down would tell the client to retry
+        while it is still blocked.
+        """
+        return max(0, math.ceil(self.reset_at - time.time()))
 
 
 @dataclass
@@ -73,7 +78,6 @@ class _BucketState:
 
     tokens: float
     last_update: float
-    window_start: float
 
 
 class InMemoryBackend:
@@ -108,7 +112,7 @@ class InMemoryBackend:
             if bucket.tokens >= 1.0:
                 bucket.tokens -= 1.0
                 remaining = int(bucket.tokens)
-                reset_at = bucket.window_start + window_seconds
+                reset_at = self._reset_at(bucket, limit, window_seconds)
 
                 return RateLimitResult(
                     allowed=True,
@@ -121,7 +125,7 @@ class InMemoryBackend:
                 )
             else:
                 # Rate limited
-                reset_at = bucket.window_start + window_seconds
+                reset_at = self._reset_at(bucket, limit, window_seconds)
                 return RateLimitResult(
                     allowed=False,
                     info=RateLimitInfo(
@@ -142,7 +146,7 @@ class InMemoryBackend:
             return RateLimitInfo(
                 limit=limit,
                 remaining=int(bucket.tokens),
-                reset_at=bucket.window_start + window_seconds,
+                reset_at=self._reset_at(bucket, limit, window_seconds),
                 window_seconds=window_seconds,
             )
 
@@ -152,7 +156,6 @@ class InMemoryBackend:
             self._buckets[key] = _BucketState(
                 tokens=float(limit),
                 last_update=now,
-                window_start=now,
             )
         return self._buckets[key]
 
@@ -173,9 +176,13 @@ class InMemoryBackend:
         bucket.tokens = min(float(limit), bucket.tokens + tokens_to_add)
         bucket.last_update = now
 
-        # Reset window if we've fully refilled
-        if bucket.tokens >= limit:
-            bucket.window_start = now
+    @staticmethod
+    def _reset_at(bucket: _BucketState, limit: int, window_seconds: int) -> float:
+        """When an empty bucket gets its next token, or a non-empty one is full again."""
+        if limit <= 0:
+            return bucket.last_update + window_seconds  # never refills
+        missing = (1.0 if bucket.tokens < 1.0 else float(limit)) - bucket.tokens
+        return bucket.last_update + missing * window_seconds / limit
 
     async def _cleanup_stale_buckets(self, window_seconds: int) -> None:
         """Remove buckets that haven't been used recently."""
@@ -198,10 +205,9 @@ class RedisBackend:
     Unlike InMemoryBackend, state is shared across all API instances, so the
     effective limit does not multiply by the number of autoscaled workers (#5).
 
-    Uses an atomic ``INCR`` (+ ``EXPIRE`` on the first hit of a window) — the
-    canonical distributed counter. ``INCR`` is atomic, and expiry is (re)applied
-    whenever the key has none, so a crash between INCR and EXPIRE can never leave
-    a key that counts forever.
+    The first hit creates the counter together with its expiry, in the same
+    transaction that counts it. So no key can count forever, and concurrent
+    first hits cannot push the end of the window back.
     """
 
     def __init__(self, redis_client: Any, key_prefix: str = "ratelimit:") -> None:
@@ -213,13 +219,17 @@ class RedisBackend:
 
     async def check_and_consume(self, key: str, limit: int, window_seconds: int) -> RateLimitResult:
         bucket = self._bucket_key(key, window_seconds)
-        count = int(await self._redis.incr(bucket))
-
-        ttl = int(await self._redis.ttl(bucket))
-        if ttl < 0:
-            # No expiry set yet (first hit, or a prior crash before EXPIRE).
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.set(bucket, 0, ex=window_seconds, nx=True)
+            pipe.incr(bucket)
+            # Milliseconds: TTL rounds to whole seconds and can end before the key does.
+            pipe.pttl(bucket)
+            _, raw_count, raw_ttl = await pipe.execute()
+        count, ttl_ms = int(raw_count), int(raw_ttl)
+        if ttl_ms < 0:
+            # Left without an expiry by an older version that crashed half way.
             await self._redis.expire(bucket, window_seconds)
-            ttl = window_seconds
+            ttl_ms = window_seconds * 1000
 
         allowed = count <= limit
         remaining = max(0, limit - count)
@@ -228,7 +238,7 @@ class RedisBackend:
             info=RateLimitInfo(
                 limit=limit,
                 remaining=remaining,
-                reset_at=time.time() + ttl,
+                reset_at=time.time() + ttl_ms / 1000,
                 window_seconds=window_seconds,
             ),
         )
@@ -237,11 +247,11 @@ class RedisBackend:
         bucket = self._bucket_key(key, window_seconds)
         raw = await self._redis.get(bucket)
         count = int(raw) if raw is not None else 0
-        ttl = int(await self._redis.ttl(bucket))
+        ttl_ms = int(await self._redis.pttl(bucket))
         return RateLimitInfo(
             limit=limit,
             remaining=max(0, limit - count),
-            reset_at=time.time() + (ttl if ttl > 0 else window_seconds),
+            reset_at=time.time() + (ttl_ms / 1000 if ttl_ms > 0 else window_seconds),
             window_seconds=window_seconds,
         )
 

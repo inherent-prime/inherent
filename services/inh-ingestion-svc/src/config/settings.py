@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     # Weaviate Configuration
     weaviate_url: str = Field(..., alias="WEAVIATE_URL")
     weaviate_api_key: str | None = Field(None, alias="WEAVIATE_API_KEY")
+    # On the same host as WEAVIATE_URL. Compose publishes it as 15051 on the host.
+    weaviate_grpc_port: int = Field(50051, ge=1, le=65535, alias="WEAVIATE_GRPC_PORT")
 
     # GCP Configuration (only needed when using GCS storage or Pub/Sub MQ)
     gcp_project_id: str = Field("", alias="GCP_PROJECT_ID")
@@ -87,6 +89,10 @@ class Settings(BaseSettings):
     # Topic names (same across all backends)
     mq_upload_topic: str = Field("core.document.uploaded.v1", alias="MQ_UPLOAD_TOPIC")
     mq_completion_topic: str = Field("core.document.processed.v1", alias="MQ_COMPLETION_TOPIC")
+    # Announces a finished workspace purge (#450). Empty disables it.
+    mq_workspace_purged_topic: str = Field(
+        "core.workspace.purged.v1", alias="MQ_WORKSPACE_PURGED_TOPIC"
+    )
 
     # Consumer group for this service
     mq_consumer_group: str = Field("ingestion-workers", alias="MQ_CONSUMER_GROUP")
@@ -355,6 +361,10 @@ class Settings(BaseSettings):
 
     # Port for Prometheus metrics server (worker mode only; standalone uses /metrics route)
     metrics_port: int = Field(9090, alias="METRICS_PORT")
+
+    # Delete the stored chunks of never-indexed failed documents after this many
+    # days (#454). 0 = never. Deleting cannot be undone.
+    failed_chunk_retention_days: int = Field(0, ge=0, alias="FAILED_CHUNK_RETENTION_DAYS")
 
     # =========================================================================
     # Image OCR limits (#432) — only used when the `ocr` extra is installed

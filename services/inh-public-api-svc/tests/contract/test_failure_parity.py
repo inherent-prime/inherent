@@ -1742,3 +1742,158 @@ class TestChunkEmptyContentParity:
 
         assert response.status_code == 422
         db.append_document_chunk.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Upload: one file sent through both surfaces, and what each one stored
+# ---------------------------------------------------------------------------
+
+
+async def _upload_on_both_surfaces(filename: str, content: str, content_type: str | None):
+    """Send the same upload over REST and MCP.
+
+    Returns ``(rest_response, mcp_text, databases, queues)``; the last two hold
+    one mock per surface, in the same order.
+    """
+    dbs, mqs = [], []
+    for _ in range(2):
+        db = _mock_db()
+        db.get_document_id_by_content_hash = AsyncMock(return_value=None)
+        db.get_document_id_by_filename = AsyncMock(return_value=None)
+        dbs.append(db)
+        mqs.append(AsyncMock())
+    storage = MagicMock()
+    storage.generate_key.return_value = f"{WS}/fake-uuid/{filename}"
+    storage.upload_file = AsyncMock()
+    storage.build_storage_url.return_value = "s3://docs/x"
+    storage._bucket = "docs"
+
+    write_key = _write_key()
+    application = create_app()
+    application.dependency_overrides[resolve_workspace_write] = lambda: ResolvedAuth(
+        key_info=write_key, workspace_id=WS
+    )
+    application.dependency_overrides[get_database] = lambda: dbs[0]
+    mcp_arguments = {"api_key": "ink_k", "filename": filename, "content": content}
+    if content_type is not None:
+        mcp_arguments["content_type"] = content_type
+    with (
+        patch("src.services.document_intake.get_storage_service", return_value=storage),
+        patch("src.services.document_intake.get_mq_service", AsyncMock(side_effect=mqs)) as mq,
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://test"
+        ) as ac:
+            rest_response = await ac.post(
+                "/v1/documents",
+                headers={"X-API-Key": "ink_test_key"},
+                files={
+                    "file": (
+                        filename,
+                        content.encode(),
+                        content_type or "application/octet-stream",
+                    )
+                },
+            )
+        mq.side_effect = [mqs[1]]
+        mcp_result = await _call_mcp_tool("upload_document", mcp_arguments, dbs[1])
+    return rest_response, mcp_result[0].text, dbs, mqs
+
+
+class TestUploadNotebookParity:
+    """#123: a notebook is stored as a notebook on both surfaces, including
+    when the client labels it as the plain JSON it also is."""
+
+    @pytest.mark.parametrize("content_type", [None, "application/json", "application/x-ipynb+json"])
+    async def test_notebook_stored_with_its_own_type(self, content_type):
+        rest, mcp_text, dbs, mqs = await _upload_on_both_surfaces(
+            "analysis.ipynb", '{"cells": [], "nbformat": 4}', content_type
+        )
+        assert rest.status_code == 201
+        assert rest.json()["mime_type"] == "application/x-ipynb+json"
+        assert '"mime_type":"application/x-ipynb+json"' in mcp_text
+        for db, mq in zip(dbs, mqs, strict=True):
+            row = db.create_or_reset_pending_document.await_args.kwargs
+            assert row["content_type"] == "application/x-ipynb+json"
+            message = mq.publish.await_args.args[1]
+            assert message["content_type"] == "application/x-ipynb+json"
+
+    async def test_other_json_is_still_rest_only(self):
+        rest, mcp_text, _, _ = await _upload_on_both_surfaces("a.json", "{}", "application/json")
+        assert rest.status_code == 201
+        assert rest.json()["mime_type"] == "application/json"
+        assert "Error" in mcp_text
+
+
+class TestUploadEmailAsPlainText:
+    """#191: an `.eml` labelled text/plain must not be indexed as raw MIME
+    source, which holds the attachment names and the encoded attachments."""
+
+    @pytest.mark.parametrize("content_type", [None, "text/plain"])
+    async def test_rest_reads_it_as_email_and_mcp_refuses_it(self, content_type):
+        rest, mcp_text, dbs, mqs = await _upload_on_both_surfaces(
+            "mail.eml", "From: a@example.com\nSubject: Hi\n\nBody", content_type
+        )
+        assert rest.status_code == 201
+        assert rest.json()["mime_type"] == "message/rfc822"
+        assert mqs[0].publish.await_args.args[1]["content_type"] == "message/rfc822"
+
+        assert mcp_text.startswith("Error:")
+        assert "POST /v1/documents" in mcp_text
+        dbs[1].create_or_reset_pending_document.assert_not_awaited()
+
+
+class TestRefreshKeepsMetadata:
+    """#191: refresh re-reads the same file, so stored metadata must survive."""
+
+    async def test_rest_and_mcp_refresh_ask_to_keep_it(self):
+        write_key = _write_key()
+        rest_db, mcp_db = _mock_db(), _mock_db()
+        application = create_app()
+        application.dependency_overrides[resolve_workspace_write] = lambda: ResolvedAuth(
+            key_info=write_key, workspace_id=WS
+        )
+        application.dependency_overrides[get_database] = lambda: rest_db
+        mq = AsyncMock()
+        with (
+            patch("src.api.v1.documents.get_mq_service", AsyncMock(return_value=mq)),
+            patch("src.services.mq.get_mq_service", AsyncMock(return_value=mq)),
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=application), base_url="http://test"
+            ) as ac:
+                response = await ac.post(
+                    "/v1/documents/doc-1/refresh", headers={"X-API-Key": "ink_test_key"}
+                )
+            await _call_mcp_tool(
+                "refresh_stale_source", {"api_key": "ink_k", "document_id": "doc-1"}, mcp_db
+            )
+        assert response.status_code < 300
+        for db in (rest_db, mcp_db):
+            kwargs = db.create_or_reset_pending_document.await_args.kwargs
+            assert kwargs["keep_metadata"] is True
+
+    async def test_upload_does_not_keep_it(self):
+        """A re-upload is a new file; the old file's metadata must not stay."""
+        _, _, dbs, _ = await _upload_on_both_surfaces("a.txt", "hello", "text/plain")
+        for db in dbs:
+            kwargs = db.create_or_reset_pending_document.await_args.kwargs
+            assert not kwargs.get("keep_metadata")
+
+
+class TestUploadJunkFileParity:
+    """#162: both surfaces refuse the same names with the same reason and
+    store nothing, whatever content type was declared."""
+
+    @pytest.mark.parametrize("content_type", [None, "text/plain", "application/x-unknown"])
+    @pytest.mark.parametrize(
+        "filename", [".DS_Store", "Thumbs.db", "desktop.ini", "._report.md", "~$report.docx"]
+    )
+    async def test_junk_file_refused(self, filename, content_type):
+        rest, mcp_text, dbs, mqs = await _upload_on_both_surfaces(filename, "x", content_type)
+        assert rest.status_code == 400
+        assert filename in rest.json()["detail"]
+        assert mcp_text == f"Error: {rest.json()['detail']}"
+        for db, mq in zip(dbs, mqs, strict=True):
+            db.create_or_reset_pending_document.assert_not_awaited()
+            mq.publish.assert_not_awaited()

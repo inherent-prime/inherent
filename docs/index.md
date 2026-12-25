@@ -9,7 +9,7 @@ and retrieval layer for a private RAG system, exposed over REST and MCP.
 You connect sources — plain text, Markdown, CSV, HTML, PDF, JSON, DOCX,
 XLSX, PPTX, images via OCR (PNG/JPEG/WebP/TIFF/BMP), EML, EPUB, RTF, ODT,
 YAML/TOML/XML, source code
-(Python, JS/TS, Go, Java, Rust, and more), SRT/WebVTT transcripts, audio
+(Python, JS/TS, Go, Java, Rust, and more), Jupyter notebooks, SRT/WebVTT transcripts, audio
 (MP3/WAV/M4A via optional ASR) — see the
 full [supported file types](reference/file-types.md) list — and Inherent
 extracts, chunks, embeds, stores, and serves retrieval with citations,

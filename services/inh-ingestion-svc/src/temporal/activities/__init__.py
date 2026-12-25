@@ -13,16 +13,24 @@ from src.temporal.activities.chunk_edit import (
 from src.temporal.activities.cleanup import cleanup_staging
 from src.temporal.activities.completion import publish_completion
 from src.temporal.activities.conversation_chunk import chunk_conversation
+from src.temporal.activities.conversation_run import (
+    claim_conversation_run,
+    find_stored_turns,
+    update_turn_tags,
+)
 from src.temporal.activities.dead_letter import record_dead_letter, resolve_dead_letter_jobs
 from src.temporal.activities.extract import extract_text
 from src.temporal.activities.fetch import fetch_document
 from src.temporal.activities.purge import (
     cancel_inflight_ingestion,
+    count_uploaded_files,
     mark_workspace_purged,
     mark_workspace_purging,
+    publish_workspace_purged,
     purge_audit_logs,
     purge_postgres_documents,
     purge_postgres_side_tables,
+    purge_uploaded_files,
     purge_weaviate_collection,
     record_purge_receipt,
     revoke_workspace_api_keys,
@@ -56,6 +64,9 @@ __all__ = [
     # Conversation ingestion activities (#306, #307)
     "redact_turns",
     "chunk_conversation",
+    "claim_conversation_run",
+    "find_stored_turns",
+    "update_turn_tags",
     # Vertical pack tagging (inherent#390)
     "tag_chunks",
     # Workspace purge (inherent#395)
@@ -67,6 +78,9 @@ __all__ = [
     "revoke_workspace_api_keys",
     "purge_weaviate_collection",
     "purge_audit_logs",
+    "purge_uploaded_files",
+    "count_uploaded_files",
     "verify_purge",
     "record_purge_receipt",
+    "publish_workspace_purged",
 ]

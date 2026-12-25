@@ -9,6 +9,7 @@ Covers:
 
 from __future__ import annotations
 
+import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -63,9 +64,12 @@ class TestDeleteDocumentChunksGraceful:
         weaviate_service.client.collections.get.return_value = mock_collection
         mock_collection.with_tenant.return_value = mock_tenant_collection
 
-        mock_result = MagicMock()
-        mock_result.successful = 3
-        mock_tenant_collection.data.delete_many.return_value = mock_result
+        mock_tenant_collection.query.fetch_objects.return_value.objects = [
+            MagicMock(uuid=uuid.uuid4(), properties={"document_id": "doc_test"}) for i in range(3)
+        ]
+        mock_tenant_collection.data.delete_many.return_value = MagicMock(
+            matches=3, successful=3, failed=0
+        )
 
         success, count = await weaviate_service.delete_document_chunks_graceful(
             workspace_id="ws_test",
@@ -124,9 +128,7 @@ class TestDeleteDocumentChunksGraceful:
         weaviate_service.client.collections.get.return_value = mock_collection
         mock_collection.with_tenant.return_value = mock_tenant_collection
 
-        mock_result = MagicMock()
-        mock_result.successful = 0
-        mock_tenant_collection.data.delete_many.return_value = mock_result
+        mock_tenant_collection.query.fetch_objects.return_value.objects = []
 
         success, count = await weaviate_service.delete_document_chunks_graceful(
             workspace_id="ws1",

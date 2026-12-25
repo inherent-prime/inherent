@@ -1,8 +1,8 @@
-"""Audio extract_text runs on the ASR task queue in a real Temporal env (#429).
+"""Audio and image extract_text run on their own task queues in a real Temporal env (#429, #446).
 
 Runs the real DocumentIngestionWorkflow (sandbox, ``workflow.patched``,
 activity routing) on Temporal's time-skipping test server with stub
-activities. Two workers poll the main queue and ``<queue>-asr``; each
+activities. Workers poll the main queue, ``<queue>-asr`` and ``<queue>-ocr``; each
 ``extract_text`` stub records which queue it ran on. Like the other files in
 tests/temporal/, this needs the conftest Postgres fixtures and the Temporal
 test-server download.
@@ -37,7 +37,7 @@ from src.temporal.models import (
     StoreDocumentOutput,
     UpdateStatsInput,
 )
-from src.temporal.task_queues import asr_task_queue
+from src.temporal.task_queues import asr_task_queue, ocr_task_queue
 from src.temporal.workflows.document_ingestion import DocumentIngestionWorkflow
 
 TASK_QUEUE = "ingestion-asr-routing-test"
@@ -141,7 +141,7 @@ def _input(content_type: str, filename: str) -> DocumentIngestionInput:
 
 
 @pytest.mark.asyncio
-async def test_audio_extract_runs_on_asr_queue_and_other_types_do_not():
+async def test_audio_and_image_extract_run_on_their_own_queues():
     _extract_queues.clear()
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with (
@@ -157,8 +157,19 @@ async def test_audio_extract_runs_on_asr_queue_and_other_types_do_not():
                 activities=[_extract],
                 max_concurrent_activities=1,
             ),
+            Worker(
+                env.client,
+                task_queue=ocr_task_queue(TASK_QUEUE),
+                activities=[_extract],
+                max_concurrent_activities=2,
+            ),
         ):
-            for content_type, filename in (("audio/mpeg", "a.mp3"), ("text/plain", "a.txt")):
+            for content_type, filename in (
+                ("audio/mpeg", "a.mp3"),
+                ("image/tiff", "a.tiff"),
+                ("application/octet-stream", "a.png"),
+                ("text/plain", "a.txt"),
+            ):
                 result = await env.client.execute_workflow(
                     DocumentIngestionWorkflow.run,
                     _input(content_type, filename),
@@ -167,4 +178,9 @@ async def test_audio_extract_runs_on_asr_queue_and_other_types_do_not():
                 )
                 assert result.success is True, result
 
-    assert _extract_queues == [asr_task_queue(TASK_QUEUE), TASK_QUEUE]
+    assert _extract_queues == [
+        asr_task_queue(TASK_QUEUE),
+        ocr_task_queue(TASK_QUEUE),
+        ocr_task_queue(TASK_QUEUE),
+        TASK_QUEUE,
+    ]

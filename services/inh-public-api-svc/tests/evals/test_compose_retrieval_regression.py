@@ -37,10 +37,10 @@ from inh_contracts.file_types import get_spec_for_upload, mime_type_for_extensio
 
 from src.services.ranking_metrics import mrr, ndcg_at_k, recall_at_k
 from tests.evals.eval_gate import (
-    effective_tolerance,
     find_regressions,
     format_regressions,
     load_metrics,
+    metric_tolerances,
 )
 
 # ``eval_gate`` is what CI's hard-gate step selects on, and this is the ONLY
@@ -68,13 +68,17 @@ BASELINE_PATH = Path(__file__).resolve().parent / "corpus" / "retrieval_baseline
 EVAL_GATE_TOLERANCE = float(os.environ.get("EVAL_GATE_TOLERANCE", "0.02"))
 
 
-def _write_and_summarize(summary: dict[str, dict[str, float]], num_queries: int) -> list:
+def _write_and_summarize(
+    summary: dict[str, dict[str, float]], num_queries: int, num_answer_queries: int
+) -> list:
     """Persist metrics to EVAL_REPORT, print a baseline diff, return regressions.
 
     Writing the report is best-effort (never raises, so it cannot break the
     eval run itself); computing regressions is not -- the caller asserts on it.
     ``num_queries`` is the gated golden-query count (abstention excluded, see
-    module docstring) used to derive each metric's effective tolerance (#236).
+    module docstring) used to derive each metric's effective tolerance (#236);
+    ``num_answer_queries`` is the same for ``answer@5``, which only averages
+    over the queries that name an answer text (#199).
     """
     try:
         Path(EVAL_REPORT_PATH).write_text(json.dumps(summary, indent=2, sort_keys=True))
@@ -100,14 +104,12 @@ def _write_and_summarize(summary: dict[str, dict[str, float]], num_queries: int)
     # Per-metric tolerance derived from corpus resolution (#236): the metric
     # names the baseline actually tracks, gated at max(EVAL_GATE_TOLERANCE,
     # min_detectable_delta(metric, num_queries)).
-    metric_names = {metric for metrics in baseline.values() for metric in metrics}
-    tolerances = {
-        metric: effective_tolerance(metric, num_queries, floor=EVAL_GATE_TOLERANCE)
-        for metric in metric_names
-    }
+    tolerances = metric_tolerances(
+        baseline, num_queries, num_answer_queries, floor=EVAL_GATE_TOLERANCE
+    )
     print(
         "[retrieval-eval] effective tolerances "
-        f"(n={num_queries}, floor={EVAL_GATE_TOLERANCE}): {tolerances}"
+        f"(n={num_queries}, answer n={num_answer_queries}, floor={EVAL_GATE_TOLERANCE}): {tolerances}"
     )
     regressions = find_regressions(summary, baseline, tolerance=tolerances)
     print(format_regressions(regressions))
@@ -125,6 +127,11 @@ HEADERS = {"X-API-Key": API_KEY, "X-Workspace-Id": WORKSPACE_ID}
 # bge-small) so it catches a real drop without flaking; ratchet it up as
 # retrieval improves (see #45/#47 eval-gate policy). Override via env.
 MIN_MEAN_RECALL_AT_5 = float(os.environ.get("RETRIEVAL_MIN_RECALL5", "0.15"))
+
+
+# Share of off-topic queries the semantic verdict must recognise (#407). Loose on
+# purpose: 0.75 was measured, and one query is worth 0.0625.
+MIN_OFF_TOPIC_CAUGHT = 0.5
 
 
 @pytest.fixture(scope="module")
@@ -165,15 +172,19 @@ def _content_type(filename: str) -> str:
     return mime_type_for_extension(spec, os.path.splitext(filename)[1])
 
 
-def _search(client: httpx.Client, query: str, mode: str, limit: int = 5) -> list[str]:
+def _search(client: httpx.Client, query: str, mode: str, limit: int = 5) -> dict:
     resp = client.post(
         f"{API_URL}/v1/search",
         headers={**HEADERS, "Content-Type": "application/json"},
         json={"query": query, "limit": limit, "search_mode": mode},
     )
     assert resp.status_code == 200, f"search failed: {resp.status_code} {resp.text}"
-    # Rank by document_name (the original filename), which is what qrels key on.
-    return [r["document_name"] for r in resp.json()["results"]]
+    return resp.json()
+
+
+def _ranked_names(body: dict) -> list[str]:
+    """Rank by document_name (the original filename), which is what qrels key on."""
+    return [r["document_name"] for r in body["results"]]
 
 
 def test_ranking_regression_against_golden_corpus(client, golden_corpus):
@@ -216,7 +227,7 @@ def test_ranking_regression_against_golden_corpus(client, golden_corpus):
     # abstention queries with no relevant document by construction, any
     # non-empty result) before scoring starts.
     def _query_ready(query: str, relevant_ids: set[str]) -> bool:
-        ranked = _search(client, query, "semantic", limit=20)
+        ranked = _ranked_names(_search(client, query, "semantic", limit=20))
         if not relevant_ids:
             return bool(ranked)  # abstention: any result means the index is live
         # ALL judged-relevant docs, not just one -- a multi-relevant query
@@ -254,10 +265,21 @@ def test_ranking_regression_against_golden_corpus(client, golden_corpus):
     # just dilute the signal on every mode equally, not catch a regression.
     summary: dict[str, dict[str, float]] = {}
     by_category: dict[str, dict[str, dict[str, list[float]]]] = {}
+    # Queries the API said it has nothing relevant for, per mode (#407).
+    said_nothing_relevant: dict[str, set[str]] = {}
     for mode in ("semantic", "hybrid", "keyword"):
-        recalls, mrrs, ndcgs = [], [], []
+        said_nothing_relevant[mode] = set()
+        recalls, mrrs, ndcgs, answered = [], [], [], []
         for qid, query in queries.items():
-            ranked = _search(client, query, mode, limit=5)
+            body = _search(client, query, mode, limit=5)
+            ranked = _ranked_names(body)
+            if body["quality_verdict"]["reason_code"] == "no_relevant_results":
+                said_nothing_relevant[mode].add(qid)
+            if qid in golden_corpus["answer"]:
+                expected = golden_corpus["answer"][qid]
+                answered.append(
+                    any(text in res["content"] for res in body["results"] for text in expected)
+                )
             relevant_ids = relevant.get(qid, set())
             r, m, n_ = (
                 recall_at_k(ranked, relevant_ids, k=5),
@@ -280,6 +302,9 @@ def test_ranking_regression_against_golden_corpus(client, golden_corpus):
             "recall@5": sum(recalls) / n,
             "mrr": sum(mrrs) / n,
             "ndcg@5": sum(ndcgs) / n,
+            # Document-level metrics cannot see "right spreadsheet, wrong rows",
+            # so also score whether a returned chunk holds the answer text (#199).
+            "answer@5": sum(answered) / len(answered),
         }
         print(f"[retrieval-eval] {mode}: {summary[mode]}")
 
@@ -292,6 +317,21 @@ def test_ranking_regression_against_golden_corpus(client, golden_corpus):
     }
     print(f"[retrieval-eval] by category: {json.dumps(category_summary, indent=2)}")
 
+    # False-positive side (#407): off-topic queries should be reported as having
+    # nothing relevant, and a query with a judged-relevant document never may.
+    off_topic = golden_corpus["off_topic"]
+    for mode, flagged in said_nothing_relevant.items():
+        print(
+            f"[retrieval-eval] {mode}: 'no_relevant_results' on "
+            f"{len(flagged & off_topic)}/{len(off_topic)} off-topic queries, "
+            f"{len(flagged & set(relevant))}/{len(relevant)} answerable ones"
+        )
+        assert not flagged & set(relevant), f"{mode}: relevant results reported as irrelevant"
+    caught = len(said_nothing_relevant["semantic"] & off_topic) / len(off_topic)
+    assert (
+        caught >= MIN_OFF_TOPIC_CAUGHT
+    ), f"only {caught:.0%} of off-topic queries were reported as having nothing relevant"
+
     # Persist metrics + print a baseline diff, then hard-gate on regressions
     # (#37 -> hard gate): any per-mode metric that drops more than its
     # effective tolerance below the committed baseline fails the build (#236 --
@@ -303,7 +343,9 @@ def test_ranking_regression_against_golden_corpus(client, golden_corpus):
     # identical across modes) came out of the loop above; it's the same pool
     # the pooled averages themselves were computed over, so the tolerance is
     # derived from exactly the corpus resolution this run actually measured.
-    regressions = _write_and_summarize({**summary, "_by_category": category_summary}, n)
+    regressions = _write_and_summarize(
+        {**summary, "_by_category": category_summary}, n, len(golden_corpus["answer"])
+    )
     assert not regressions, format_regressions(regressions)
 
     # Absolute floor as a backstop under the relative gate above -- catches a

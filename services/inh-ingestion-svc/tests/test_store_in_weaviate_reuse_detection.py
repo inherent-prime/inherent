@@ -54,13 +54,15 @@ def _wire_common_mocks(mock_get_staging, mock_get_weaviate, mock_get_db):
 
     weaviate = MagicMock()
     weaviate.is_connected.return_value = True
-    weaviate.delete_document_chunks_graceful = AsyncMock(return_value=(True, 0))
+    weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+    weaviate.ensure_workspace_collection = AsyncMock()
     weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
     mock_get_weaviate.return_value = weaviate
 
     mock_db = MagicMock()
     mock_db.record_ingestion_event = AsyncMock(return_value=None)
     mock_db.is_active_run = AsyncMock(return_value=True)
+    mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
     mock_get_db.return_value = mock_db
     return weaviate, mock_db
 

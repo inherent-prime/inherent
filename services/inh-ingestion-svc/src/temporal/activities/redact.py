@@ -63,7 +63,10 @@ every credential shape. Do not represent this to users as a guarantee.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import structlog
+from inh_contracts.conversation import user_tag_key
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
@@ -72,6 +75,34 @@ from src.services.redaction_patterns import RedactionDetectorError, redact_text
 from src.temporal.models import RedactedTurn, RedactTurnsInput, RedactTurnsOutput
 
 logger = structlog.get_logger(__name__)
+
+
+def redact_tags(tags: list[str] | None, extra_patterns: Sequence[str]) -> list[str] | None:
+    """The tags that are safe to store, in their stored form (#449).
+
+    A tag that redaction would change, or cannot check, is dropped: a marker
+    is useless as a tag. Runs before lowercasing, because key prefixes such as
+    ``AKIA`` are only recognized in their exact case.
+    """
+    if tags is None:
+        return None
+    safe: dict[str, None] = {}
+    dropped = 0
+    for tag in tags:
+        try:
+            redacted, counts = redact_text(tag, extra_patterns)
+        except RedactionDetectorError:
+            dropped += 1
+            continue
+        if redacted != tag:
+            dropped += 1
+            for redaction_type, n in counts.items():
+                REDACTIONS_TOTAL.labels(redaction_type=redaction_type).inc(n)
+            continue
+        safe[user_tag_key(tag)] = None
+    if dropped:
+        logger.warning("redact_tags: dropped tags that failed redaction", count=dropped)
+    return list(safe)
 
 
 @activity.defn
@@ -152,6 +183,7 @@ async def _redact_turns_inner(input: RedactTurnsInput) -> RedactTurnsOutput:
                 role=turn.role,
                 redaction_counts=counts,
                 original_index=original_index,
+                user_tags=redact_tags(turn.user_tags, extra_patterns),
             )
         )
         for redaction_type, n in counts.items():

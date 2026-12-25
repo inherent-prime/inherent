@@ -234,6 +234,10 @@ async def test_conversation_trigger_binds_correlation_id():
         seen.append(dict(structlog.contextvars.get_contextvars()))
 
     trigger._client.start_workflow = AsyncMock(side_effect=signal_with_start)
+    # No workflow is running under the conversation's pre-#443 id.
+    trigger._client.get_workflow_handle.return_value.describe = AsyncMock(
+        return_value=MagicMock(status=None)
+    )
     await trigger.trigger_turn_async(
         {
             "event_type": "conversation.turn",

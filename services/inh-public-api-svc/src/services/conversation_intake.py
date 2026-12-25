@@ -3,8 +3,8 @@
 Extracted out of `POST /v1/conversations/{external_id}/turns`
 (`src/api/v1/conversations.py`) the same way `document_intake.py` was
 extracted from `POST /v1/documents` (#87) -- a single place both the REST
-route and any future second caller (an MCP tool, say) can share so behavior
-can never drift between them.
+route and the MCP tools ``remember`` and ``append_conversation_turns`` share,
+so behavior can never drift between them.
 
 Unlike document intake, there is no S3 upload, no content-hash dedup, and no
 durable `pending` row written here: public-api does not talk to Temporal
@@ -34,10 +34,12 @@ from src.utils import get_logger
 
 logger = get_logger(__name__)
 
-# ``processed_documents.document_id`` is VARCHAR(100) and a conversation's id
-# is derived as ``conv-<workspace_id>-<external_id>`` (inh-ingestion-svc's
-# ``conversation_document_id``). Anything longer is accepted here but fails at
-# storage time, long after the caller was told it succeeded (#308).
+# ``processed_documents.document_id`` is VARCHAR(100). Conversations created
+# before #443 are stored as ``conv-<workspace_id>-<external_id>``, and an
+# ingestion worker that is not upgraded yet still derives that id. Anything
+# longer would be accepted here but fail at storage time, long after the caller
+# was told it succeeded (#308). New ids are hashed (inh-ingestion-svc's
+# ``conversation_identity.py``) and always fit.
 DOCUMENT_ID_MAX_LENGTH = 100
 
 
@@ -79,7 +81,6 @@ async def intake_turns(
             batch (transient -- safe to retry the whole request).
     """
     validate_conversation_id_length(workspace_id, external_id)
-    now_iso = datetime.now(timezone.utc).isoformat()
     # `user_id` is the CALLER; the conversation lives in the workspace OWNER's
     # tenant so every member sees it (prime#331), and the caller is carried as
     # `uploaded_by`.
@@ -99,7 +100,9 @@ async def intake_turns(
             text=turn.text,
             ts=turn.ts,
             client=turn.client,
-            timestamp=now_iso,
+            user_tags=turn.tags,
+            # Per turn, not per request: it orders two tag edits of one turn (#449).
+            timestamp=datetime.now(timezone.utc).isoformat(),
             # Default-valued/optional on the shared contract (inh_contracts.
             # events) -- passed explicitly because no pydantic mypy plugin is
             # configured here, so mypy's plain dataclass_transform handling

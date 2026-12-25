@@ -30,7 +30,8 @@ from src.services.eval_capture import (
     purge_expired_events,
 )
 from src.services.quality_gate import evaluate as evaluate_quality
-from src.services.search import SearchService, TagFilterError, get_search_service
+from src.services.quality_gate import evaluate_scores
+from src.services.search import SearchService, TagFilterError, get_search_service, merge_page
 from src.utils import get_logger
 
 router = APIRouter()
@@ -283,8 +284,9 @@ def _build_fallback_request(
     - low_confidence        → retry in keyword (BM25) mode. A weak top score in
                               semantic/hybrid mode often means a lexical match is
                               the better signal for this query.
-    - insufficient_evidence → broaden the query: drop ``min_score`` to 0 and
-                              widen ``limit`` so more candidates can surface.
+    - insufficient_evidence → broaden the query: widen ``limit`` so more
+                              candidates can surface. The caller's ``min_score``
+                              still applies.
 
     Returns the modified request, or ``None`` when no meaningful fallback applies
     (e.g. low_confidence already in keyword mode, or a broaden that changes
@@ -298,9 +300,9 @@ def _build_fallback_request(
 
     if verdict.verdict == "insufficient_evidence":
         broadened_limit = min(max(request.limit * 2, request.limit), 100)
-        if request.min_score <= 0.0 and broadened_limit == request.limit:
+        if broadened_limit == request.limit:
             return None  # nothing left to broaden
-        return request.model_copy(update={"min_score": 0.0, "limit": broadened_limit})
+        return request.model_copy(update={"limit": broadened_limit})
 
     return None
 
@@ -327,8 +329,9 @@ async def _apply_quality_gate_and_fallback(
     recomputed and attached, but it never triggers another fallback — there is
     no recursion and no loop here, by construction.
     """
-    verdict = evaluate_quality(response.results, request)
-    response.quality_verdict = verdict
+    response.quality_verdict = evaluate_quality(response.results, request)
+    # Not the reported verdict: the relevance floor must not change the results (#407).
+    verdict = evaluate_scores(response.results)
 
     if verdict.verdict == "sufficient":
         return
@@ -505,8 +508,8 @@ async def search_documents(
         # Deterministic global top-k: sort by descending score with a stable
         # tiebreaker on (chunk_id, document_id) so equal scores rank consistently
         # across requests, then truncate to the requested limit (#13).
-        merged.sort(key=lambda r: (-r.score, r.chunk_id, r.document_id))
-        return merged[: req.limit], wall_ms
+        page = merge_page([("", result) for result in merged], req.limit)
+        return [result for _, result in page], wall_ms
 
     limited, wall_clock_ms = await _retrieve_multi(request)
 

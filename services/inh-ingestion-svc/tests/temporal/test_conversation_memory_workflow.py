@@ -36,11 +36,13 @@ from temporalio.worker import Worker
 from src.temporal.models import (
     ChunkConversationInput,
     ChunkConversationOutput,
+    ClaimConversationRunInput,
     CleanupStagingInput,
     ConversationMemoryInput,
     ConversationTurnSignal,
     EnsureTenantInput,
     EnsureTenantOutput,
+    FindStoredTurnsInput,
     PublishCompletionInput,
     RecordDeadLetterInput,
     RedactTurnsInput,
@@ -100,7 +102,13 @@ async def mock_redact_turns_noop(input: RedactTurnsInput) -> RedactTurnsOutput:
 
     return RedactTurnsOutput(
         redacted_turns=[
-            RedactedTurn(turn_id=t.turn_id, text=t.text, role=t.role, original_index=i)
+            RedactedTurn(
+                turn_id=t.turn_id,
+                text=t.text,
+                role=t.role,
+                original_index=i,
+                user_tags=t.user_tags,
+            )
             for i, t in enumerate(input.turns)
         ],
         dropped_turn_ids=[],
@@ -250,6 +258,16 @@ async def mock_cleanup_staging(input: CleanupStagingInput) -> None:
     return None
 
 
+@activity.defn(name="claim_conversation_run")
+async def mock_claim_conversation_run(input: ClaimConversationRunInput) -> bool:
+    return True
+
+
+@activity.defn(name="find_stored_turns")
+async def mock_find_stored_turns(input: FindStoredTurnsInput) -> list[str]:
+    return input.turn_ids
+
+
 class _RecordingPublishCompletion:
     def __init__(self) -> None:
         self.calls: list[PublishCompletionInput] = []
@@ -271,6 +289,8 @@ def _activities(
         store.store_in_weaviate,
         stats.__call__ if stats is not None else mock_update_workspace_stats,
         mock_cleanup_staging,
+        mock_claim_conversation_run,
+        mock_find_stored_turns,
         publisher.__call__,
     ]
 
@@ -616,6 +636,8 @@ class TestDeadLetterOnFlushFailure:
                     store.store_in_weaviate,
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
+                    mock_claim_conversation_run,
+                    mock_find_stored_turns,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -674,9 +696,9 @@ class TestDeadLetterOnFlushFailure:
         assert "redacted_turns" not in dl_call.original_message
         assert "raw_text_omitted_reason" in dl_call.original_message
         assert _POISON_TEXT not in str(dl_call.original_message)
-        # dedup_key is per-batch (this batch's first turn_id), not blank --
+        # dedup_key is per-batch (flush number and first turn_id), not blank --
         # see migration 021 / DatabaseService.add_dead_letter_job.
-        assert dl_call.dedup_key == "bad-1"
+        assert dl_call.dedup_key == "1:bad-1"
 
         # The finalize path (close) still ran and still saw the workflow as
         # having successfully created a document (from the good batch).
@@ -707,6 +729,8 @@ class TestDeadLetterOnFlushFailure:
                     store.store_in_weaviate,
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
+                    mock_claim_conversation_run,
+                    mock_find_stored_turns,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -760,7 +784,7 @@ class TestDeadLetterOnFlushFailure:
         assert len(redacted) == 1
         assert redacted[0]["turn_id"] == "bad-2"
         assert redacted[0]["text"] == _POISON_TEXT
-        assert dl_call.dedup_key == "bad-2"
+        assert dl_call.dedup_key == "1:bad-2"
 
     @pytest.mark.asyncio
     async def test_dead_letter_write_failure_never_crashes_the_workflow(self):
@@ -788,6 +812,8 @@ class TestDeadLetterOnFlushFailure:
                     store.store_in_weaviate,
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
+                    mock_claim_conversation_run,
+                    mock_find_stored_turns,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -871,6 +897,8 @@ class TestDeadLetterOnFlushFailure:
                     store.store_in_weaviate,
                     mock_update_workspace_stats,
                     mock_cleanup_staging,
+                    mock_claim_conversation_run,
+                    mock_find_stored_turns,
                     dead_letter.__call__,
                     publisher.__call__,
                 ],
@@ -917,6 +945,6 @@ class TestDeadLetterOnFlushFailure:
         assert first.workflow_run_id == second.workflow_run_id
         # But distinct dedup_keys, so neither write collided with the other.
         assert first.dedup_key != second.dedup_key
-        assert {first.dedup_key, second.dedup_key} == {"bad-4a", "bad-4b"}
+        assert {first.dedup_key, second.dedup_key} == {"1:bad-4a", "2:bad-4b"}
         assert first.original_message["turn_ids"] == ["bad-4a"]
         assert second.original_message["turn_ids"] == ["bad-4b"]

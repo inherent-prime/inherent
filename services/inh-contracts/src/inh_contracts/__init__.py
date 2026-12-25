@@ -37,6 +37,7 @@ from inh_contracts.events import (
     DocumentDeletedMessage,
     DocumentUploadMessage,
     StorageBackend,
+    WorkspacePurgedMessage,
     coerce_correlation_id,
 )
 from inh_contracts.file_types import (
@@ -96,6 +97,7 @@ __all__ = [
     "DocumentUploadMessage",
     "DocumentCompletionMessage",
     "DocumentDeletedMessage",
+    "WorkspacePurgedMessage",
     "ConversationTurnMessage",
     "StorageBackend",
     "get_workspace_collection_name",

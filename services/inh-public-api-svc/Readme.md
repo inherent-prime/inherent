@@ -63,8 +63,8 @@ uv run python -m src.main
 ```
 
 The MCP server is exposed over two transports: stdio, and Streamable HTTP at
-`POST /mcp` (#220) in this same service process. 20 tools are available on
-stdio; 16 of those are exposed over HTTP. See
+`POST /mcp` (#220) in this same service process. 22 tools are available on
+stdio; 18 of those are exposed over HTTP. See
 [docs/reference/mcp-tools.md](../../docs/reference/mcp-tools.md) for the
 per-transport surface and why the four stdio-only tools are excluded.
 

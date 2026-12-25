@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, Field
+from inh_contracts.conversation import clean_user_tags, user_tag_key
+from pydantic import BaseModel, Field, field_validator
 
 if TYPE_CHECKING:
     from src.models.citation import Citation
@@ -45,6 +46,19 @@ class SearchRequest(BaseModel):
             "(any-of). Requires the workspace to be bound to a vertical pack."
         ),
     )
+
+    # Tags callers put on conversation turns (#449). Works on any workspace,
+    # unlike the pack `filters` above.
+    user_tags: list[str] | None = Field(
+        default=None,
+        description="Only return conversation turns and memories that have at least one of "
+        "these tags (whole tag, case-insensitive). An empty list means no filter",
+    )
+
+    @field_validator("user_tags")
+    @classmethod
+    def _clean_user_tags(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else [user_tag_key(t) for t in clean_user_tags(value)]
 
     # Context window (PM-S019)
     include_context: bool = Field(
@@ -146,6 +160,15 @@ class SearchResult(BaseModel):
     # can hit POST /v1/documents/{id}/refresh to re-ingest).
     ingested_at: datetime | None = None
     is_stale: bool = False
+    # ``score`` before STALE_RESULT_WEIGHT lowered it (#161), None when it did
+    # not. Internal: keeps the quality gate and the multi-workspace cut judging
+    # relevance instead of age.
+    unweighted_score: float | None = Field(default=None, exclude=True)
+
+    @property
+    def relevance_score(self) -> float:
+        """The score without the stale down-weight."""
+        return self.score if self.unweighted_score is None else self.unweighted_score
 
     # RAG-poisoning / prompt-injection risk (#44) — optional, backward-compatible.
     # Promoted from the chunk so callers can see (and down-weight) evidence that
@@ -161,6 +184,10 @@ class SearchResult(BaseModel):
     # into {field: value}; None for every chunk with no pack tags (the vast
     # majority, unchanged).
     tags: dict[str, str] | None = None
+
+    # Tags the caller put on a conversation turn or memory (#449), in the
+    # lowercase form they are stored in. None for a chunk without any.
+    user_tags: list[str] | None = None
 
     # Usage-based ranking boost (inherent#394) — optional, backward-
     # compatible. How many times this chunk's content has been detected as
@@ -192,6 +219,8 @@ class QualityVerdict(BaseModel):
         * ``"insufficient_evidence"`` — too little/no evidence to answer well.
         * ``"low_confidence"``       — there is evidence but it ranks weakly.
     - ``reason_code`` — machine-readable reason (e.g. ``"no_results"``,
+                        ``"no_relevant_results"`` (results were returned but none
+                        is about the query, #407),
                         ``"top_score_below_threshold"``, ``"low_result_count"``,
                         ``"ok"``).
     - ``confidence``  — coarse [0, 1] confidence proxy derived from the top score.

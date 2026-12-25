@@ -35,9 +35,12 @@ def _unsupported_message(path: Path) -> str | None:
     from inh_contracts.file_types import (
         explicitly_unsupported_message_for_extension,
         get_spec_for_extension,
+        junk_file_message,
     )
 
-    rejection = explicitly_unsupported_message_for_extension(path.name)
+    rejection = junk_file_message(path.name) or explicitly_unsupported_message_for_extension(
+        path.name
+    )
     if rejection:
         return rejection
     suffix = path.suffix.lower()

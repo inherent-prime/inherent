@@ -144,6 +144,7 @@ async def _profile_tool_name(session: ClientSession) -> str | None:
         "delete_document",
         "refresh_stale_source",
         "remember",
+        "append_conversation_turns",
         "get_retrieval_health",
         "list_workspaces",
         "create_workspace",

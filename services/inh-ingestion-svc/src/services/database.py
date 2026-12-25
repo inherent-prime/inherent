@@ -2,16 +2,19 @@
 
 import enum
 import hashlib
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import structlog
+from inh_contracts.conversation import USER_TAGS_AT_KEY
 from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    ColumnElement,
     DateTime,
     Engine,
     Float,
@@ -23,14 +26,22 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
+    case,
     create_engine,
+    exists,
     func,
+    literal,
+    or_,
     select,
     text,
+    type_coerce,
 )
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
+from temporalio.exceptions import ApplicationError
 
 from src.config.settings import Settings
 from src.models.document import DocumentChunk, DocumentUploadMessage
@@ -63,6 +74,53 @@ class StorageBackendType(enum.StrEnum):
     GCS = "gcs"
     S3 = "s3"
     AZURE = "azure"
+
+
+class WorkspacePurgedError(ApplicationError):
+    """A write was refused because its workspace is being, or was, purged (#450).
+
+    Non-retryable: a purge is never undone.
+    """
+
+    def __init__(self, workspace_id: str) -> None:
+        super().__init__(
+            f"Workspace {workspace_id!r} is purged; the write is refused",
+            type="WorkspacePurgedError",
+            non_retryable=True,
+        )
+
+
+# Advisory-lock namespace for `DatabaseService._workspace_is_purged`.
+_PURGE_LOCK = 395
+
+
+def purge_coverage(counts_after: dict[str, int]) -> dict[str, list[str]]:
+    """Which stores a purge counted, and which hold data it never looked at (#450).
+
+    `verified` speaks only for `checked_stores`.
+    """
+    # Uploads: receipts from before #464, and backends other than S3.
+    known_gaps = ("uploaded_files", "audit_logs")
+    return {
+        "checked_stores": sorted(counts_after),
+        "not_checked": [store for store in known_gaps if store not in counts_after],
+    }
+
+
+# Kept inside the receipt's `counts_after` JSON, which saves a migration.
+_FILES_BUCKET = "uploaded_files_bucket"
+
+
+def _purge_receipt(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A receipt row as callers see it: `counts_after` holds only counts."""
+    counts_after = dict(row["counts_after"])
+    bucket = counts_after.pop(_FILES_BUCKET, None)
+    return {
+        **row,
+        "counts_after": counts_after,
+        _FILES_BUCKET: bucket,
+        **purge_coverage(counts_after),
+    }
 
 
 @dataclass
@@ -120,7 +178,18 @@ class DatabaseService:
     #                  resolving it would erase that decision.
     #   'resolved'  -- already terminal; re-writing it would churn
     #                  ``resolved_at`` to the wrong (later) timestamp.
+    #   'superseded', 'expired' -- see reconcile_dead_letter_jobs (#370).
     DEAD_LETTER_UNRESOLVED_STATUSES = ("pending", "retrying")
+
+    # error_type prefix of rows written by ConversationMemoryWorkflow. They hold
+    # a batch of turns, not an upload event, so they cannot be replayed (#370).
+    CONVERSATION_ERROR_TYPE_PREFIX = "conversation_flush_"
+
+    # Key added to a dead-letter row's original_message when the document row
+    # existed as the failure was recorded. Only with this proof does a missing
+    # document row mean "deleted": the row is also missing when it was never
+    # created, e.g. after a database outage at the start of the run (#370).
+    DOCUMENT_EXISTED_KEY = "_document_existed"
 
     def __init__(self, settings: Settings):
         """Initialize database service."""
@@ -288,6 +357,9 @@ class DatabaseService:
             # "unclaimed OR existing claim's start time <= mine" makes the
             # claim monotonic in START order, not commit order.
             Column("active_run_claimed_at", DateTime(timezone=True), nullable=True),
+            # TRUE once a run replaced chunks stored by another run (#454, migration
+            # 027). Retention then never deletes this document's chunks.
+            Column("chunks_replaced", Boolean, nullable=False, server_default=text("FALSE")),
             # Conversation ingestion (#306, migration 020). document_type
             # defaults to 'file' so every pre-existing row (and every write
             # from DocumentIngestionWorkflow, which never sets it) is
@@ -359,6 +431,9 @@ class DatabaseService:
             # join (see weaviate.py's `reuse_count` property).
             Column("reuse_count", Integer, nullable=False, default=0),
             Column("last_reused_at", DateTime(timezone=True), nullable=True),
+            # The ingestion run that wrote this chunk (#454, migration 027).
+            # NULL = unknown: older chunks, and chunks added through the public API.
+            Column("workflow_run_id", String(255), nullable=True),
             UniqueConstraint(
                 "processed_document_id", "chunk_index", name="uq_document_chunks_doc_idx"
             ),
@@ -702,6 +777,27 @@ class DatabaseService:
         finally:
             session.close()
 
+    def _workspace_is_purged(self, session: Session, workspace_id: str | None) -> bool:
+        """Whether a purge has claimed this workspace. Call before writing its data (#450).
+
+        The shared lock is held until this transaction ends, and marking a
+        workspace `purging` needs the exclusive one. So a write either commits
+        before the marker, and the purge deletes it, or it sees the marker.
+        The lock must be its own statement: the check needs a snapshot taken
+        after any wait.
+        """
+        if workspace_id is None:
+            return False
+        session.execute(
+            select(func.pg_advisory_xact_lock_shared(_PURGE_LOCK, func.hashtext(workspace_id)))
+        )
+        status = session.execute(
+            select(self.workspace_purge_state.c.status).where(
+                self.workspace_purge_state.c.workspace_id == workspace_id
+            )
+        ).scalar_one_or_none()
+        return status in ("purging", "purged")
+
     # =========================================================================
     # Tenant Management Methods
     # =========================================================================
@@ -866,6 +962,8 @@ class DatabaseService:
             weaviate_collection = get_workspace_collection_name(workspace_id)
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                raise WorkspacePurgedError(workspace_id)
             now = datetime.now(UTC)
 
             stmt = (
@@ -950,6 +1048,9 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                logger.info("Workspace purged; stats not recorded", workspace_id=workspace_id)
+                return False
             # Idempotency (#7): record the run in a ledger and only apply the
             # increment the first time. The ledger insert and the UPDATE share
             # one transaction, so they commit (or roll back) together.
@@ -1075,11 +1176,12 @@ class DatabaseService:
             external_id: Caller-supplied conversation identifier GET/DELETE
                 /v1/conversations/{external_id} resolve against. None for
                 ordinary file documents.
-            metadata: Optional document-level metadata (JSONB) to persist
-                verbatim, e.g. ConversationMemoryWorkflow's
-                {"turn_count": ..., "last_flushed_at": ...}. None (default)
-                leaves the column untouched on update, and NULL on insert --
-                no existing caller passes this, so behavior is unchanged.
+            metadata: Optional document-level metadata (JSONB), e.g.
+                ConversationMemoryWorkflow's {"turn_count": ...,
+                "last_flushed_at": ...} or an email's attachment names (#191).
+                On update its top-level keys are merged over the stored ones,
+                so keys written by anyone else survive. None (default) leaves
+                the column untouched on update.
             result_info (#364): optional out-parameter. When given, this call
                 sets its `row_was_inserted` to whether the upsert below
                 actually INSERTed a brand-new `processed_documents` row
@@ -1103,6 +1205,8 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, message.workspace_id):
+                raise WorkspacePurgedError(message.workspace_id)
             try:
                 now = datetime.now(UTC)
 
@@ -1204,7 +1308,14 @@ class DatabaseService:
                     update_set["text_length"] = text_length
                     update_set["size_bytes"] = message.size_bytes
                 if metadata is not None:
-                    update_set["metadata"] = metadata
+                    # Merge, do not replace: other writers' keys must survive
+                    # (#191). A stored value that is not an object (SQL or JSON
+                    # null) cannot be merged into, so it counts as empty.
+                    stored = self.processed_documents.c.metadata
+                    update_set["metadata"] = case(
+                        (func.jsonb_typeof(stored) == "object", stored),
+                        else_=literal({}, JSONB),
+                    ).op("||")(literal(metadata, JSONB))
 
                 stmt = stmt.on_conflict_do_update(  # type: ignore[assignment]
                     index_elements=["document_id"],
@@ -1286,6 +1397,23 @@ class DatabaseService:
                             manual_chunk_count=manual_chunks,
                         )
 
+                    # The chunks deleted below may be the last good version, and
+                    # nothing else records for certain that it existed (#454).
+                    # A retry of this same run replaces its own chunks.
+                    session.execute(
+                        self.processed_documents.update()
+                        .where(
+                            self.processed_documents.c.id == doc_id,
+                            exists().where(
+                                self.document_chunks.c.processed_document_id == doc_id,
+                                self.document_chunks.c.workflow_run_id.is_distinct_from(
+                                    workflow_run_id
+                                ),
+                            ),
+                        )
+                        .values(chunks_replaced=True)
+                    )
+
                     # Delete existing chunks for this document (for re-processing)
                     session.execute(
                         self.document_chunks.delete().where(
@@ -1312,7 +1440,7 @@ class DatabaseService:
                     # chunk_index` is used VERBATIM, never renumbered here --
                     # it is ALREADY the global, continuing index for this
                     # document, stamped once by chunk_conversation via
-                    # `get_document_chunk_count` (see that activity's module
+                    # `get_next_chunk_index` (see that activity's module
                     # docstring, "Chunk indexing (append mode)") before any
                     # chunk in this batch was produced. Recomputing it here
                     # from a live MAX(chunk_index) query used to be how this
@@ -1378,6 +1506,7 @@ class DatabaseService:
                             # old chunks are deleted above and re-inserted with a
                             # fresh ingested_at, so a refresh resets staleness.
                             "ingested_at": now,
+                            "workflow_run_id": workflow_run_id,
                         }
                         for chunk in chunks
                     ]
@@ -1503,36 +1632,33 @@ class DatabaseService:
                 )
                 raise
 
-    async def get_document_chunk_count(self, document_id: str) -> int:
-        """Return the current `chunk_count` for `document_id`, or 0 if the
-        document has no row yet (#306).
+    async def get_next_chunk_index(self, document_id: str) -> int:
+        """The first free `chunk_index` for `document_id`; 0 if it has no chunks (#306).
 
-        Used by `chunk_conversation` to compute the GLOBAL, continuing
-        `chunk_index` offset for the next flush's chunks BEFORE any chunk is
-        produced -- see that activity's module docstring ("Chunk indexing
-        (append mode)") for why the read must happen there, once, rather than
-        being recomputed independently inside `store_in_postgresql`/
-        `store_in_weaviate` (which would race under `asyncio.gather`).
+        Used by `chunk_conversation` to number the next flush's chunks BEFORE
+        any chunk is produced -- see that activity's module docstring ("Chunk
+        indexing (append mode)") for why the read must happen there, once,
+        rather than inside `store_in_postgresql`/`store_in_weaviate` (which
+        would race under `asyncio.gather`).
 
-        Deliberately reads the denormalized `chunk_count` counter column
-        (already the source of truth `store_processed_document`'s `append`
-        path increments) rather than `SELECT MAX(chunk_index) FROM
-        document_chunks` -- one indexed point lookup instead of a per-call
-        table scan, and the two can never disagree because `append` is the
-        only writer of both.
+        Reads the highest index, NOT the `chunk_count` column. Deleting a chunk
+        lowers the count but leaves a gap, so the count can name an index that
+        is taken. The insert skips taken indexes, which silently lost the turn
+        (#444). `uq_document_chunks_doc_idx` makes this an index lookup.
         """
         if not self.engine:
             raise RuntimeError("Database not connected")
 
+        documents, chunks = self.processed_documents, self.document_chunks
         with self.get_session() as session:
-            row = session.execute(
-                select(self.processed_documents.c.chunk_count).where(
-                    self.processed_documents.c.document_id == document_id
+            highest = session.execute(
+                select(func.max(chunks.c.chunk_index))
+                .select_from(
+                    chunks.join(documents, chunks.c.processed_document_id == documents.c.id)
                 )
-            ).first()
-            if row is None or row[0] is None:
-                return 0
-            return int(row[0])
+                .where(documents.c.document_id == document_id)
+            ).scalar()
+            return 0 if highest is None else int(highest) + 1
 
     async def create_pending_document(
         self,
@@ -1593,6 +1719,8 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                raise WorkspacePurgedError(workspace_id)
             now = datetime.now(UTC)
             stmt = (
                 pg_insert(self.processed_documents)
@@ -1650,6 +1778,137 @@ class DatabaseService:
             )
 
             return created
+
+    async def claim_document_run(
+        self,
+        document_id: str,
+        workspace_id: str,
+        workflow_run_id: str,
+        workflow_start_time: datetime,
+    ) -> bool:
+        """Move an EXISTING document row's fencing token to this run (#444).
+
+        Same start-time ordering as the claim in ``create_pending_document``,
+        but never inserts: a conversation's row must be created by its first
+        store, which is how workspace stats learn that a document was added
+        (#364).
+
+        Returns:
+            True if this run now owns the row; False if there is no such row
+            or a later-started run owns it.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        table = self.processed_documents
+        with self.get_session() as session:
+            result = session.execute(
+                table.update()
+                .where(
+                    table.c.document_id == document_id,
+                    table.c.workspace_id == workspace_id,
+                    table.c.active_run_claimed_at.is_(None)
+                    | (table.c.active_run_claimed_at <= workflow_start_time),
+                )
+                .values(
+                    active_run_id=workflow_run_id,
+                    active_run_claimed_at=workflow_start_time,
+                )
+            )
+            return bool(result.rowcount > 0)  # type: ignore[attr-defined]
+
+    async def get_stored_turns(
+        self, document_id: str, workspace_id: str, turn_ids: list[str]
+    ) -> tuple[int, set[str]]:
+        """What a conversation has stored right now (#444, #445).
+
+        A workflow run can't know this by itself: an earlier run may have
+        stored turns, and a delete removes them without telling the workflow.
+
+        Returns:
+            The conversation's turn count, and which of ``turn_ids`` have
+            chunks. ``(0, set())`` if it isn't stored.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        documents, chunks = self.processed_documents, self.document_chunks
+        with self.get_session() as session:
+            row = session.execute(
+                select(documents.c.id, documents.c.metadata).where(
+                    documents.c.document_id == document_id,
+                    documents.c.workspace_id == workspace_id,
+                )
+            ).first()
+            if row is None:
+                return 0, set()
+            turn_id = chunks.c.metadata["turn_id"].astext
+            stored = session.execute(
+                select(turn_id)
+                .distinct()
+                .where(chunks.c.processed_document_id == row[0], turn_id.in_(turn_ids))
+            ).scalars()
+            return int((row[1] or {}).get("turn_count") or 0), set(stored)
+
+    async def set_turn_tags(
+        self, document_id: str, workspace_id: str, turn_id: str, tags: list[str], edited_at: int
+    ) -> list[int]:
+        """Replace the user tags of one stored turn, unless it has newer ones (#449).
+
+        Returns:
+            The indexes of the turn's chunks if they now hold this edit, also
+            when they already did; empty if the turn isn't stored or has newer tags.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        chunks, documents = self.document_chunks, self.processed_documents
+        stored_at = func.coalesce(chunks.c.metadata[USER_TAGS_AT_KEY].astext.cast(BigInteger), -1)
+        edit = {"user_tags": tags, USER_TAGS_AT_KEY: edited_at}
+        already_stored = and_(
+            stored_at == edited_at, chunks.c.metadata["user_tags"] == type_coerce(tags, JSONB)
+        )
+        # `||` replaces the keys and keeps the rest of the metadata.
+        with self.get_session() as session:
+            return list(
+                session.execute(
+                    chunks.update()
+                    .where(
+                        chunks.c.processed_document_id.in_(
+                            select(documents.c.id).where(
+                                documents.c.document_id == document_id,
+                                documents.c.workspace_id == workspace_id,
+                            )
+                        ),
+                        chunks.c.metadata["turn_id"].astext == turn_id,
+                        or_(stored_at < edited_at, already_stored),
+                    )
+                    .values(metadata=chunks.c.metadata.concat(edit))
+                    .returning(chunks.c.chunk_index)
+                ).scalars()
+            )
+
+    async def get_conversation_document_id(self, workspace_id: str, external_id: str) -> str | None:
+        """The document id a workspace's conversation is stored under (#443).
+
+        Looked up by owner, never derived, so a conversation created under the
+        ambiguous pre-#443 id is only ever returned to its own workspace.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        table = self.processed_documents
+        with self.get_session() as session:
+            row = session.execute(
+                table.select()
+                .with_only_columns(table.c.document_id)
+                .where(
+                    table.c.workspace_id == workspace_id,
+                    table.c.external_id == external_id,
+                    table.c.document_type == "conversation",
+                )
+            ).first()
+        return str(row[0]) if row is not None else None
 
     async def is_active_run(self, document_id: str, workflow_run_id: str) -> bool:
         """Check the fencing token before a non-transactional write (#110).
@@ -2158,6 +2417,11 @@ class DatabaseService:
             raise ValueError(f"Invalid purge status: {status!r}")
 
         with self.get_session() as session:
+            # Wait for writes already in progress, so the deletes that follow
+            # see them (see _workspace_is_purged).
+            session.execute(
+                select(func.pg_advisory_xact_lock(_PURGE_LOCK, func.hashtext(workspace_id)))
+            )
             stmt = pg_insert(self.workspace_purge_state).values(
                 workspace_id=workspace_id,
                 status=status,
@@ -2204,6 +2468,28 @@ class DatabaseService:
                 )
             ).all()
             return [r[0] for r in rows]
+
+    async def count_uploads_outside_bucket(self, workspace_id: str, bucket: str) -> int:
+        """Documents that public-api uploaded to another bucket than this one (#464)."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        from src.services.uploaded_files import UPLOAD_KEY_REST
+
+        documents = self.processed_documents.c
+        with self.get_session() as session:
+            count: int = session.execute(
+                select(func.count())
+                .select_from(self.processed_documents)
+                .where(
+                    documents.workspace_id == workspace_id,
+                    documents.storage_backend == StorageBackendType.S3.value,
+                    documents.storage_bucket != bucket,
+                    func.split_part(documents.storage_path, "/", 1) == workspace_id,
+                    documents.storage_path.regexp_match(f"^[^/]*/{UPLOAD_KEY_REST}$"),
+                )
+            ).scalar_one()
+            return count
 
     async def delete_workspace_side_tables(self, workspace_id: str) -> dict[str, int]:
         """Delete the per-workspace Postgres rows outside processed_documents/chunks.
@@ -2351,6 +2637,7 @@ class DatabaseService:
         counts_before: dict[str, int],
         counts_after: dict[str, int],
         verified: bool,
+        uploaded_files_bucket: str | None = None,
     ) -> None:
         """Upsert the durable purge receipt for one purge run (idempotent by purge_workflow_id).
 
@@ -2360,6 +2647,10 @@ class DatabaseService:
         if not self.engine:
             raise RuntimeError("Database not connected")
 
+        stored_after: dict[str, Any] = dict(counts_after)
+        if uploaded_files_bucket is not None:
+            stored_after[_FILES_BUCKET] = uploaded_files_bucket
+
         with self.get_session() as session:
             stmt = pg_insert(self.workspace_purge_receipts).values(
                 purge_workflow_id=purge_workflow_id,
@@ -2367,16 +2658,21 @@ class DatabaseService:
                 operator=operator,
                 retain_audit_logs=retain_audit_logs,
                 counts_before=counts_before,
-                counts_after=counts_after,
+                counts_after=stored_after,
                 verified=verified,
                 completed_at=func.now(),
             )
             stmt = stmt.on_conflict_do_update(
                 index_elements=["purge_workflow_id"],
+                # A rerun shares the workflow id, so the receipt must describe
+                # the rerun completely, including who ran it and with what.
                 set_={
+                    "operator": operator,
+                    "retain_audit_logs": retain_audit_logs,
                     "counts_before": counts_before,
-                    "counts_after": counts_after,
+                    "counts_after": stored_after,
                     "verified": verified,
+                    "requested_at": func.now(),
                     "completed_at": func.now(),
                 },
             )
@@ -2387,6 +2683,7 @@ class DatabaseService:
             purge_workflow_id=purge_workflow_id,
             workspace_id=workspace_id,
             verified=verified,
+            uploaded_files_bucket=uploaded_files_bucket,
         )
 
     async def get_purge_receipt(self, workspace_id: str) -> dict[str, Any] | None:
@@ -2405,7 +2702,7 @@ class DatabaseService:
                 .mappings()
                 .first()
             )
-            return dict(row) if row else None
+            return _purge_receipt(row) if row else None
 
     async def get_purge_receipt_by_workflow_id(
         self, purge_workflow_id: str
@@ -2424,7 +2721,7 @@ class DatabaseService:
                 .mappings()
                 .first()
             )
-            return dict(row) if row else None
+            return _purge_receipt(row) if row else None
 
     async def get_processing_stats(self, workspace_id: str) -> dict[str, Any]:
         """Get processing statistics, always scoped to a workspace.
@@ -2560,6 +2857,7 @@ class DatabaseService:
         error_message: str,
         error_type: str,
         dedup_key: str = "",
+        failed_at: datetime | None = None,
     ) -> int:
         """Insert a failed ingestion job into the dead-letter table.
 
@@ -2580,6 +2878,9 @@ class DatabaseService:
                 per-batch value (stable across retries of the SAME failed
                 flush, distinct across different flushes) since one run can
                 dead-letter more than once. See migration 021.
+            failed_at: When the run failed, stored as created_at. Rows of one
+                document are ordered by it, because a delayed insert can land
+                after the row of a newer run (#370). Default: now.
 
         Returns:
             The dead-letter job id
@@ -2587,7 +2888,40 @@ class DatabaseService:
         if not self.engine:
             raise RuntimeError("Database not connected")
 
+        # A failed retry is a new run, so it gets a new row. Carry the count over,
+        # or a document that fails every retry always reads retry_count=0 (#370).
+        retry_count: Any = 0
+        payload: Any = original_message
+        if not error_type.startswith(self.CONVERSATION_ERROR_TYPE_PREFIX):
+            previous = self.dead_letter_jobs.alias("previous")
+            retry_count = (
+                select(func.coalesce(func.max(previous.c.retry_count), 0))
+                .where(
+                    previous.c.document_id == document_id,
+                    previous.c.workspace_id == workspace_id,
+                    previous.c.status == "retrying",
+                )
+                .scalar_subquery()
+            )
+            # Checked inside the INSERT, so the row and the proof are written together.
+            document_existed = exists().where(
+                self.processed_documents.c.document_id == document_id,
+                self.processed_documents.c.workspace_id == workspace_id,
+            )
+            payload = sql_cast(original_message, JSONB).op("||")(
+                case(
+                    (document_existed, sql_cast({self.DOCUMENT_EXISTED_KEY: True}, JSONB)),
+                    else_=sql_cast({}, JSONB),
+                )
+            )
+
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                logger.info(
+                    "Workspace purged; dead-letter job not recorded",
+                    workspace_id=workspace_id,
+                )
+                return 0
             now = datetime.now(UTC)
             # Upsert-do-nothing on (document_id, workflow_run_id, dedup_key):
             # a record-retry (insert commits then loses its ack) must not
@@ -2604,13 +2938,13 @@ class DatabaseService:
                     workspace_id=workspace_id,
                     user_id=user_id,
                     workflow_run_id=workflow_run_id,
-                    original_message=original_message,
+                    original_message=payload,
                     error_message=error_message,
                     error_type=error_type,
                     dedup_key=dedup_key,
-                    retry_count=0,
+                    retry_count=retry_count,
                     status="pending",
-                    created_at=now,
+                    created_at=failed_at or now,
                     updated_at=now,
                 )
                 .on_conflict_do_nothing(
@@ -2645,8 +2979,9 @@ class DatabaseService:
         workspace_id: str,
         status: str | None = "pending",
         limit: int = 50,
+        before_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Get dead-letter jobs, always scoped to a workspace.
+        """Get dead-letter jobs, newest first, always scoped to a workspace.
 
         Args:
             workspace_id: REQUIRED workspace scope. This method's only
@@ -2675,6 +3010,7 @@ class DatabaseService:
                 the workspace the caller already proved it owns. Default
                 ``'pending'``.
             limit: Maximum results to return.
+            before_id: Only jobs with a smaller id (page cursor, #370).
 
         Returns:
             List of dead-letter job records, all belonging to workspace_id.
@@ -2700,9 +3036,12 @@ class DatabaseService:
 
             if status:
                 query = query.where(self.dead_letter_jobs.c.status == status)
+            if before_id is not None:
+                query = query.where(self.dead_letter_jobs.c.id < before_id)
 
+            # By id, not created_at: before_id must match the sort order.
             results = session.execute(
-                query.order_by(self.dead_letter_jobs.c.created_at.desc()).limit(limit)
+                query.order_by(self.dead_letter_jobs.c.id.desc()).limit(limit)
             ).fetchall()
 
             return [dict(row._mapping) for row in results]
@@ -2733,6 +3072,7 @@ class DatabaseService:
         job_id: int,
         status: str,
         resolved_at: datetime | None = None,
+        expected_status: str | None = None,
     ) -> bool:
         """Update the status of a dead-letter job.
 
@@ -2740,6 +3080,7 @@ class DatabaseService:
             job_id: The dead-letter job identifier
             status: New status ('pending', 'retrying', 'resolved', 'abandoned')
             resolved_at: Optional resolution timestamp
+            expected_status: When set, update only a row still in this status
 
         Returns:
             True if updated
@@ -2755,10 +3096,11 @@ class DatabaseService:
             if resolved_at is not None:
                 values["resolved_at"] = resolved_at
 
+            conditions = [self.dead_letter_jobs.c.id == job_id]
+            if expected_status is not None:
+                conditions.append(self.dead_letter_jobs.c.status == expected_status)
             result = session.execute(
-                self.dead_letter_jobs.update()
-                .where(self.dead_letter_jobs.c.id == job_id)
-                .values(**values)
+                self.dead_letter_jobs.update().where(*conditions).values(**values)
             )
             return bool(result.rowcount > 0)  # type: ignore[return-value]
 
@@ -2828,14 +3170,339 @@ class DatabaseService:
             )
             return int(result.rowcount)  # type: ignore[return-value]
 
-    async def increment_dead_letter_retry(self, job_id: int) -> bool:
-        """Increment the retry count and set status to 'retrying'.
+    async def reconcile_dead_letter_jobs(self, document_id: str | None = None) -> dict[str, int]:
+        """Close unresolved rows that no longer describe an open failure (#370).
+
+        * ``resolved``: a later run of the document succeeded, but its
+          best-effort resolve did not land. Proof is the stats ledger, written
+          only after both stores succeeded; ``status='processed'`` is not
+          enough, because it is set before the vectors are written.
+        * ``expired``: the document row existed when the failure was recorded
+          (``DOCUMENT_EXISTED_KEY``) and is gone now, so the document was deleted.
+          Without that proof the row stays open and retriable: the document row
+          may never have been created. Rows from older versions have no proof.
+        * ``superseded``: a newer unresolved row exists for the same document.
+          That one carries the current failure and payload.
+
+        Conversation rows are never closed here: a conversation whose first
+        flush failed has no document row either, and each row holds different
+        turns. Rows are kept in the table, only their status changes.
+
+        Args:
+            document_id: Limit to one document; None covers every workspace
+                (maintenance only: it returns counts, never rows).
+
+        Returns:
+            Number of rows moved to each status.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            rows = session.execute(
+                text(
+                    """
+                    WITH candidates AS (
+                        SELECT d.id,
+                            CASE
+                                WHEN p.id IS NULL
+                                    AND d.original_message->:existed_key IS NOT NULL
+                                    THEN 'expired'
+                                WHEN p.status = 'processed'
+                                    AND p.workspace_id = d.workspace_id
+                                    AND p.active_run_id IS DISTINCT FROM d.workflow_run_id
+                                    AND EXISTS (
+                                        SELECT 1 FROM workspace_stats_ledger l
+                                        WHERE l.workflow_run_id = p.active_run_id
+                                          AND l.applied_at > d.created_at
+                                    ) THEN 'resolved'
+                                WHEN d.workflow_run_id IS NOT NULL
+                                    AND EXISTS (
+                                        SELECT 1 FROM dead_letter_jobs n
+                                        WHERE n.document_id = d.document_id
+                                          AND n.workspace_id = d.workspace_id
+                                          AND (n.created_at, n.id) > (d.created_at, d.id)
+                                          AND n.workflow_run_id IS NOT NULL
+                                          AND n.status IN ('pending', 'retrying')
+                                          AND NOT starts_with(n.error_type, :conversation)
+                                    ) THEN 'superseded'
+                            END AS new_status
+                        FROM dead_letter_jobs d
+                        LEFT JOIN processed_documents p ON p.document_id = d.document_id
+                        WHERE d.status IN ('pending', 'retrying')
+                          AND NOT starts_with(d.error_type, :conversation)
+                          AND (CAST(:document_id AS TEXT) IS NULL
+                               OR d.document_id = :document_id)
+                        FOR UPDATE OF d SKIP LOCKED
+                    )
+                    UPDATE dead_letter_jobs j
+                    SET status = c.new_status, resolved_at = NOW(), updated_at = NOW()
+                    FROM candidates c
+                    WHERE j.id = c.id AND c.new_status IS NOT NULL
+                    RETURNING j.id, j.document_id, j.status
+                    """
+                ),
+                {
+                    "document_id": document_id,
+                    "conversation": self.CONVERSATION_ERROR_TYPE_PREFIX,
+                    "existed_key": self.DOCUMENT_EXISTED_KEY,
+                },
+            ).fetchall()
+
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row.status] = counts.get(row.status, 0) + 1
+            logger.info(
+                "Closed outdated dead-letter job",
+                job_id=row.id,
+                document_id=row.document_id,
+                status=row.status,
+            )
+        return counts
+
+    def _failed_chunks_expired(self, retention_days: int) -> ColumnElement[bool]:
+        """Condition on processed_documents: its chunks may be deleted (#454).
+
+        Deleting cannot be undone, so every part must hold and any doubt keeps
+        the chunks:
+
+        * a file document that is 'failed' and was not changed for that long;
+        * it was never indexed: no run is known to have succeeded, and its chunks
+          never replaced those of another run, which may have been a good version.
+          After a failed refresh the stored chunks are the only text left of a
+          document that used to work, so they stay;
+        * every chunk has a known run and was not edited (an edit moves
+          ingested_at away from created_at). Chunks added by hand have no run;
+        * no dead-letter job is waiting: someone may still repair the document.
+
+        Conversations are excluded: they have no source file to rebuild from.
+        """
+        docs, chunks = self.processed_documents.c, self.document_chunks.c
+        events, jobs = self.ingestion_events.c, self.dead_letter_jobs.c
+        ledger = self.workspace_stats_ledger.c
+        return and_(
+            docs.status == DocumentStatus.FAILED.value,
+            docs.document_type == "file",
+            docs.chunks_replaced.is_(False),
+            docs.updated_at < func.now() - timedelta(days=retention_days),
+            exists().where(chunks.processed_document_id == docs.id),
+            ~exists().where(
+                chunks.processed_document_id == docs.id,
+                or_(
+                    chunks.workflow_run_id.is_(None),
+                    chunks.ingested_at.is_distinct_from(chunks.created_at),
+                    exists().where(ledger.workflow_run_id == chunks.workflow_run_id),
+                ),
+            ),
+            ~exists().where(
+                events.document_id == docs.document_id,
+                events.event_type == "stored_weaviate",
+                events.status == "succeeded",
+            ),
+            ~exists().where(
+                jobs.document_id == docs.document_id,
+                jobs.status.in_(self.DEAD_LETTER_UNRESOLVED_STATUSES),
+            ),
+        )
+
+    async def list_expired_failed_chunk_documents(self, retention_days: int) -> list[dict]:
+        """Documents whose failed chunks are old enough to delete (#454)."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        docs = self.processed_documents.c
+        with self.get_session() as session:
+            rows = session.execute(
+                select(docs.document_id, docs.workspace_id)
+                .where(self._failed_chunks_expired(retention_days))
+                .order_by(docs.id)
+            ).fetchall()
+        return [dict(row._mapping) for row in rows]
+
+    async def delete_expired_failed_chunks(self, document_id: str, retention_days: int) -> int:
+        """Delete one document's failed chunks if that is still allowed (#454).
+
+        Locks the document and its chunks, then checks the condition again: a
+        refresh, edit or reindex may have started since the document was listed.
+        NOWAIT, so this never blocks or deadlocks a user's write; if a row is in
+        use it raises and nothing is deleted.
+
+        Returns:
+            Number of chunks deleted.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        docs, chunks = self.processed_documents, self.document_chunks
+        with self.get_session() as session:
+            doc_pk = session.execute(
+                select(docs.c.id)
+                .where(docs.c.document_id == document_id)
+                .with_for_update(nowait=True)
+            ).scalar_one_or_none()
+            if doc_pk is None:
+                return 0
+            session.execute(
+                select(chunks.c.id)
+                .where(chunks.c.processed_document_id == doc_pk)
+                .with_for_update(nowait=True)
+            ).fetchall()
+            allowed = session.execute(
+                select(docs.c.id).where(
+                    docs.c.id == doc_pk, self._failed_chunks_expired(retention_days)
+                )
+            ).first()
+            if allowed is None:
+                return 0
+
+            result = session.execute(
+                chunks.delete().where(chunks.c.processed_document_id == doc_pk)
+            )
+            # The workspace counters never included a failed run, so only the
+            # document's own count changes.
+            session.execute(docs.update().where(docs.c.id == doc_pk).values(chunk_count=0))
+            deleted = int(result.rowcount or 0)  # type: ignore[attr-defined]
+        logger.info("Deleted chunks of a failed run", document_id=document_id, chunks=deleted)
+        return deleted
+
+    async def touch_document(self, document_id: str) -> None:
+        """Mark a document as recently used, so retention keeps its chunks (#454)."""
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            session.execute(
+                self.processed_documents.update()
+                .where(self.processed_documents.c.document_id == document_id)
+                .values(updated_at=datetime.now(UTC))
+            )
+
+    async def count_unresolved_dead_letter_jobs(self) -> dict[tuple[str, str], int]:
+        """Count unresolved rows over all workspaces, keyed by (status, kind).
+
+        For the /metrics gauge (#370): numbers only, never rows. Combinations
+        without rows are returned as 0, so a drained backlog reads 0.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        counts = {
+            (status, kind): 0
+            for status in self.DEAD_LETTER_UNRESOLVED_STATUSES
+            for kind in ("document", "conversation")
+        }
+        jobs = self.dead_letter_jobs
+        is_conversation = jobs.c.error_type.startswith(
+            self.CONVERSATION_ERROR_TYPE_PREFIX, autoescape=True
+        ).label("is_conversation")
+        with self.get_session() as session:
+            for row in session.execute(
+                select(jobs.c.status, is_conversation, func.count().label("total"))
+                .where(jobs.c.status.in_(self.DEAD_LETTER_UNRESOLVED_STATUSES))
+                .group_by(jobs.c.status, is_conversation)
+            ):
+                kind = "conversation" if row.is_conversation else "document"
+                counts[(row.status, kind)] = int(row.total)
+        return counts
+
+    async def get_dead_letter_replay_blocker(self, job_id: int) -> str | None:
+        """Say why replaying this job could damage newer or foreign data (#370).
+
+        The payload is outdated once a run that started after this failure has
+        stored the document. 'processed' is enough here, unlike in
+        ``reconcile_dead_letter_jobs``: refusing a replay loses nothing, while
+        the stats ledger row that proves success can be missing.
+
+        Reads the facts itself instead of relying on ``reconcile_dead_letter_jobs``:
+        that skips rows locked by another session, which leaves the job looking open.
+
+        Returns:
+            The reason, or None if the job may be replayed.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        with self.get_session() as session:
+            row = session.execute(
+                text(
+                    """
+                    SELECT p.id IS NULL
+                               AND d.original_message->:existed_key IS NOT NULL AS deleted,
+                           p.workspace_id <> d.workspace_id AS foreign_document,
+                           EXISTS (
+                               SELECT 1 FROM dead_letter_jobs n
+                               WHERE n.document_id = d.document_id
+                                 AND n.workspace_id = d.workspace_id
+                                 AND (n.created_at, n.id) > (d.created_at, d.id)
+                                 AND n.workflow_run_id IS NOT NULL
+                                 AND NOT starts_with(n.error_type, :conversation)
+                           ) AS failed_again,
+                           p.active_run_claimed_at > d.created_at
+                               AND p.active_run_id IS DISTINCT FROM d.workflow_run_id
+                               AND (p.status = 'processed' OR EXISTS (
+                                   SELECT 1 FROM workspace_stats_ledger l
+                                   WHERE l.workflow_run_id = p.active_run_id
+                               )) AS outdated
+                    FROM dead_letter_jobs d
+                    LEFT JOIN processed_documents p ON p.document_id = d.document_id
+                    WHERE d.id = :job_id
+                    """
+                ),
+                {
+                    "job_id": job_id,
+                    "conversation": self.CONVERSATION_ERROR_TYPE_PREFIX,
+                    "existed_key": self.DOCUMENT_EXISTED_KEY,
+                },
+            ).first()
+        if row is None:
+            return None
+        if row.deleted:
+            return "the document was deleted"
+        if row.foreign_document:
+            return "the document id now belongs to another workspace"
+        if row.outdated:
+            return "a newer run already stored this document; refresh or re-upload it instead"
+        if row.failed_again:
+            return "a newer run of this document failed; retry that job instead"
+        return None
+
+    async def has_user_written_chunks(self, document_id: str) -> bool:
+        """Whether a user added or edited chunks of this document (#133).
+
+        Re-processing the source file replaces them.
+        """
+        if not self.engine:
+            raise RuntimeError("Database not connected")
+
+        chunks = self.document_chunks.c
+        with self.get_session() as session:
+            return bool(
+                session.execute(
+                    select(
+                        exists().where(
+                            chunks.document_id == document_id,
+                            (chunks.metadata["chunk_source"].astext == "manual_api")
+                            # An edit moves ingested_at past created_at.
+                            | (chunks.ingested_at > chunks.created_at),
+                        )
+                    )
+                ).scalar_one()
+            )
+
+    async def increment_dead_letter_retry(
+        self, job_id: int, *, expected_status: str, expected_retry_count: int
+    ) -> bool:
+        """Claim a job for retry: count the attempt and set it to 'retrying'.
 
         Args:
             job_id: The dead-letter job identifier
+            expected_status: The status the caller read. If the row has changed
+                since, nothing is written, so a resolved row is never reopened.
+            expected_retry_count: The count the caller read. Without it, two
+                retries that both read 'retrying' would both claim the row.
 
         Returns:
-            True if updated
+            True if claimed
         """
         if not self.engine:
             raise RuntimeError("Database not connected")
@@ -2848,10 +3515,15 @@ class DatabaseService:
                     SET retry_count = retry_count + 1,
                         status = 'retrying',
                         updated_at = NOW()
-                    WHERE id = :job_id
+                    WHERE id = :job_id AND status = :expected_status
+                      AND retry_count = :expected_retry_count
                 """
                 ),
-                {"job_id": job_id},
+                {
+                    "job_id": job_id,
+                    "expected_status": expected_status,
+                    "expected_retry_count": expected_retry_count,
+                },
             )
             return bool(result.rowcount > 0)  # type: ignore[return-value]
 
@@ -2887,6 +3559,12 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                logger.info(
+                    "Workspace purged; ingestion event not recorded",
+                    workspace_id=workspace_id,
+                )
+                return 0
             result = session.execute(
                 self.ingestion_events.insert()
                 .values(
@@ -2998,6 +3676,12 @@ class DatabaseService:
             raise RuntimeError("Database not connected")
 
         with self.get_session() as session:
+            if self._workspace_is_purged(session, workspace_id):
+                logger.info(
+                    "Workspace purged; redaction failure not recorded",
+                    workspace_id=workspace_id,
+                )
+                return 0
             result = session.execute(
                 self.redaction_audit.insert()
                 .values(

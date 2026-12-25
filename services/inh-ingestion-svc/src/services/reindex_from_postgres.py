@@ -31,11 +31,12 @@ pipeline just processed.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from src.models.document import DocumentChunk
+from src.services.embedder import embed_texts_with_progress
 
 if TYPE_CHECKING:
     from src.services.database import DatabaseService
@@ -84,15 +85,16 @@ async def reindex_document_from_postgres(
 ) -> ReindexResult:
     """Embed ``document_id``'s existing Postgres chunks into Weaviate.
 
-    Does not touch ``processed_documents``/``document_chunks`` and does not
+    Changes only ``processed_documents.updated_at`` in Postgres and does not
     re-fetch, re-extract, or re-chunk anything — see module docstring for why.
 
     Idempotent: any partial/stale vectors for this document are cleared first
     (mirroring the idempotent-reindex step in ``store_in_weaviate``), so
     retrying a failed run never leaves duplicate objects.
 
-    Returns a ``ReindexResult`` with ``skipped=True`` (never raises) when the
-    document or its chunks are missing, so an operator script can report a
+    Returns a ``ReindexResult`` with ``skipped=True`` when the document or its
+    chunks are missing, new vectors cannot be written, or its old vectors cannot
+    be cleared, so an operator script can report a
     clear reason instead of a stack trace for an already-fixed or
     never-actually-orphaned document.
     """
@@ -105,6 +107,32 @@ async def reindex_document_from_postgres(
             reason="document not found in processed_documents",
         )
 
+    # Same guard as store_in_weaviate (#450): a purge can start while the chunks
+    # are being embedded, and writing them would bring purged data back.
+    from src.services.database import WorkspacePurgedError
+    from src.temporal.activities.store import _refuse_if_purged
+
+    try:
+        await _refuse_if_purged(database, weaviate, doc["workspace_id"])
+        try:
+            return await _reindex(database, weaviate, document_id, doc)
+        finally:
+            await _refuse_if_purged(database, weaviate, doc["workspace_id"])
+    except WorkspacePurgedError:
+        return ReindexResult(
+            document_id=document_id,
+            chunks_embedded=0,
+            skipped=True,
+            reason="workspace is purged or being purged",
+        )
+
+
+async def _reindex(
+    database: DatabaseService, weaviate: WeaviateService, document_id: str, doc: dict[str, Any]
+) -> ReindexResult:
+    # Before reading: keeps retention from deleting these chunks while they are
+    # being embedded (#454).
+    await database.touch_document(document_id)
     rows = await _load_all_chunks(database, document_id)
     if not rows:
         return ReindexResult(
@@ -130,15 +158,29 @@ async def reindex_document_from_postgres(
         for row in sorted(rows, key=lambda r: r["chunk_index"])
     ]
 
+    # The write checks both of these too, but only after the delete below, when
+    # the vectors this document still had would already be gone (#223).
+    try:
+        await weaviate.ensure_workspace_collection(workspace_id)
+        await embed_texts_with_progress(["probe"])
+    except Exception as exc:  # noqa: BLE001 -- reported to the operator as the reason
+        return ReindexResult(
+            document_id=document_id,
+            chunks_embedded=0,
+            skipped=True,
+            reason=f"new vectors cannot be written, nothing removed: {exc}",
+        )
+
     deleted_ok, deleted_count = await weaviate.delete_document_chunks_graceful(
         workspace_id=workspace_id, document_id=document_id, user_id=user_id
     )
     if not deleted_ok:
-        logger.warning(
-            "Could not clear existing Weaviate chunks before reindex (non-fatal, "
-            "proceeding — store_chunks_with_tenant will add alongside any survivors)",
+        # Writing now would leave stale vectors searchable next to the new ones.
+        return ReindexResult(
             document_id=document_id,
-            workspace_id=workspace_id,
+            chunks_embedded=0,
+            skipped=True,
+            reason="existing vectors could not be cleared; nothing written, run again",
         )
 
     # Provenance (#41): same fallback order store_in_weaviate uses.

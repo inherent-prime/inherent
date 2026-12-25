@@ -54,6 +54,7 @@ EXPECTED_ANNOTATIONS: dict[str, tuple[bool, bool | None, bool | None]] = {
     "list_workspaces": READ_ONLY,
     # write, idempotent, non-destructive (#308's table)
     "remember": WRITE_IDEMPOTENT,
+    "append_conversation_turns": WRITE_IDEMPOTENT,
     # upload dedups by filename and replaces the existing document's content
     "upload_document": DESTRUCTIVE,
     # refresh replaces chunks, discarding manual edits

@@ -47,7 +47,14 @@ Redis/Valkey (or Pub/Sub):
   row: `document_id`, `workspace_id`, optional `external_id`, `deleted_at`.
   Best-effort (a failed publish is logged and counted, the delete stands).
   No consumer inside this repo; it lets external mirrors drop deleted
-  documents. Workspace purge does not publish it.
+  documents. Workspace purge does not publish it; see the next event.
+- `WorkspacePurgedMessage` (#450) — ingestion publishes this to
+  `core.workspace.purged.v1` (`MQ_WORKSPACE_PURGED_TOPIC`) when a
+  [workspace purge](../maintainers/workspace-purge-runbook.md) finished:
+  `workspace_id`, `purged_at`. A consumer must drop everything it holds for
+  that workspace: documents, conversations and counters. Best-effort after 5
+  attempts, and a retry or a rerun can deliver it twice, so handle it
+  idempotently. No consumer inside this repo.
 
 Every message is versioned (`contract_version`, default `"1.0.0"`) so a
 schema change is visible, not silent. Every message also carries an optional
@@ -210,7 +217,7 @@ activity with its own timeout and retry policy:
 | Status → `processing` | `set_document_status` | 10s | 2 (1–3s) | Best-effort — status is observability, not truth |
 | Tenant ready | `ensure_tenant_ready` | 30s | 3 (1–10s) | Propagates — fails the run |
 | Fetch from storage | `fetch_document` | 2 min | 6 (2–30s) | Propagates |
-| Extract text | `extract_text` | 5 min | 3 (2–30s), **unless non-retryable** | Propagates (or fails on attempt 1 for deterministic errors, §7) |
+| Extract text | `extract_text` (audio and images on their own task queues, `-asr` and `-ocr`) | 5 min (audio: 60 min) | 3 (2–30s), **unless non-retryable** | Propagates (or fails on attempt 1 for deterministic errors, §7) |
 | Chunk text | `chunk_text` | 2 min | 2 (1–10s) | Propagates |
 | Store PostgreSQL | `store_in_postgresql` | 60s | 5 (2–30s) | Propagates → workflow marks the document `failed` + dead-letters, then raises so Temporal close status is Failed (#230) |
 | Store Weaviate (parallel with PG) | `store_in_weaviate` | scales with chunk count for **serial** batch worst-case (one-batch min ≈130s covers per-batch retries; cap 2h; `weaviate_store_budget.py` + `embedding_defaults`, #228, cap raised #298) + `heartbeat_timeout` ≈200s (#298) | 5 (5–60s, #229) | Same failure path as PG; activity embeds under bounded parallel batch concurrency (`EMBEDDING_MAX_CONCURRENCY` default 2, #231 phase 1) but the timeout always budgets serial completion so lowering concurrency cannot under-budget. **#298:** the activity now heartbeats real per-batch embedding progress (`weaviate.py`'s `store_chunks_with_tenant` / `embedder.embed_texts_with_progress`), paired with `heartbeat_timeout` on this call site — a worker that stops advancing is caught in roughly one batch's worst-case retry window instead of waiting out StartToClose, which is what made raising the StartToClose cap from 15m to 2h safe (a 60,215-chunk document needs well over 15m even with zero retries; it hit the old cap on every attempt). **Residual (#229):** activity-level Temporal retries still re-embed the whole document from scratch — heartbeating detects a stall faster, it does not make the retry resumable; no durable checkpoint yet. |
@@ -360,6 +367,15 @@ columns on `processed_documents`, added across two migrations:
   claim on `workflow.info().start_time` — deterministic and safe inside
   `@workflow.run`, unlike `datetime.now()` — with the guard "unclaimed OR
   existing claim started at or before mine" (`database.py:1093-1105`).
+
+Conversations use the same fence, but one conversation spans several workflow
+runs (24 h idle finalize, `continue_as_new`). Each `ConversationMemoryWorkflow`
+run therefore calls `claim_conversation_run` before its first store (#444). That
+claim uses the same start-time ordering and never creates the row. A store that
+is still skipped as superseded is dead-lettered. The workflow id and the
+document id are a hash of `(workspace_id, external_id)`. Conversations created
+before #443 keep their `conv-<workspace>-<external_id>` document id
+(`conversation_identity.py`).
 
 Three rounds of fixes for one root cause is itself a lesson recorded in
 [`docs/developer/learnings.md` #110](../developer/learnings.md#110-a-fixed-workflow-id-turns-a-routine-race-into-a-10-minute-stall-and-terminating-a-workflow-doesnt-stop-its-work-2026-08-06):
@@ -642,7 +658,18 @@ it. That retry path passes `supersede_running=False`
 default — because a dead-letter replay is a payload that already failed
 once, possibly superseded since by a corrected upload; superseding a
 healthy newer run with a stale replayed one would silently discard the
-newer content (§3.2's exact hazard, from the other direction).
+newer content (§3.2's exact hazard, from the other direction). The bulk
+`POST /dead-letter/retry` uses the same function
+(`src/services/dead_letter_replay.py`), which first closes the row if its
+document is known to be deleted (`expired`) or has a newer failure (`superseded`) or a
+newer success (`resolved`), so neither path can replay outdated content (#370).
+
+**Chunks of failed runs.** The two stores are written in parallel, so a run that
+fails on Weaviate has usually stored its PostgreSQL chunks already. Each chunk
+records its run (`document_chunks.workflow_run_id`; NULL = unknown). They are
+kept unless `FAILED_CHUNK_RETENTION_DAYS` is set; see
+[Failed-chunk retention](../reference/configuration.md#failed-chunk-retention-454)
+for what may be deleted (#454).
 
 **Staging and the 4MB limit.** Temporal's gRPC transport caps a single
 payload at 4MB — too small for extracted text or chunk arrays from a large
@@ -656,7 +683,11 @@ Each workflow run gets its own staging rows, cleaned up in the workflow's
 doesn't run workflow code), a periodic 15-minute sweep
 (`_periodic_staging_cleanup`) is the actual safety net for a superseded
 run's orphaned staging rows, not the one-time startup sweep the #110 PR
-originally, and incorrectly, cited as sufficient
+originally, and incorrectly, cited as sufficient. The sweep asks Temporal
+whether each run older than 1 hour is over and never deletes rows of an open
+run (#370): no age limit works, because store attempts take up to 2 hours each
+and an activity can wait in a queue without limit. If Temporal is unreachable
+nothing is deleted; runs Temporal no longer knows are swept after 7 days
 ([`docs/developer/learnings.md` #110](../developer/learnings.md#110-a-fixed-workflow-id-turns-a-routine-race-into-a-10-minute-stall-and-terminating-a-workflow-doesnt-stop-its-work-2026-08-06)).
 
 **Compensating writes are themselves fallible — CLAUDE.md's governing rule.**

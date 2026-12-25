@@ -35,6 +35,14 @@ def db_service():
     yield None
 
 
+@pytest.fixture(autouse=True)
+def embedder(monkeypatch):
+    """The embedding service answers, unless a test says otherwise."""
+    embed = AsyncMock(return_value=[[0.1]])
+    monkeypatch.setattr("src.services.reindex_from_postgres.embed_texts_with_progress", embed)
+    return embed
+
+
 DOC_STATUS_ROW = {
     "document_id": "doc-orphaned",
     "workspace_id": "ws-1",
@@ -66,6 +74,7 @@ def _mock_database(*, doc: dict | None, chunk_pages: list[list[dict]]) -> AsyncM
     db = AsyncMock()
     db.get_document_status = AsyncMock(return_value=doc)
     db.get_document_chunks = AsyncMock(side_effect=list(chunk_pages) + [[]])
+    db.get_workspace_purge_status = AsyncMock(return_value=None)
     return db
 
 
@@ -125,8 +134,40 @@ class TestReindexDocumentFromPostgres:
         weaviate.delete_document_chunks_graceful.assert_awaited_once_with(
             workspace_id="ws-1", document_id="doc-orphaned", user_id="user-1"
         )
-        # Delete must happen before the write (idempotent reindex ordering).
-        assert weaviate.method_calls[0][0] == "delete_document_chunks_graceful"
+        # Check, then delete, then write (idempotent reindex ordering).
+        assert [c[0] for c in weaviate.method_calls] == [
+            "ensure_workspace_collection",
+            "delete_document_chunks_graceful",
+            "store_chunks_with_tenant",
+        ]
+
+    @pytest.mark.parametrize("broken", ["collection identity", "embedding service"])
+    async def test_removes_nothing_when_new_vectors_cannot_be_written(self, broken, embedder):
+        db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
+        weaviate = _mock_weaviate()
+        check = weaviate.ensure_workspace_collection if "identity" in broken else embedder
+        check.side_effect = RuntimeError(f"bad {broken}")
+
+        result = await reindex_document_from_postgres(
+            database=db, weaviate=weaviate, document_id="doc-orphaned"
+        )
+
+        assert result.skipped is True
+        assert f"nothing removed: bad {broken}" in result.reason
+        weaviate.delete_document_chunks_graceful.assert_not_awaited()
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
+
+    async def test_writes_nothing_when_old_vectors_cannot_be_cleared(self):
+        db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
+        weaviate = _mock_weaviate(delete_ok=False)
+
+        result = await reindex_document_from_postgres(
+            database=db, weaviate=weaviate, document_id="doc-orphaned"
+        )
+
+        assert result.skipped is True
+        assert "could not be cleared" in result.reason
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
 
     async def test_paginates_beyond_the_first_chunk_page(self):
         # Two full pages (size 200 in the module) plus a short final page --
@@ -179,3 +220,35 @@ class TestReindexDocumentFromPostgres:
 
         _, kwargs = weaviate.store_chunks_with_tenant.await_args
         assert kwargs["source_uri"] == "https://example/report.pdf"
+
+
+class TestPurgedWorkspace:
+    """A reindex must not bring purged data back (#450)."""
+
+    @pytest.mark.parametrize("store_error", [None, RuntimeError("half written")])
+    async def test_undone_when_the_purge_started_during_the_write(self, store_error):
+        db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
+        db.get_workspace_purge_status.side_effect = [None, "purged"]
+        weaviate = _mock_weaviate()
+        if store_error:
+            weaviate.store_chunks_with_tenant.side_effect = store_error
+
+        result = await reindex_document_from_postgres(
+            database=db, weaviate=weaviate, document_id="doc-orphaned"
+        )
+
+        assert result.skipped and "purged" in result.reason
+        weaviate.store_chunks_with_tenant.assert_awaited_once()
+        weaviate.delete_workspace_collection.assert_awaited_once_with("ws-1")
+
+    async def test_refused_when_already_purged(self):
+        db = _mock_database(doc=DOC_STATUS_ROW, chunk_pages=[[_chunk_row(0)]])
+        db.get_workspace_purge_status.return_value = "purging"
+        weaviate = _mock_weaviate()
+
+        result = await reindex_document_from_postgres(
+            database=db, weaviate=weaviate, document_id="doc-orphaned"
+        )
+
+        assert result.skipped
+        weaviate.ensure_workspace_collection.assert_not_awaited()

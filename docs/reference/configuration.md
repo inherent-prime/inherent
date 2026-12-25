@@ -66,6 +66,7 @@ and binds all datastore ports to `127.0.0.1`.
 | --- | --- | --- |
 | `SEARCH_MAX_WORKSPACE_CONCURRENCY` | `8` | Max workspaces searched concurrently per multi-workspace request |
 | `FRESHNESS_MAX_AGE_DAYS` | `90` | Evidence older than this is flagged `is_stale` (never filtered) |
+| `STALE_RESULT_WEIGHT` | `1.0` (off) | Down-weights `is_stale` results within the returned page (#161): each keeps this share (`0.0`–`1.0`) of its score lead over the page's lowest score. Never removes a result. Applies to REST and MCP. See [Search ranking](search-ranking.md#down-weight-stale-results-161) |
 | `EMBEDDING_PROVIDER` | `tei` | `tei` (default, non-negotiable) or `openai_compatible` — see [Embedding provider](#embedding-provider-model-identity-guard) below |
 | `EMBEDDING_SERVICE_URL` | `http://text-embeddings-inference:80` | Base URL of the embedding endpoint |
 | `EMBEDDING_API_KEY` | unset | `Authorization: Bearer <key>` sent to the provider. TEI works with none set; never logged (**secret**) |
@@ -125,6 +126,7 @@ and binds all datastore ports to `127.0.0.1`.
 | `SERVICE_MODE` | `worker` | `worker`, `standalone`, or `migrate` (release init runs migrations) | no |
 | `DATABASE_URL` | **required** | PostgreSQL (read/write; migration target). Boot fails if unset | yes |
 | `WEAVIATE_URL` | **required** | Weaviate URL. Boot fails if unset | no |
+| `WEAVIATE_GRPC_PORT` | `50051` | Weaviate gRPC port, on the host of `WEAVIATE_URL`. Compose publishes it to the host as `15051`; the operator scripts in `scripts/` pick that up by themselves | no |
 | `WEAVIATE_API_KEY` | unset | Weaviate Bearer key | yes |
 | `MONGODB_URI` / `MONGODB_DB_NAME` | `mongodb://localhost:27017` / `main` | Mongo for audit-log writes | yes / no |
 | `WORKSPACE_OWNER_LOOKUP_ENABLED` | `true` | Store each document under the workspace owner's tenant, looked up from Mongo `workspaces.user_id` (prime#331). Set `false` only for a deployment that runs without Mongo; then the event's `user_id` is the tenant |
@@ -138,10 +140,38 @@ and binds all datastore ports to `127.0.0.1`.
 | Variable | Default | Effect | Secret |
 | --- | --- | --- | --- |
 | `STORAGE_BACKEND` | `s3` | `s3` / `gcs` / `local` / `azure` | no |
-| `STORAGE_BUCKET` | `inherent-documents` | Bucket name; must match public-api's `AWS_S3_BUCKET` (#176) — mostly a fallback, since uploads carry their own bucket in the event payload | no |
+| `STORAGE_BUCKET` | `inherent-documents` | Bucket name; must match public-api's `AWS_S3_BUCKET` (#176) — uploads carry their own bucket in the event payload, but a workspace purge deletes files only from this one | no |
 | `AWS_S3_ENDPOINT` / `AWS_REGION` | unset / `us-east-1` | S3-compatible endpoint + region. Region must match public-api's `AWS_S3_REGION` (#132) — public-api also reads this var directly | no |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | unset | S3 credentials | yes |
 | `ALLOW_URL_BASED_INGESTION` | `false` | Gates `storage_backend="azure"` on `fetch_document`/`extract_text`. There is no real Azure Blob client in this codebase — `azure` means "fetch `storage_url` directly", which bypasses the #210 `storage_path`/`workspace_id` check entirely (#214). Off by default; enabling it leaves only #34's SSRF guard between a caller-supplied URL and the tenant's store | no |
+
+### Failed-chunk retention (#454)
+
+When a run fails after its chunks were stored in PostgreSQL, those chunks stay
+in `document_chunks`. This setting deletes them after a number of days.
+
+| Variable | Default | Effect | Secret |
+| --- | --- | --- | --- |
+| `FAILED_CHUNK_RETENTION_DAYS` | `0` | Days since the document last changed before its chunks are deleted. `0` = never. Suggested value when enabled: `30` | no |
+
+**Deleting cannot be undone.** The document row and the uploaded file stay, so
+`POST /v1/documents/{id}/refresh` can still rebuild the chunks while the file
+exists. The worker checks every 15 minutes and deletes only when all of this is
+true:
+
+- The document is `failed` and is not a conversation.
+- It was never indexed. A document that worked before a failed refresh keeps its
+  chunks, even if the refresh had already replaced them. When a later run has
+  replaced stored chunks, it is not certain that the earlier run failed, so those
+  chunks are kept too, also after several failed retries.
+- Every chunk records the run that wrote it, and none was edited or added by
+  hand. Chunks from before migration 027 have no recorded run and are never
+  deleted, so an existing backlog does not shrink.
+- It has no `pending` or `retrying` dead-letter job. Retry or abandon those jobs
+  first ([Readme](https://github.com/inherent-prime/inherent/blob/main/services/inh-ingestion-svc/Readme.md)).
+- It has no open ingestion run and no vectors in Weaviate, in any tenant of the
+  workspace. If Temporal or Weaviate cannot be asked, the chunks are kept until a
+  later check.
 
 ### Image OCR limits (#432)
 
@@ -153,7 +183,7 @@ only.
 | `OCR_PAGE_TIMEOUT_SECONDS` | `60` | Tesseract time limit per page. A multi-page TIFF keeps its other pages and marks the slow one `[page N skipped: OCR timed out after Ns]`; a single image that times out fails the document (`ImageOcrTimeout`) | no |
 | `OCR_DOCUMENT_TIMEOUT_SECONDS` | `240` | Total OCR time per document. Remaining TIFF pages are dropped with a `[truncated: OCR time budget ...]` notice. Keep it below the 5-minute `extract_text` activity timeout | no |
 | `OCR_MAX_IMAGE_PIXELS` | `50000000` | Largest image or page (width × height) decoded for OCR, checked from the header before decoding. Larger single images fail (`ImageTooLarge`); larger TIFF pages are skipped and marked | no |
-| `OCR_MAX_CONCURRENCY` | `2` | Pages decoded and OCR'd at once per worker process, across all documents | no |
+| `OCR_MAX_CONCURRENCY` | `2` | Images OCR'd at once per worker process. Further images wait on the Temporal task queue `<TEMPORAL_TASK_QUEUE>-ocr`; the wait does not count against any timeout (#446) | no |
 
 A document left with no text because pages timed out or were too large is
 marked `failed`, never indexed as a placeholder (#428).
@@ -214,6 +244,7 @@ heartbeats with a 2-minute heartbeat timeout. See
 | `REDIS_URL` | `redis://localhost:6379` | Valkey/Redis URL (when backend is `redis`) | yes |
 | `MQ_UPLOAD_TOPIC` | `core.document.uploaded.v1` | Consumed upload topic — must match publisher | no |
 | `MQ_COMPLETION_TOPIC` | `core.document.processed.v1` | Processed-document event topic | no |
+| `MQ_WORKSPACE_PURGED_TOPIC` | `core.workspace.purged.v1` | Topic for the `workspace.purged` event sent after a workspace purge (#450). Empty disables it | no |
 | `MQ_CONSUMER_GROUP` | `ingestion-workers` | Consumer group | no |
 | `MQ_CONVERSATION_TOPIC` | `core.conversation.turn.v1` | Consumed conversation-turn topic (#306) — must match public-api's `MQ_CONVERSATION_TOPIC`. Delivered to `ConversationMemoryWorkflow` via `signal_with_start` | no |
 | `MQ_CONVERSATION_CONSUMER_GROUP` | `ingestion-conversation-workers` | Own consumer group — kept separate from `MQ_CONSUMER_GROUP` so a conversation turn is never interleaved with (or lost to) the document-upload cursor | no |
@@ -270,8 +301,8 @@ fires for a content type outside `FILE_TYPE_REGISTRY`:
    - `tabular` (csv, xlsx) → row-based chunking. Never splits a row in half;
      every chunk carries the table's header row (and XLSX's `## Sheet: <name>`
      heading, when present).
-   - `structured` (json, pptx) → section-based chunking, split at the
-     extractor's own `## ` boundaries (PPTX slide headings). Falls back to
+   - `structured` (json, pptx, ipynb) → section-based chunking, split at the
+     extractor's own `## ` boundaries (PPTX slides, notebook cells). Falls back to
      size-based chunking when no such markers exist (JSON has none).
    - `prose` (txt, markdown, docx, eml, epub, rtf, odt, pdf, html) →
      unchanged sentence chunking, UNLESS the text opens with a `Key: value`
@@ -335,7 +366,7 @@ docstring (`src/temporal/activities/redact.py`) for the full reasoning.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `TEMPORAL_ENABLED` | `false` | Enable Temporal orchestration |
-| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring. The worker also polls `<TEMPORAL_TASK_QUEUE>-asr` for audio transcription (#429) |
+| `TEMPORAL_HOST` / `TEMPORAL_NAMESPACE` / `TEMPORAL_TASK_QUEUE` | `localhost:7233` / `default` / `document-ingestion` | Temporal wiring. The worker also polls `<TEMPORAL_TASK_QUEUE>-asr` for audio transcription (#429) and `<TEMPORAL_TASK_QUEUE>-ocr` for image OCR (#446) |
 | `TEMPORAL_MAX_CONCURRENT_ACTIVITIES` / `TEMPORAL_MAX_CONCURRENT_WORKFLOW_TASKS` | `10` / `10` | Concurrency caps |
 | `TEMPORAL_AUDIT_NAMESPACE` / `TEMPORAL_AUDIT_TASK_QUEUE` | `audit` / `audit-writer-queue` | Audit workflow wiring |
 | `TENANT_IDLE_DAYS` | `30` | Inactivity days before a Weaviate tenant is deactivatable |
@@ -354,6 +385,7 @@ with whatever this same var tells the sidecar to load):
 | --- | --- | --- | --- |
 | `POSTGRES_USER` / `POSTGRES_DB` | `postgres` / `knowledge_base` | Postgres identity + DB | no |
 | `POSTGRES_PASSWORD` | dev `postgres`; **release: required** | Postgres password (embedded into `DATABASE_URL`) | yes |
+| `APP_DATABASE_URL` | unset (admin user) | Full PostgreSQL URL for the two services only, so they can run as the [least-privilege role](../deploy/production.md#use-a-least-privilege-database-role) while migrations and bootstrap keep the admin user (#335) | yes |
 | `WEAVIATE_API_KEY` | dev `local-dev-weaviate-key`; **release: required** | Configures Weaviate's accepted keys AND both clients | yes |
 | `INHERENT_REGISTRY` / `INHERENT_VERSION` | `ghcr.io/inherent-prime` / `latest` | Release-stack image source + tag | no |
 | `INHERENT_ASR` | unset | Any non-empty value (e.g. `1`) makes the release stack run `ingestion-svc:<version>-asr`, which transcribes audio (#430). Unset it to turn ASR off; `0` still turns it on. `inherent up --asr` sets it | no |
@@ -463,7 +495,11 @@ collection's `description` and checked on every write (`inh-ingestion-svc`,
   normal write with nothing to verify) and change
   `EMBEDDING_PROVIDER`/`EMBEDDING_MODEL_ID` in a **later**, separate deploy
   — never both at once, and never with the opt-in on as a substitute for
-  that sequencing.
+  that sequencing. To stamp existing collections in bulk, with a check of
+  their vector dimension, use
+  [the adoption command](../maintainers/embedding-identity-adoption-runbook.md)
+  (#408). Ingestion logs `embedding_identity_unstamped_collections` with a
+  count when it starts, so you can see whether you need it.
 - **Unstamped collection, query path** — the query path never adopts or
   writes Weaviate schema (public-api has no business PATCHing schema from a
   read path), and cannot cheaply prove a multi-tenant collection empty
@@ -486,9 +522,11 @@ these vars to match), or two different embedding configs are pointed at the
 same Weaviate instance. Fix the config to match the vector space the target
 collection was actually built with, or plan a real re-embed migration if the
 model genuinely needs to change. For the adoption-required case
-specifically: confirm the collection's *existing* vectors actually match the
-active provider before setting `EMBEDDING_ADOPT_UNSTAMPED_COLLECTIONS=true`
-— the flag does not verify that for you, it only removes the guard.
+specifically: run
+[the adoption command](../maintainers/embedding-identity-adoption-runbook.md).
+It checks the vector dimension before it stamps. The
+`EMBEDDING_ADOPT_UNSTAMPED_COLLECTIONS=true` flag does not verify anything,
+it only removes the guard.
 
 ## Not configurable via environment
 
