@@ -8,6 +8,7 @@ All notable changes to Inherent are documented here. The format follows
 ### Security
 
 - **Compose no longer publishes internal services on all interfaces.** Temporal and its UI (no authentication), TEI, ingestion and metrics, and in the dev stack the datastores, now bind `127.0.0.1`; only the public API (`18000`) stays reachable off-host. **Upgrade:** remote access to the others now needs an SSH tunnel.
+- **EPUB and ODT uploads have a limit on expanded size.** A file whose markup expands past 20 MB or 1,000,000 tags now fails ingestion with a clear error. Runs of more than 100 ODF spaces are shortened to 100. (#477)
 - **A former workspace owner is no longer re-admitted by upload history.** The PostgreSQL fallback now applies only to workspaces with no Mongo record. **Upgrade:** a workspace whose Mongo record does not name the user as owner or member is no longer accessible to them.
 - **Workspace-scoped keys get `403` from `/v1/admin/*`.**
 - **Viewers can no longer write eval feedback** (REST `POST /v1/evals/feedback`, MCP `report_feedback`).
