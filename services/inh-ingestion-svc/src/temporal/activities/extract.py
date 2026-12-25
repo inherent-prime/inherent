@@ -1806,6 +1806,59 @@ def _extract_eml_text(content: bytes, filename: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Reading markup out of an uploaded ZIP container (EPUB, ODT)
+# ---------------------------------------------------------------------------
+
+# The upload size cap covers the compressed file only. These two budgets cover
+# what comes out of it, summed over every markup member read from one document
+# (a chapter listed twice in an EPUB spine counts twice).
+#
+# Bytes: far above a real book, whose markup is a few MB.
+_MAX_ZIP_MARKUP_BYTES = 20_000_000
+# Tags: parsed markup costs memory per element, not per byte.
+_MAX_ZIP_MARKUP_TAGS = 1_000_000
+
+
+class _ZipMarkupReader:
+    """Reads markup members of one ZIP container within a shared budget.
+
+    Counts the bytes that really come out of the decompressor, never the size
+    the archive declares, which the uploader controls. Over budget is a
+    non-retryable failure: the same bytes fail the same way every time.
+    """
+
+    def __init__(self, zf: zipfile.ZipFile, kind: str, filename: str) -> None:
+        self._zf = zf
+        self._kind = kind
+        self._filename = filename
+        self._bytes_left = _MAX_ZIP_MARKUP_BYTES
+        self._tags_left = _MAX_ZIP_MARKUP_TAGS
+
+    def read(self, name: str) -> bytes:
+        """Return the member's bytes. Raises KeyError if it does not exist."""
+        info = self._zf.getinfo(name)
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            # EPUB and ODF allow only these two, and `ZipExtFile.read(n)`
+            # bounds the output of only these two.
+            raise self._error("uses an unsupported compression method", "UnsupportedCompression")
+
+        with self._zf.open(info) as member:
+            data = member.read(self._bytes_left + 1)
+        self._bytes_left -= len(data)
+        self._tags_left -= data.count(b"<")
+        if self._bytes_left < 0 or self._tags_left < 0:
+            raise self._error("expands to more content than can be extracted", "ExpandedTooLarge")
+        return data
+
+    def _error(self, reason: str, error_type: str) -> ApplicationError:
+        return ApplicationError(
+            f"{self._kind.upper()} extraction failed: '{self._filename}' {reason}",
+            type=f"{self._kind}{error_type}",
+            non_retryable=True,
+        )
+
+
+# ---------------------------------------------------------------------------
 # #125 -- EPUB (reuses the HTML extraction path)
 # ---------------------------------------------------------------------------
 
@@ -1837,8 +1890,9 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
       META-INF/encryption.xml manifest -- its mere presence means the
       referenced resources cannot be read as plain XHTML, so this is
       checked and rejected BEFORE attempting to parse any chapter.
+    - Markup that expands past the `_ZipMarkupReader` budget.
 
-    All ten failure sites below raise a non-retryable ``ApplicationError``
+    All of these failure sites below raise a non-retryable ``ApplicationError``
     rather than a bare exception (#206, same reasoning already applied to
     PDF/JSON/XLSX/PPTX/DOCX in this module -- see `_extract_pdf_text`):
     every one is a pure function of `content`'s bytes, so it fails
@@ -1882,8 +1936,9 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
             non_retryable=True,
         )
 
+    reader = _ZipMarkupReader(zf, "Epub", filename)
     try:
-        container_xml = zf.read("META-INF/container.xml")
+        container_xml = reader.read("META-INF/container.xml")
     except KeyError as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' is not a valid EPUB: "
@@ -1911,7 +1966,7 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
     opf_path = rootfile.attrib["full-path"]
 
     try:
-        opf_xml = zf.read(opf_path)
+        opf_xml = reader.read(opf_path)
     except KeyError as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' is not a valid EPUB: "
@@ -1978,11 +2033,11 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
         # Manifest hrefs are URL references (EPUB OPF spec): spaces and
         # non-ASCII characters are percent-encoded (e.g. "chapter%201.xhtml"
         # for a zip member literally named "chapter 1.xhtml"). Without
-        # unquoting, zf.read() misses the real member and this chapter is
+        # unquoting, reader.read() misses the real member and this chapter is
         # silently dropped (#125 review blocker 1).
         href = unquote(item.get("href", ""))
         try:
-            chapter_bytes = zf.read(opf_dir + href)
+            chapter_bytes = reader.read(opf_dir + href)
         except KeyError:
             logger.warning(
                 "EPUB manifest references a zip member that does not exist -- "
@@ -2160,6 +2215,8 @@ _ODF_PARAGRAPH_TAGS = frozenset({f"{{{_ODF_TEXT_NS}}}p", f"{{{_ODF_TEXT_NS}}}h"}
 # defect: "Word with spacing" indexed as three lines).
 _ODF_SPACE_TAG = f"{{{_ODF_TEXT_NS}}}s"
 _ODF_TAB_TAG = f"{{{_ODF_TEXT_NS}}}tab"
+# Longer runs of spaces are cut to this; the width carries no meaning in text.
+_MAX_ODF_SPACE_RUN = 100
 
 
 def _odf_extract_text(element: Any) -> list[str]:
@@ -2176,7 +2233,7 @@ def _odf_extract_text(element: Any) -> list[str]:
         # text:c (the repeat count) is itself namespaced -- prefixed XML
         # attributes carry their prefix's namespace, unlike unprefixed ones.
         count = int(element.get(f"{{{_ODF_TEXT_NS}}}c", "1") or "1")
-        return [" " * count]
+        return [" " * min(count, _MAX_ODF_SPACE_RUN)]
     if element.tag == _ODF_TAB_TAG:
         return ["\t"]
 
@@ -2211,7 +2268,8 @@ def _extract_odt_text(content: bytes, filename: str) -> str:
             (also the exact signal for a DOCX payload mislabeled as ODT --
             DOCX has `word/document.xml`, not `content.xml`, at its root),
             `content.xml` is unparseable XML, no `office:body/office:text`
-            element exists, or the walk yields no text at all. All six are
+            element exists, `content.xml` expands past the
+            `_ZipMarkupReader` budget, or the walk yields no text at all. All are
             deterministic given fixed `content` bytes (#206, same fix shape
             as PDF/JSON/XLSX/PPTX/DOCX/EPUB above) -- a bare `RuntimeError`
             here was retried 3x by Temporal's default RetryPolicy for an
@@ -2236,7 +2294,7 @@ def _extract_odt_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        content_xml = zf.read("content.xml")
+        content_xml = _ZipMarkupReader(zf, "Odt", filename).read("content.xml")
     except KeyError as e:
         # Also the exact signal for "extension says .odt but the zip is
         # actually a different OOXML/ZIP payload (e.g. DOCX)": a real ODT
