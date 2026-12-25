@@ -15,6 +15,7 @@ from src.mcp_server.http_transport import mount_mcp_http
 from src.middleware import (
     AuditLoggingMiddleware,
     AuthenticationMiddleware,
+    BodyAuthMiddleware,
     ErrorHandlerMiddleware,
     RateLimitingMiddleware,
     RequestContextMiddleware,
@@ -90,13 +91,17 @@ def create_app() -> FastAPI:
     # request flow (#149 follow-up: a same-order-as-here-but-not-reversed stack
     # previously ran RateLimit/Audit before Auth ever set request.state, so every
     # request looked unauthenticated to both).
-    # Request flow: CORS -> Security -> Context -> ErrorHandler -> Auth -> Audit -> Rate Limit -> Handler
-    # Response flow: Handler -> Rate Limit -> Audit -> Auth -> ErrorHandler -> Context -> Security -> CORS
+    # Request flow: CORS -> Security -> Context -> ErrorHandler -> Auth -> Audit -> Rate Limit -> Body Auth -> Handler
+    # Response flow: Handler -> Body Auth -> Rate Limit -> Audit -> Auth -> ErrorHandler -> Context -> Security -> CORS
     # ErrorHandler sits INSIDE Context (so get_request_context() still resolves
     # a trace_id, #222) and OUTSIDE Auth/Audit/Rate Limit (so an exception any
     # of those three raise is still rendered as problem+json, not a bare 500).
 
-    # 6. Rate limiting (added first = innermost; reads api_key_info from state)
+    # 7. Body auth (added first = innermost, so a refused request is still rate
+    # limited and audited): no /v1 body is read before the key check passes
+    app.add_middleware(BodyAuthMiddleware)
+
+    # 6. Rate limiting (reads api_key_info from state)
     app.add_middleware(RateLimitingMiddleware)
 
     # 5. Audit logging (logs after response, reads api_key_info from state)
