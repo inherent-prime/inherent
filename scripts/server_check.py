@@ -41,6 +41,7 @@ DISK_GB = 30
 BOOT_SECONDS = 600
 INGEST_SECONDS = 300
 FULL_DISK_SECONDS = 180
+RECOVERY_SECONDS = 180
 
 
 class CheckError(RuntimeError):
@@ -126,7 +127,11 @@ def open_ports(address: str) -> set[int]:
     def is_open(port: int) -> bool:
         with socket.socket() as attempt:
             attempt.settimeout(1)
-            return attempt.connect_ex((address, port)) == 0
+            if attempt.connect_ex((address, port)):
+                return False
+            # Scanning ourselves, a closed port can be the attempt's own source
+            # port: TCP then connects the socket to itself.
+            return bool(attempt.getsockname() != attempt.getpeername())
 
     with ThreadPoolExecutor(200) as pool:
         ports = range(1, 65536)
@@ -318,11 +323,15 @@ def check_full_disk(stack: Stack, disk: Disk, word: str, document: str) -> str:
         say(outcome)
     finally:
         disk.release()
-    if state := stack.unhealthy():
-        say(f"after freeing the disk: {state}; restarting the stack")
-        stack.compose("restart", check=False)
-        outcome += ", stack restarted"
-    wait_for("the stack after the full disk", BOOT_SECONDS, stack.unhealthy)
+    try:
+        wait_for("the stack after the full disk", RECOVERY_SECONDS, stack.unhealthy)
+        outcome += ", healthy again by itself"
+    except CheckError as error:
+        # `up`, not `restart`: that also reruns the one-shot jobs, all at once.
+        say(f"{error}; starting the stack again")
+        stack.compose("up", "-d", "--wait", "--wait-timeout", str(BOOT_SECONDS), check=False)
+        wait_for("the stack after the full disk", RECOVERY_SECONDS, stack.unhealthy)
+        outcome += ", healthy after `docker compose up -d`"
     stack.add(f"after{secrets.token_hex(4)}")
     if reason := stack.finds(word, document):
         raise CheckError(f"the old document is lost after the full disk: {reason}")
