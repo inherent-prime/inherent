@@ -178,7 +178,9 @@ class Stack:
         def certificate() -> str | None:
             text = sh("docker", "exec", PROXY, "cat", root, check=False)
             if "END CERTIFICATE" not in text:
-                return "the proxy has no certificate yet"
+                return "no certificate yet: " + sh(
+                    "sh", "-c", f"docker logs --tail 5 {PROXY} 2>&1", check=False
+                )
             self.tls.load_verify_locations(cadata=text)
             return None
 
@@ -369,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     passed = all(ok for _, ok, _ in results)
     if not passed:
         print(stack.compose("ps", "-a", check=False))
-        print(stack.compose("logs", "--no-color", "--tail=60", check=False)[-30000:])
+        print(stack.compose("logs", "--no-color", "--tail=40", check=False)[-30000:])
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as handle:
             handle.write("| Check | Result | Detail |\n| --- | --- | --- |\n")
