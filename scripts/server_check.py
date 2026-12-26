@@ -257,9 +257,33 @@ class Stack:
     def wait_searchable(self, word: str, document: str) -> None:
         def ready() -> str | None:
             state = self.status(document)
+            if state == "failed":
+                raise CheckError(f"document {word} ended as failed")
             return self.finds(word, document) if state == "processed" else f"status {state}"
 
         wait_for(f"document {word}", INGEST_SECONDS, ready)
+
+    def takes_uploads(self) -> None:
+        """Wait for healthy services, then for a new upload to become searchable."""
+        wait_for("the stack", RECOVERY_SECONDS, self.unhealthy)
+        word, document = f"after{secrets.token_hex(4)}", ""
+
+        def accepted() -> str | None:
+            # A service that just crashed can still show as healthy.
+            nonlocal document
+            code, reply = self.upload(word)
+            if code not in (200, 201, 202):
+                return f"upload answered {code}: {reply.get('error')}"
+            document = str(reply["document_id"])
+            return None
+
+        wait_for("a new upload", RECOVERY_SECONDS, accepted)
+        self.wait_searchable(word, document)
+
+    def restart_services(self) -> None:
+        # By name: a plain `restart` also reruns the one-shot jobs, all at once.
+        services = self.compose("ps", "--services", "--status", "running").split()
+        self.compose("restart", *services)
 
 
 # --- the checks ---------------------------------------------------------------
@@ -326,28 +350,14 @@ def check_full_disk(stack: Stack, disk: Disk, word: str, document: str) -> str:
     finally:
         disk.release()
     try:
-        wait_for("the stack after the full disk", RECOVERY_SECONDS, stack.unhealthy)
-        outcome += ", healthy again by itself"
+        stack.takes_uploads()
+        outcome += "; with space again it works by itself"
     except CheckError as error:
-        # `up`, not `restart`: that also reruns the one-shot jobs, all at once.
-        say(f"{error}; starting the stack again")
-        stack.compose("up", "-d", "--wait", "--wait-timeout", str(BOOT_SECONDS), check=False)
-        wait_for("the stack after the full disk", RECOVERY_SECONDS, stack.unhealthy)
-        outcome += ", healthy after `docker compose up -d`"
-    # MongoDB dies on a full disk and Docker restarts it, which a health status
-    # shows late. Uploads must work again within the same recovery time.
-    fresh, fresh_word = "", f"after{secrets.token_hex(4)}"
-
-    def accepted() -> str | None:
-        nonlocal fresh
-        code, reply = stack.upload(fresh_word)
-        if code not in (200, 201, 202):
-            return f"upload answered {code}: {reply.get('error')}"
-        fresh = str(reply["document_id"])
-        return None
-
-    wait_for("uploads after the full disk", RECOVERY_SECONDS, accepted)
-    stack.wait_searchable(fresh_word, fresh)
+        # Expected with Weaviate: a full disk makes it read-only until a restart.
+        say(f"with space again: {error}; restarting the services")
+        stack.restart_services()
+        stack.takes_uploads()
+        outcome += "; with space again it works after restarting the services"
     if reason := stack.finds(word, document):
         raise CheckError(f"the old document is lost after the full disk: {reason}")
     if late:
