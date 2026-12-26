@@ -3,10 +3,13 @@
 
     changed --before SHA      Did this push change the shared version? Prints
                               `step=candidate` or `step=none` for GITHUB_OUTPUT.
+    next                      Which step is due when a person starts the workflow
+                              without choosing one? Prints `step=...` as above.
     prepare --bump KIND       Bump the versions, cut the changelog and write the
                               release pull request text. Changes files only.
-    candidate                 Wait for the integration run of this commit, tag it
-                              vX.Y.Z-rcN and start publish.yml on that tag.
+    candidate                 Wait for the integration run of this commit (start one
+                              if there is none), tag the commit vX.Y.Z-rcN and
+                              start publish.yml on that tag.
     final                     After a verified candidate: write the draft Release,
                               tag the same commit vX.Y.Z and start publish.yml.
     notes --version X.Y.Z     Print the release notes made from CHANGELOG.md.
@@ -49,7 +52,8 @@ DEPLOYMENT_PATHS = (
 ENVIRONMENTS = ("release-publish", "pypi-publish-inh-contracts", "pypi-publish-inherent")
 VERIFY_JOB = "verify published images"
 INTEGRATION_POLL_SECONDS = 60
-INTEGRATION_START_POLLS = 10
+# A push lists its run within seconds. After this many polls there is none.
+INTEGRATION_START_POLLS = 3
 INTEGRATION_POLLS = 150
 
 
@@ -116,6 +120,23 @@ def changed(root: Path, before: str) -> str:
         return "none"
     released = any(t == f"v{version}" or t.startswith(f"v{version}-") for t in tags(root))
     return "none" if released else "candidate"
+
+
+def next_step(root: Path) -> str:
+    """The step that is due: a candidate for an untagged version, else a new version.
+
+    A version that has a candidate but no release waits for a person's judgement
+    (a fix, an approval or the VM check), so that step is never guessed.
+    """
+    version = shared_version(root)
+    if f"v{version}" in tags(root):
+        return "pull-request"
+    if newest := newest_rc(root, version):
+        raise ReleaseError(
+            f"v{version}-rc{newest} exists and {version} is not released yet. Choose step "
+            "`final` to release that candidate, or `candidate` to build a new one."
+        )
+    return "candidate"
 
 
 # --- prepare -----------------------------------------------------------------
@@ -315,8 +336,28 @@ def release_notes(changelog: str, version: str, repo: str, vm_check: str = "", r
 # --- candidate and final -----------------------------------------------------
 
 
+def start_integration(root: Path, repo: str, commit: str) -> None:
+    """Start integration.yml on main, which must still be at `commit`.
+
+    A workflow can be started on a branch, not on a commit.
+    """
+    head = gh_json(root, "api", f"repos/{repo}/commits/main")["sha"]
+    if head != commit:
+        raise ReleaseError(
+            f"no integration run exists for {commit[:7]}, and main has moved to {head[:7]}. "
+            "Run step `candidate` again to release the newest commit."
+        )
+    sh(root, "gh", "workflow", "run", "integration.yml", "--repo", repo, "--ref", "main")
+    print(f"started integration.yml on {commit[:7]}", flush=True)
+
+
 def wait_for_integration(root: Path, repo: str, commit: str) -> None:
-    """Return once integration.yml passed on `commit`; raise if it did not."""
+    """Return once integration.yml passed on `commit`; raise if it did not.
+
+    Starts the run when there is none: integration.yml skips a push that changes
+    only the retrieval scores. A run that failed is not started again.
+    """
+    started_at: int | None = None
     url = f"repos/{repo}/actions/workflows/integration.yml/runs?head_sha={commit}&branch=main"
     for poll in range(INTEGRATION_POLLS):
         runs = gh_json(root, "api", url)["workflow_runs"]
@@ -328,10 +369,13 @@ def wait_for_integration(root: Path, repo: str, commit: str) -> None:
                 f"the integration run on {commit[:7]} ended as {runs[0]['conclusion']}: "
                 f"{runs[0]['html_url']}. Fix it or re-run it, then run step `candidate`."
             )
-        if not runs and poll >= INTEGRATION_START_POLLS:
+        if not runs and started_at is None and poll >= INTEGRATION_START_POLLS:
+            start_integration(root, repo, commit)
+            started_at = poll
+        elif not runs and started_at is not None and poll - started_at > INTEGRATION_START_POLLS:
             raise ReleaseError(
-                f"no integration run exists for {commit[:7]}. Run the Integration workflow on "
-                "main, then run step `candidate`."
+                f"the integration run started for {commit[:7]} did not appear. main may have "
+                "moved: run step `candidate` again."
             )
         print(f"waiting for the integration run on {commit[:7]}", flush=True)
         time.sleep(INTEGRATION_POLL_SECONDS)
@@ -492,6 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("changed").add_argument("--before", required=True)
+    commands.add_parser("next")
     prepare_args = commands.add_parser("prepare")
     prepare_args.add_argument("--bump", choices=("major", "minor", "patch"), required=True)
     prepare_args.add_argument("--contracts", default="")
@@ -510,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "changed":
             output(step=changed(REPO_ROOT, args.before))
+        elif args.command == "next":
+            output(step=next_step(REPO_ROOT))
         elif args.command == "prepare":
             day = datetime.datetime.now(datetime.UTC).date().isoformat()
             version, body = prepare(REPO_ROOT, repo, args.bump, args.contracts.strip(), day)
