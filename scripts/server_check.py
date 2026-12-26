@@ -200,12 +200,14 @@ class Stack:
         rows = [json.loads(line) for line in self.compose("ps", "-a", "--format", "json").splitlines()]
         if not rows:
             return "no containers"
+        config = json.loads(self.compose("config", "--format", "json"))["services"]
+        jobs = {name for name, service in config.items() if service.get("restart") == "no"}
         bad = [
             f"{r['Service']}={r['State']}/{r['Health'] or '-'}"
             for r in rows
             if not (
                 (r["State"] == "running" and r["Health"] in ("healthy", ""))
-                or (r["State"] == "exited" and r["ExitCode"] == 0)
+                or (r["Service"] in jobs and r["State"] == "exited" and r["ExitCode"] == 0)
             )
         ]
         return ", ".join(bad) or None
@@ -280,10 +282,9 @@ class Stack:
         wait_for("a new upload", RECOVERY_SECONDS, accepted)
         self.wait_searchable(word, document)
 
-    def restart_services(self) -> None:
-        # By name: a plain `restart` also reruns the one-shot jobs, all at once.
-        services = self.compose("ps", "--services", "--status", "running").split()
-        self.compose("restart", *services)
+    def recreate(self) -> None:
+        # Not `restart`: that runs every one-shot job at once, before its services.
+        self.compose("up", "-d", "--force-recreate", "--wait", "--wait-timeout", str(BOOT_SECONDS))
 
 
 # --- the checks ---------------------------------------------------------------
@@ -354,10 +355,10 @@ def check_full_disk(stack: Stack, disk: Disk, word: str, document: str) -> str:
         outcome += "; with space again it works by itself"
     except CheckError as error:
         # Expected with Weaviate: a full disk makes it read-only until a restart.
-        say(f"with space again: {error}; restarting the services")
-        stack.restart_services()
+        say(f"with space again: {error}; recreating the containers")
+        stack.recreate()
         stack.takes_uploads()
-        outcome += "; with space again it works after restarting the services"
+        outcome += "; with space again it works after `docker compose up -d --force-recreate`"
     if reason := stack.finds(word, document):
         raise CheckError(f"the old document is lost after the full disk: {reason}")
     if late:

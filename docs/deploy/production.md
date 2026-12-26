@@ -328,12 +328,11 @@ first.
 ### After a full disk
 
 Uploads are refused or end as `failed` while the disk is full. Free some space,
-then restart the running services: Weaviate stays read-only above 90% disk use
-until it restarts, so new documents would keep failing.
+then recreate the containers; the data stays in its volumes. Without this,
+Weaviate stays read-only once disk use passed 90%, so new documents keep failing.
 
 ```bash
-docker compose -f docker-compose.release.yml restart \
-  $(docker compose -f docker-compose.release.yml ps --services --status running)
+docker compose -f docker-compose.release.yml up -d --force-recreate --wait
 ```
 
 Then upload the failed documents again.
