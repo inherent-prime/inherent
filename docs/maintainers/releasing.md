@@ -226,7 +226,12 @@ git diff --name-only v<last published> vX.Y.Z-rcN -- docker-compose.release.yml 
   '*Dockerfile' services/inh-cli/src/inh_cli/stack.py docs/deploy/
 ```
 
-No output: skip it. Otherwise use a fresh VM set up as in
+No output: skip it. Otherwise run the **Server check** workflow with the
+candidate's tag: `scripts/server_check.py` runs the items below against the
+published images on a fresh GitHub-hosted VM. Such a VM can't reboot, so stopping
+and starting Docker stands in for it, and the port scan runs from the VM itself.
+
+To check by hand instead, use a fresh VM set up as in
 [docs/deploy/production.md](../deploy/production.md), with the candidate's
 images, one uploaded document and a TLS reverse proxy:
 
