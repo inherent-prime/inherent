@@ -5,9 +5,45 @@ search:
 
 # Releasing
 
-A maintainer starts every release and approves the publish. The checks after
-that are automated and fail closed: a check that cannot run fails or shows as
-skipped, it never passes.
+A maintainer starts every release, merges its pull request and approves the
+publish. Everything between those steps runs in GitHub Actions and fails closed:
+a check that cannot run fails or shows as skipped, it never passes.
+
+## The release in short
+
+| # | Who | What happens |
+| --- | --- | --- |
+| 1 | Maintainer | **Actions → Release → Run workflow**, step `pull-request`, and the bump (see [Versioning](#versioning)) |
+| 2 | `release.yml` | Bumps the versions and lock files, cuts the changelog, opens the release pull request |
+| 3 | Maintainer | Presses **Approve workflows to run** on that pull request, reviews it (see the [checklist](#release-checklist)) and merges it |
+| 4 | `release.yml` | Waits for `integration.yml` on that commit, tags `vX.Y.Z-rc1`, starts `publish.yml` on the tag |
+| 5 | Reviewer | Approves the candidate's publish jobs in the **Actions** tab |
+| 6 | `publish.yml` | Publishes the candidate, boots and tests it, then starts step `final` of `release.yml` |
+| 7 | Maintainer | Only when deployment files changed: does the [manual VM check](#manual-vm-check) and runs step `final` with its result. A comment on the release pull request asks for it |
+| 8 | `release.yml` | Writes the draft Release from the changelog, tags `vX.Y.Z` on the candidate's commit, starts `publish.yml` |
+| 9 | Reviewer | Approves the final publish jobs |
+| 10 | `publish.yml` | Publishes, tests again, publishes the Release, checks that everything agrees |
+
+Only a push to `main` that changes the shared version starts step 4. Any other
+merge releases nothing. The logic is in `scripts/release.py`, tested by
+`tests/test_release_workflow.py`.
+
+**When a step stops**
+
+- Integration failed on the release commit: fix it on `main`, then run step
+  `candidate`. If the run was only cancelled or flaky, re-run it first.
+- A candidate is bad: fix it on `main`, then run step `candidate` again. It tags
+  the next `-rcN`.
+- `inh-contracts` changed: step `pull-request` asks for its new version, because
+  only a person can judge if a schema change is breaking.
+- Any step can be run again. Existing tags on the right commit and an existing
+  draft Release are kept.
+- To stop a release, reject the waiting publish job. Nothing is published then.
+- A published version is never replaced. To take one back, tell users to pin the
+  previous `INHERENT_VERSION` and release a patch.
+
+**Doing it by hand** stays possible: a tag pushed by a person starts
+`publish.yml` too, and step `final` accepts a candidate tagged that way.
 
 ## Versioning
 
@@ -42,15 +78,9 @@ note. Use patch only for fixes.
 
 ## Release Checklist
 
-0. Bump the shared `version` in the ingestion, public-api and cli
-   `pyproject.toml` files (see [Versioning](#versioning)), then regenerate each
-   `uv.lock` (`uv lock --project services/<svc>`) — the lock pins the version
-   and the images build from it (#226). Bump `inh-contracts` only when its
-   schemas changed. Do this in the same change that cuts the changelog
-   (step 4); CI fails when only one of the two is done. Check before tagging:
-   ```bash
-   python3 scripts/check_release.py versions --tag vX.Y.Z
-   ```
+Check these on the release pull request. `release.yml` has already bumped the
+versions, regenerated the lock entries and cut the changelog.
+
 1. Confirm README and service docs match the shipped behavior.
 2. Run the offline release-acceptance suites in one shot:
    ```bash
@@ -64,20 +94,21 @@ note. Use patch only for fixes.
    more than 5% (root `tests/`: 30%). The slow Compose e2e gate
    is **not** part of this target — it runs in CI via `integration.yml` (or
    locally via `make dev` + `make test-integration`).
-3. Confirm the latest `integration.yml` (Compose e2e gate) and coverage floors
-   are green in CI.
-4. Cut the changelog: rename `[Unreleased]` in `CHANGELOG.md` to
-   `[X.Y.Z] — YYYY-MM-DD` (bare version + date — no codename or theme) and
-   add a fresh empty `[Unreleased]` above it. Thanks to the CLAUDE.md
-   release-tagging rule, every shipped change is already listed — do not
-   reconstruct history at release time.
-5. Tag from a clean commit history that does not include unpublished or private planning artifacts (`docs/superpowers/` specs and plans are public by policy).
-6. Write the GitHub Release as a **draft** right after pushing the final tag:
+3. Confirm the coverage floors are green in CI. The candidate is tagged only
+   after `integration.yml` (Compose e2e gate) passed on the merged commit.
+4. Read the new `[X.Y.Z] — YYYY-MM-DD` section in `CHANGELOG.md` (bare version +
+   date — no codename or theme). Thanks to the CLAUDE.md release-tagging rule,
+   every shipped change is already listed — do not reconstruct history at
+   release time. The Release notes are made from this section: the bold lead of
+   each entry becomes its bullet, and every **Upgrade:** note goes to Upgrade.
+   Preview them with:
    ```bash
-   gh release create vX.Y.Z --verify-tag --draft \
-     --title "vX.Y.Z" \
-     --notes-file <notes.md>
+   python3 scripts/release.py notes --version X.Y.Z
    ```
+5. Release from a clean commit history that does not include unpublished or private planning artifacts (`docs/superpowers/` specs and plans are public by policy).
+6. Step `final` writes the GitHub Release as a **draft**. Edit it while the final
+   build waits for approval, if you want to. If you write it before that step
+   runs, yours is kept.
    Do not publish it yourself: `publish.yml` does, once the published images
    pass their checks (see [Cutting an image release](#cutting-an-image-release)).
    The title is the bare tag — no codename, no theme, no ` — <name>` suffix.
@@ -132,24 +163,21 @@ job is bound to the **`release-publish`** GitHub Environment. To make publishing
 require human sign-off, configure that environment once in
 **Settings → Environments → `release-publish` → Required reviewers** (add the
 maintainers who may approve a publish). Until reviewers are configured the push
-job runs without pausing.
+job runs without pausing, so `release.yml` refuses to tag anything when this or a
+`pypi-publish-*` environment has no required reviewers.
+
+`release.yml` also needs **Settings → Actions → General → Allow GitHub Actions to
+create and approve pull requests**. It uses only the workflow's own token.
 
 ### Cutting an image release
 
-1. Complete the [Release Checklist](#release-checklist) above and merge the
-   release commit to `main`.
-2. Push a release-candidate tag, let CI build, then approve to publish:
-   ```bash
-   git tag vX.Y.Z-rc1 && git push origin vX.Y.Z-rc1   # candidate
-   ```
-   A `-rcN` tag publishes `:X.Y.Z-rcN` only — it never moves `:latest`.
-3. When the candidate is accepted (including the
-   [manual VM check](#manual-vm-check), if this release needs it), push the final
-   tag:
-   ```bash
-   git tag vX.Y.Z && git push origin vX.Y.Z           # final
-   ```
-   A final (non-`rc`) tag publishes `:X.Y.Z`, `:X.Y`, and moves `:latest`.
+1. Follow [the release in short](#the-release-in-short) up to the merge of the
+   release pull request.
+2. The candidate `vX.Y.Z-rcN` publishes `:X.Y.Z-rcN` only — it never moves
+   `:latest`.
+3. The final tag `vX.Y.Z` publishes `:X.Y.Z`, `:X.Y`, and moves `:latest`. It is
+   made on the candidate's commit, after the candidate passed step 5 and, if
+   this release needs it, the [manual VM check](#manual-vm-check).
 4. In both cases, the workflow pauses on the `release-publish` environment until
    a reviewer approves the run in the **Actions** tab. Nothing is pushed to GHCR
    without that approval.
@@ -208,9 +236,10 @@ images, one uploaded document and a TLS reverse proxy:
   without being searchable. Delete the file, restart the stack if needed: a new
   upload becomes searchable and the old document is still found.
 
-Record the outcome under **Upgrade** in the GitHub Release, for example
-`- VM check on v0.10.0-rc1: reboot, ports, TLS, full disk passed`. If an item
-failed or was skipped, say so there with the reason.
+Then run step `final` of the Release workflow and write the outcome in
+`vm_check`, for example `reboot, ports, TLS, full disk passed`. If an item failed
+or was skipped, say so with the reason. It is recorded under **Upgrade** in the
+GitHub Release.
 
 ### Republishing images
 

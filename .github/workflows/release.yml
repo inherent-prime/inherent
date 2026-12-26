@@ -1,0 +1,166 @@
+name: Release
+
+# Runs the steps of a release around publish.yml. The logic is in
+# scripts/release.py; the maintainer's view is docs/maintainers/releasing.md.
+#
+#   Run workflow, step `pull-request`  opens the version and changelog PR
+#   that PR is merged                  tags vX.Y.Z-rc1, starts publish.yml
+#   publish.yml verified the candidate starts step `final` here (its last job)
+#   step `final`                       drafts the Release, tags vX.Y.Z on the
+#                                      same commit, starts publish.yml
+#
+# This workflow never publishes: both publish.yml runs stop at the
+# `release-publish` Environment until a reviewer approves them.
+#
+# A tag made with the workflow token starts no other workflow, but an explicit
+# workflow_dispatch does. That is why publish.yml is started by name, on the tag.
+
+on:
+  push:
+    branches: [main]
+    # The shared version lives here too. A push that leaves it alone, or that
+    # changes the file but not the version, releases nothing (job `plan`).
+    paths:
+      - "services/inh-cli/pyproject.toml"
+  workflow_dispatch:
+    inputs:
+      step:
+        description: "What to do"
+        type: choice
+        options:
+          - pull-request
+          - candidate
+          - final
+        default: pull-request
+      bump:
+        description: "pull-request: size of the version bump"
+        type: choice
+        options:
+          - minor
+          - patch
+          - major
+        default: minor
+      contracts:
+        description: "pull-request: new inh-contracts version, only if its schemas changed"
+        type: string
+        default: ""
+      vm_check:
+        description: "final: result of the manual VM check, or why it was skipped"
+        type: string
+        default: ""
+      candidate:
+        description: "final: candidate tag (publish.yml fills this in)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One release at a time; a running step always finishes.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: decide the step
+    # Never on a fork: its syncs would tag and publish from the fork.
+    if: github.repository == 'inherent-prime/inherent' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      step: ${{ steps.push.outputs.step || inputs.step }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags, and the version before this push
+
+      - name: Did this push change the version?
+        id: push
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: python3 scripts/release.py changed --before "$BEFORE"
+
+  pull-request:
+    name: open the release pull request
+    needs: plan
+    if: needs.plan.outputs.step == 'pull-request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bump the versions and cut the changelog
+        id: prepare
+        env:
+          BUMP: ${{ inputs.bump }}
+          CONTRACTS: ${{ inputs.contracts }}
+        run: >-
+          python3 scripts/release.py prepare --bump "$BUMP" --contracts "$CONTRACTS"
+          --body-file "$RUNNER_TEMP/body.md"
+
+      # Opened by the bot, so any maintainer can be the required reviewer. Its
+      # checks wait for "Approve workflows to run" on the pull request.
+      - name: Open the pull request
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          branch="chore/release-$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "chore(release): prepare v$VERSION"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --label release \
+            --title "chore(release): prepare v$VERSION" --body-file "$RUNNER_TEMP/body.md"
+
+  candidate:
+    name: tag the candidate
+    needs: plan
+    if: needs.plan.outputs.step == 'candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180 # waits for the integration run of this commit
+    permissions:
+      actions: write # start publish.yml
+      contents: write # create the tag
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Wait for integration, tag, start publish.yml
+        run: python3 scripts/release.py candidate
+
+  final:
+    name: tag the final release
+    needs: plan
+    if: needs.plan.outputs.step == 'final'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # start publish.yml
+      contents: write # create the draft Release and the tag
+      pull-requests: write # say on the release PR what it waits for
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Draft the Release, tag, start publish.yml
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          VM_CHECK: ${{ inputs.vm_check }}
+        run: python3 scripts/release.py final --candidate "$CANDIDATE" --vm-check "$VM_CHECK"
