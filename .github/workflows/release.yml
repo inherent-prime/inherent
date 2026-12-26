@@ -3,7 +3,8 @@ name: Release
 # Runs the steps of a release around publish.yml. The logic is in
 # scripts/release.py; the maintainer's view is docs/maintainers/releasing.md.
 #
-#   Run workflow, step `pull-request`  opens the version and changelog PR
+#   Run workflow (step `next`)         opens the version and changelog PR, or tags
+#                                      a merged version that has no candidate yet
 #   that PR is merged                  tags vX.Y.Z-rc1, starts publish.yml
 #   publish.yml verified the candidate starts step `final` here (its last job)
 #   step `final`                       drafts the Release, tags vX.Y.Z on the
@@ -25,13 +26,14 @@ on:
   workflow_dispatch:
     inputs:
       step:
-        description: "What to do"
+        description: "What to do (next: the step that is due)"
         type: choice
         options:
+          - next
           - pull-request
           - candidate
           - final
-        default: pull-request
+        default: next
       bump:
         description: "pull-request: size of the version bump"
         type: choice
@@ -68,7 +70,7 @@ jobs:
     if: github.repository == 'inherent-prime/inherent' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
-      step: ${{ steps.push.outputs.step || inputs.step }}
+      step: ${{ steps.push.outputs.step || steps.next.outputs.step || inputs.step }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -81,6 +83,11 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
         run: python3 scripts/release.py changed --before "$BEFORE"
+
+      - name: Which step is due?
+        id: next
+        if: inputs.step == 'next'
+        run: python3 scripts/release.py next
 
   pull-request:
     name: open the release pull request
@@ -129,7 +136,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180 # waits for the integration run of this commit
     permissions:
-      actions: write # start publish.yml
+      actions: write # start integration.yml if it did not run, and publish.yml
       contents: write # create the tag
     env:
       GH_TOKEN: ${{ github.token }}
@@ -139,7 +146,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Wait for integration, tag, start publish.yml
+      - name: Run or wait for integration, tag, start publish.yml
         run: python3 scripts/release.py candidate
 
   final:

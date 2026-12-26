@@ -99,6 +99,9 @@ class GitHub:
         self.root = root
         self.releases = [{"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False}]
         self.integration = [{"status": "completed", "conclusion": "success", "html_url": "u"}]
+        # The runs listed after integration.yml is started; None: none appears.
+        self.started_integration: list[dict] | None = None
+        self.main: str | None = None  # None: main is at the checked-out commit
         self.publish: dict[str, list[dict]] = {}
         self.verified = "success"
         self.unprotected: str | None = None
@@ -118,6 +121,10 @@ class GitHub:
             return ""
         if args[:2] == ("workflow", "run"):
             tag = args[args.index("--ref") + 1]
+            if args[2] == "integration.yml":
+                self.integration = self.started_integration or []
+                self.writes.append(f"run {args[2]} {tag}")
+                return ""
             self.publish.setdefault(tag, []).append({"id": 7})
             self.writes.append(f"run {args[2]} {tag}")
             return ""
@@ -129,6 +136,8 @@ class GitHub:
             _git(self.root, "tag", tag, fields["sha"])
             self.writes.append(f"tag {tag}")
             return "{}"
+        if url.endswith("/commits/main"):
+            return json.dumps({"sha": self.main or _git(self.root, "rev-parse", "HEAD")})
         if "integration.yml" in url:
             return json.dumps({"workflow_runs": self.integration})
         if "publish.yml" in url:
@@ -251,6 +260,17 @@ def test_a_version_that_already_has_a_tag_is_left_alone(repo, github, tag) -> No
     assert release.changed(repo, before) == "none"
 
 
+def test_next_opens_a_release_or_finishes_the_one_that_was_merged(repo, github) -> None:
+    assert release.next_step(repo) == "pull-request"
+    _prepared(repo)
+    assert release.next_step(repo) == "candidate"
+    _git(repo, "tag", "v1.1.0-rc1")
+    with pytest.raises(release.ReleaseError, match="Choose step `final`"):
+        release.next_step(repo)
+    _git(repo, "tag", "v1.1.0")
+    assert release.next_step(repo) == "pull-request"
+
+
 # --- candidate ---------------------------------------------------------------
 
 
@@ -278,13 +298,50 @@ def test_a_fix_on_main_gets_the_next_candidate(repo, github) -> None:
         ([{"status": "completed", "conclusion": "failure", "html_url": "u"}], "ended as failure"),
         ([{"status": "completed", "conclusion": "cancelled", "html_url": "u"}], "as cancelled"),
         ([{"status": "in_progress", "conclusion": None, "html_url": "u"}], "did not finish"),
-        ([], "no integration run exists"),
     ],
 )
 def test_an_untested_commit_is_never_tagged(repo, github, runs, message) -> None:
     _prepared(repo)
     github.integration = runs
     with pytest.raises(release.ReleaseError, match=message):
+        release.candidate(repo, REPO)
+    assert github.writes == []
+
+
+def test_a_commit_without_an_integration_run_gets_one(repo, github) -> None:
+    _prepared(repo)
+    github.integration = []
+    github.started_integration = [{"status": "completed", "conclusion": "success", "html_url": "u"}]
+    assert release.candidate(repo, REPO) == "v1.1.0-rc1"
+    assert github.writes == [
+        "run integration.yml main",
+        "tag v1.1.0-rc1",
+        "run publish.yml v1.1.0-rc1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("started", "message"),
+    [
+        ([{"status": "completed", "conclusion": "failure", "html_url": "u"}], "ended as failure"),
+        (None, "did not appear"),
+    ],
+)
+def test_a_started_integration_run_must_pass(repo, github, started, message) -> None:
+    _prepared(repo)
+    github.integration = []
+    github.started_integration = started
+    with pytest.raises(release.ReleaseError, match=message):
+        release.candidate(repo, REPO)
+    # Started once, and nothing is tagged.
+    assert github.writes == ["run integration.yml main"]
+
+
+def test_integration_is_not_started_on_another_commit(repo, github) -> None:
+    _prepared(repo)
+    github.integration = []
+    github.main = "f" * 40
+    with pytest.raises(release.ReleaseError, match="main has moved"):
         release.candidate(repo, REPO)
     assert github.writes == []
 
@@ -430,6 +487,9 @@ def test_workflow_starts_only_from_upstream_main() -> None:
         assert f"if: needs.plan.outputs.step == '{job}'" in block
         assert f"          - {job}\n" in text  # offered as a choice
         assert "fetch-depth: 0" in block
+    # The preselected step is safe to start without reading the list.
+    assert "        default: next\n" in text
+    assert "if: inputs.step == 'next'" in plan
     assert "pull_request_target" not in text
     assert "secrets." not in text
 

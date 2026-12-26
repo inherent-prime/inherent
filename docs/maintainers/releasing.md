@@ -13,16 +13,20 @@ a check that cannot run fails or shows as skipped, it never passes.
 
 | # | Who | What happens |
 | --- | --- | --- |
-| 1 | Maintainer | **Actions → Release → Run workflow**, step `pull-request`, and the bump (see [Versioning](#versioning)) |
+| 1 | Maintainer | **Actions → Release → Run workflow**, and the bump (see [Versioning](#versioning)) |
 | 2 | `release.yml` | Bumps the versions and lock files, cuts the changelog, opens the release pull request |
 | 3 | Maintainer | Presses **Approve workflows to run** on that pull request, reviews it (see the [checklist](#release-checklist)) and merges it |
-| 4 | `release.yml` | Waits for `integration.yml` on that commit, tags `vX.Y.Z-rc1`, starts `publish.yml` on the tag |
+| 4 | `release.yml` | Waits for `integration.yml` on that commit, and starts it if it did not run. Then tags `vX.Y.Z-rc1`, starts `publish.yml` on the tag |
 | 5 | Reviewer | Approves the candidate's publish jobs in the **Actions** tab |
 | 6 | `publish.yml` | Publishes the candidate, boots and tests it, then starts step `final` of `release.yml` |
 | 7 | Maintainer | Only when deployment files changed: does the [manual VM check](#manual-vm-check) and runs step `final` with its result. A comment on the release pull request asks for it |
 | 8 | `release.yml` | Writes the draft Release from the changelog, tags `vX.Y.Z` on the candidate's commit, starts `publish.yml` |
 | 9 | Reviewer | Approves the final publish jobs |
 | 10 | `publish.yml` | Publishes, tests again, publishes the Release, checks that everything agrees |
+
+Step `next`, the default, does what is due: it opens the release pull request, or
+tags the candidate when the version on `main` has no tag yet. Once a candidate
+exists it stops and asks you to choose the step.
 
 Only a push to `main` that changes the shared version starts step 4. Any other
 merge releases nothing. The logic is in `scripts/release.py`, tested by
@@ -32,6 +36,8 @@ merge releases nothing. The logic is in `scripts/release.py`, tested by
 
 - Integration failed on the release commit: fix it on `main`, then run step
   `candidate`. If the run was only cancelled or flaky, re-run it first.
+- `main` moved before step `candidate` could start `integration.yml`: run step
+  `candidate` again. It never tags a commit that was not tested.
 - A candidate is bad: fix it on `main`, then run step `candidate` again. It tags
   the next `-rcN`.
 - `inh-contracts` changed: step `pull-request` asks for its new version, because
