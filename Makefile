@@ -268,21 +268,17 @@ INHERENT_VERSION     ?= latest
 ##                 Publishing runs in CI (.github/workflows/publish.yml) and
 ##                 requires human approval — this target documents the flow.
 release-images:
-	@echo "Images are published by .github/workflows/publish.yml. To cut a release:"
-	@echo "  1. Bump the shared version in the ingestion, public-api and cli pyproject.toml, run"
-	@echo "     'uv lock --project services/<svc>' for each, and cut CHANGELOG.md."
-	@echo "     Full checklist: docs/maintainers/releasing.md"
-	@echo "  2. Push a release-candidate tag, then the final tag:"
-	@echo "       git tag v<X.Y.Z>-rc1 && git push origin v<X.Y.Z>-rc1   # candidate"
-	@echo "       git tag v<X.Y.Z>     && git push origin v<X.Y.Z>       # final"
-	@echo "  3. CI builds linux/amd64+arm64, then PAUSES for approval on the"
-	@echo "     'release-publish' Environment (Settings -> Environments ->"
-	@echo "     Required reviewers). Approve the run in the Actions tab to push:"
+	@echo "Releases run in GitHub Actions. Full steps: docs/maintainers/releasing.md"
+	@echo "  1. Actions > Release > Run workflow (step: pull-request). It opens the"
+	@echo "     version and changelog pull request."
+	@echo "  2. Review and merge it. The candidate vX.Y.Z-rc1 is tagged and built."
+	@echo "  3. Approve the candidate in the Actions tab (Environments 'release-publish'"
+	@echo "     and 'pypi-publish-*'). CI smoke-tests what was published."
+	@echo "  4. If deployment files changed, do the manual VM check and run step 'final'"
+	@echo "     with its result. Otherwise the final tag follows by itself."
+	@echo "  5. Approve the final build. CI smoke-tests it and publishes the Release:"
 	@echo "       ghcr.io/<owner>/ingestion-svc:<X.Y.Z>   (+ :latest on finals)"
 	@echo "       ghcr.io/<owner>/public-api-svc:<X.Y.Z>  (+ :latest on finals)"
-	@echo "  4. For a final tag, write the notes as a draft Release now:"
-	@echo "       gh release create v<X.Y.Z> --verify-tag --draft --title v<X.Y.Z> --notes-file <notes.md>"
-	@echo "     CI smoke-tests the published images, then publishes the draft."
 
 ## release-up: Start the self-contained stack from PUBLISHED images (no build).
 release-up:
