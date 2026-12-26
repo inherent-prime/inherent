@@ -175,16 +175,21 @@ class Stack:
         sh("sudo", "sh", "-c", f"echo '{own_ip()} {HOST}' >> /etc/hosts")
         root = "/data/caddy/pki/authorities/local/root.crt"
 
-        def certificate() -> str | None:
+        def answers() -> str | None:
             text = sh("docker", "exec", PROXY, "cat", root, check=False)
-            if "END CERTIFICATE" not in text:
-                return "no certificate yet: " + sh(
-                    "sh", "-c", f"docker logs --tail 5 {PROXY} 2>&1", check=False
-                )
-            self.tls.load_verify_locations(cadata=text)
-            return None
+            if "END CERTIFICATE" in text:
+                self.tls.load_verify_locations(cadata=text)
+                code, reply = self.call("GET", "/health")
+                if code == 200:
+                    return None
+                reason = f"answered {code} {reply.get('error', '')}"
+            else:
+                reason = "no certificate yet"
+            state = sh("docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", PROXY)
+            logs = sh("sh", "-c", f"docker logs --tail 4 {PROXY} 2>&1", check=False)
+            return f"{reason}; proxy {state}: {logs}"
 
-        wait_for("TLS proxy", 60, certificate)
+        wait_for("TLS proxy", 90, answers)
 
     def unhealthy(self) -> str | None:
         rows = [json.loads(line) for line in self.compose("ps", "-a", "--format", "json").splitlines()]
