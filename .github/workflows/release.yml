@@ -3,12 +3,13 @@ name: Release
 # Runs the steps of a release around publish.yml. The logic is in
 # scripts/release.py; the maintainer's view is docs/maintainers/releasing.md.
 #
-#   Run workflow (step `next`)         opens the version and changelog PR, or tags
-#                                      a merged version that has no candidate yet
+#   Run workflow (step `next`)         does the step that is due: the version and
+#                                      changelog PR, the candidate, or `final`
 #   that PR is merged                  tags vX.Y.Z-rc1, starts publish.yml
 #   publish.yml verified the candidate starts step `final` here (its last job)
-#   step `final`                       drafts the Release, tags vX.Y.Z on the
-#                                      same commit, starts publish.yml
+#   step `final`                       runs server-check.yml on the candidate if
+#                                      deployment files changed, drafts the Release,
+#                                      tags vX.Y.Z on the same commit, starts publish.yml
 #
 # This workflow never publishes: both publish.yml runs stop at the
 # `release-publish` Environment until a reviewer approves them.
@@ -47,7 +48,7 @@ on:
         type: string
         default: ""
       vm_check:
-        description: "final: result of the manual VM check, or why it was skipped"
+        description: "final: result of a server check done by hand; leave empty to run it here"
         type: string
         default: ""
       candidate:
@@ -69,8 +70,12 @@ jobs:
     # Never on a fork: its syncs would tag and publish from the fork.
     if: github.repository == 'inherent-prime/inherent' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read # did the candidate's images pass?
+      contents: read
     outputs:
       step: ${{ steps.push.outputs.step || steps.next.outputs.step || inputs.step }}
+      check: ${{ steps.check.outputs.check }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -88,6 +93,14 @@ jobs:
         id: next
         if: inputs.step == 'next'
         run: python3 scripts/release.py next
+
+      - name: Does the candidate need the server check?
+        id: check
+        if: (steps.next.outputs.step || inputs.step) == 'final' && inputs.vm_check == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: python3 scripts/release.py server-check-tag --candidate "$CANDIDATE"
 
   pull-request:
     name: open the release pull request
@@ -149,10 +162,21 @@ jobs:
       - name: Run or wait for integration, tag, start publish.yml
         run: python3 scripts/release.py candidate
 
+  server-check:
+    name: check the candidate on a fresh server
+    needs: plan
+    if: needs.plan.outputs.check != ''
+    uses: ./.github/workflows/server-check.yml
+    with:
+      tag: ${{ needs.plan.outputs.check }}
+
   final:
     name: tag the final release
-    needs: plan
-    if: needs.plan.outputs.step == 'final'
+    needs: [plan, server-check]
+    # Also after a failed check: this job then tags nothing, and says so on the
+    # release PR. publish.yml may have started the run, so nobody gets a mail.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.step == 'final'
     runs-on: ubuntu-latest
     permissions:
       actions: write # start publish.yml
@@ -169,5 +193,5 @@ jobs:
       - name: Draft the Release, tag, start publish.yml
         env:
           CANDIDATE: ${{ inputs.candidate }}
-          VM_CHECK: ${{ inputs.vm_check }}
+          VM_CHECK: ${{ inputs.vm_check || needs.server-check.outputs.result }}
         run: python3 scripts/release.py final --candidate "$CANDIDATE" --vm-check "$VM_CHECK"

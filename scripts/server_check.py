@@ -42,6 +42,11 @@ BOOT_SECONDS = 600
 INGEST_SECONDS = 300
 FULL_DISK_SECONDS = 180
 RECOVERY_SECONDS = 180
+# For the Upgrade section of the release notes. release.yml passes it on.
+RESULT = (
+    "passed on a fresh GitHub-hosted server: TLS, exposed ports, Docker restart (not a "
+    "full reboot), full disk. After a full disk, recreate the containers."
+)
 
 
 class CheckError(RuntimeError):
@@ -418,6 +423,9 @@ def main(argv: list[str] | None = None) -> int:
             for name, ok, detail in results:
                 line = " ".join(detail.split())[:300].replace("|", "/")
                 handle.write(f"| {name} | {'passed' if ok else '**failed**'} | {line} |\n")
+    if passed and (path := os.environ.get("GITHUB_OUTPUT")):
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"result={RESULT}\n")
     return 0 if passed else 1
 
 

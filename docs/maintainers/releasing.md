@@ -19,14 +19,16 @@ a check that cannot run fails or shows as skipped, it never passes.
 | 4 | `release.yml` | Waits for `integration.yml` on that commit, and starts it if it did not run. Then tags `vX.Y.Z-rc1`, starts `publish.yml` on the tag |
 | 5 | Reviewer | Approves the candidate's publish jobs in the **Actions** tab |
 | 6 | `publish.yml` | Publishes the candidate, boots and tests it, then starts step `final` of `release.yml` |
-| 7 | Maintainer | Only when deployment files changed: does the [manual VM check](#manual-vm-check) and runs step `final` with its result. A comment on the release pull request asks for it |
+| 7 | `release.yml` | Only when deployment files changed: runs the [server check](#server-check) on the candidate. If it fails, nothing is tagged and a comment on the release pull request says so |
 | 8 | `release.yml` | Writes the draft Release from the changelog, tags `vX.Y.Z` on the candidate's commit, starts `publish.yml` |
 | 9 | Reviewer | Approves the final publish jobs |
 | 10 | `publish.yml` | Publishes, tests again, publishes the Release, checks that everything agrees |
 
-Step `next`, the default, does what is due: it opens the release pull request, or
-tags the candidate when the version on `main` has no tag yet. Once a candidate
-exists it stops and asks you to choose the step.
+Step `next`, the default, does what is due: it opens the release pull request,
+tags the candidate when the version on `main` has no tag yet, or runs `final` when
+the candidate is not released yet. It stops and asks you to choose only when `main`
+changed the shipped code after the candidate, because the candidate lacks those
+changes.
 
 Only a push to `main` that changes the shared version starts step 4. Any other
 merge releases nothing. The logic is in `scripts/release.py`, tested by
@@ -40,6 +42,8 @@ merge releases nothing. The logic is in `scripts/release.py`, tested by
   `candidate` again. It never tags a commit that was not tested.
 - A candidate is bad: fix it on `main`, then run step `candidate` again. It tags
   the next `-rcN`.
+- The server check failed: if a fix is needed, make it on `main`, then run step
+  `candidate`. If the server failed for another reason, run the workflow again.
 - `inh-contracts` changed: step `pull-request` asks for its new version, because
   only a person can judge if a schema change is breaking.
 - Any step can be run again. Existing tags on the right commit and an existing
@@ -129,8 +133,8 @@ versions, regenerated the lock entries and cut the changelog.
    ```bash
    git diff --name-only --diff-filter=A v<last published> vX.Y.Z -- '*/migrations/*.sql'
    ```
-   When deployment files changed, also add the result of the
-   [manual VM check](#manual-vm-check).
+   When deployment files changed, step `final` adds the result of the
+   [server check](#server-check).
 7. Verify the `Docs` workflow deployed green on `main` and the site's
    Release Notes page shows the new version.
 
@@ -183,7 +187,7 @@ create and approve pull requests**. It uses only the workflow's own token.
    `:latest`.
 3. The final tag `vX.Y.Z` publishes `:X.Y.Z`, `:X.Y`, and moves `:latest`. It is
    made on the candidate's commit, after the candidate passed step 5 and, if
-   this release needs it, the [manual VM check](#manual-vm-check).
+   this release needs it, the [server check](#server-check).
 4. In both cases, the workflow pauses on the `release-publish` environment until
    a reviewer approves the run in the **Actions** tab. Nothing is pushed to GHCR
    without that approval.
@@ -216,20 +220,20 @@ on a real VM. That is what the check below is for.
 
 `make release-images` prints these steps.
 
-### Manual VM check
+### Server check
 
-Run this on the release candidate when deployment files changed since the last
-published release:
+Step `final` runs this on the release candidate when deployment files changed since
+the last published release, and tags nothing until it passed:
 
 ```bash
 git diff --name-only v<last published> vX.Y.Z-rcN -- docker-compose.release.yml \
   '*Dockerfile' services/inh-cli/src/inh_cli/stack.py docs/deploy/
 ```
 
-No output: skip it. Otherwise run the **Server check** workflow with the
-candidate's tag: `scripts/server_check.py` runs the items below against the
+`server-check.yml` runs the items below (`scripts/server_check.py`) against the
 published images on a fresh GitHub-hosted VM. Such a VM can't reboot, so stopping
 and starting Docker stands in for it, and the port scan runs from the VM itself.
+You can also run the **Server check** workflow yourself, on any published tag.
 
 To check by hand instead, use a fresh VM set up as in
 [docs/deploy/production.md](../deploy/production.md), with the candidate's
@@ -248,9 +252,9 @@ images, one uploaded document and a TLS reverse proxy:
   upload becomes searchable and the old document is still found.
 
 Then run step `final` of the Release workflow and write the outcome in
-`vm_check`, for example `reboot, ports, TLS, full disk passed`. If an item failed
-or was skipped, say so with the reason. It is recorded under **Upgrade** in the
-GitHub Release.
+`vm_check`, for example `reboot, ports, TLS, full disk passed`. It replaces the
+automatic check. If an item failed or was skipped, say so with the reason. Either
+way the result is recorded under **Upgrade** in the GitHub Release.
 
 ### Republishing images
 

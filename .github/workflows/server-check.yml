@@ -9,6 +9,15 @@ on:
     paths:
       - ".github/workflows/server-check.yml"
       - "scripts/server_check.py"
+  workflow_call: # release.yml, before the final release
+    inputs:
+      tag:
+        required: true
+        type: string
+    outputs:
+      result:
+        description: "One sentence for the release notes; empty unless every check passed"
+        value: ${{ jobs.check.outputs.result }}
   workflow_dispatch:
     inputs:
       tag:
@@ -26,6 +35,8 @@ jobs:
     if: github.repository == 'inherent-prime/inherent'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      result: ${{ steps.check.outputs.result }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -44,4 +55,5 @@ jobs:
           echo "::notice::checking $tag"
 
       - name: Check the server
+        id: check
         run: python3 -u scripts/server_check.py
