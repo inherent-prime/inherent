@@ -48,6 +48,13 @@ DEPLOYMENT_PATHS = (
     "services/inh-cli/src/inh_cli/stack.py",
     "docs/deploy/",
 )
+# What a release delivers. A change here after the candidate is not in it.
+SHIPPED_PATHS = (
+    "docker-compose.release.yml",
+    "docker/",
+    "services/",
+    ":(exclude)services/*/tests/*",
+)
 # publish.yml publishes through these. Without reviewers they do not pause.
 ENVIRONMENTS = ("release-publish", "pypi-publish-inh-contracts", "pypi-publish-inherent")
 VERIFY_JOB = "verify published images"
@@ -123,19 +130,23 @@ def changed(root: Path, before: str) -> str:
 
 
 def next_step(root: Path) -> str:
-    """The step that is due: a candidate for an untagged version, else a new version.
+    """The step that is due: a new version, then its candidate, then its final release.
 
-    A version that has a candidate but no release waits for a person's judgement
-    (a fix, an approval or the VM check), so that step is never guessed.
+    A fix merged after the candidate is not in that candidate, so only a person can
+    say which of the two to release.
     """
     version = shared_version(root)
     if f"v{version}" in tags(root):
         return "pull-request"
     if newest := newest_rc(root, version):
-        raise ReleaseError(
-            f"v{version}-rc{newest} exists and {version} is not released yet. Choose step "
-            "`final` to release that candidate, or `candidate` to build a new one."
-        )
+        rc = f"v{version}-rc{newest}"
+        if later := new_files(root, f"refs/tags/{rc}", "HEAD", *SHIPPED_PATHS):
+            raise ReleaseError(
+                f"main changed after {rc} ({later[0]} and {len(later) - 1} more files). Choose "
+                "step `candidate` to release these changes too, or `final` to release "
+                f"{rc} without them."
+            )
+        return "final"
     return "candidate"
 
 
@@ -252,7 +263,7 @@ def prepare(root: Path, repo: str, bump: str, contracts: str, day: str) -> tuple
 
     deployment = new_files(root, since, "HEAD", *DEPLOYMENT_PATHS)
     vm = (
-        "Needed for this release, because deployment files changed. The release waits for its result."
+        "Runs by itself on the candidate, because deployment files changed. The final release needs it to pass."
         if deployment
         else "Not needed: no deployment file changed."
     )
@@ -277,7 +288,7 @@ How: the Release workflow wrote this. It changed only version lines, `uv.lock` v
 
 ## Notes
 
-Manual VM check: {vm}
+Server check: {vm}
 """
     return version, text
 
@@ -325,7 +336,7 @@ def release_notes(changelog: str, version: str, repo: str, vm_check: str = "", r
     if not groups and not upgrade:
         raise ReleaseError(f"the [{version}] section of CHANGELOG.md has no entries")
     if vm_check:
-        upgrade.append(f"VM check on {rc}: {' '.join(vm_check.split())}")
+        upgrade.append(f"Server check on {rc}: {' '.join(vm_check.split())}")
     groups.append(("Upgrade", upgrade or ["No action needed"]))
     parts = [f"Packages: {packages.group(1).rstrip('.')}"] if packages else []
     parts += [f"### {name}\n" + "\n".join(f"- {b}" for b in bullets) for name, bullets in groups]
@@ -478,10 +489,32 @@ def ensure_draft(root: Path, repo: str, tag: str, notes: str) -> None:
         )  # fmt: skip
 
 
+def is_published(root: Path, repo: str, tag: str) -> bool:
+    return any(r["tagName"] == tag and not r["isDraft"] for r in releases(root, repo))
+
+
+def needs_server_check(root: Path, repo: str, version: str, rc: str) -> bool:
+    since = f"v{previous_release(root, repo, version)}"
+    return bool(new_files(root, since, f"refs/tags/{rc}", *DEPLOYMENT_PATHS))
+
+
+def server_check_tag(root: Path, repo: str, version: str) -> str:
+    """The candidate that server-check.yml must check before `final`, or nothing.
+
+    `final` decides again by itself, so a wrong answer here cannot skip the check.
+    """
+    newest = newest_rc(root, version)
+    rc = f"v{version}-rc{newest}"
+    if not newest or is_published(root, repo, f"v{version}"):
+        return ""
+    require_verified(root, repo, rc)  # no images to check before that
+    return rc if needs_server_check(root, repo, version, rc) else ""
+
+
 def final(root: Path, repo: str, version: str, vm_check: str = "") -> str | None:
-    """Release the newest candidate. Returns None when the VM check is still open."""
+    """Release the newest candidate. Returns None when the server check has not passed."""
     tag = f"v{version}"
-    if any(r["tagName"] == tag and not r["isDraft"] for r in releases(root, repo)):
+    if is_published(root, repo, tag):
         print(f"::notice::{tag} is already published")
         return tag
     newest = newest_rc(root, version)
@@ -492,10 +525,10 @@ def final(root: Path, repo: str, version: str, vm_check: str = "") -> str | None
     require_approvals(root, repo)
     require_verified(root, repo, rc)
 
-    since = f"v{previous_release(root, repo, version)}"
-    if new_files(root, since, commit, *DEPLOYMENT_PATHS) and not vm_check.strip():
+    if needs_server_check(root, repo, version, rc) and not vm_check.strip():
         return None
 
+    since = f"v{previous_release(root, repo, version)}"
     changelog = sh(root, "git", "show", f"{commit}:CHANGELOG.md")
     notes = release_notes(changelog, version, repo, vm_check, rc)
     listed = check_release.migrations_in_upgrade(notes)
@@ -542,6 +575,8 @@ def main(argv: list[str] | None = None) -> int:
     prepare_args.add_argument("--contracts", default="")
     prepare_args.add_argument("--body-file", type=Path, required=True)
     commands.add_parser("candidate")
+    check_args = commands.add_parser("server-check-tag")
+    check_args.add_argument("--candidate", default="", help="the tag that was just verified")
     final_args = commands.add_parser("final")
     final_args.add_argument("--vm-check", default="")
     final_args.add_argument("--candidate", default="", help="the tag that was just verified")
@@ -572,6 +607,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.candidate and not match:
                 raise ReleaseError(f"{args.candidate!r} is not a candidate tag")
             version = match.group(1) if match else shared_version(REPO_ROOT)
+            if args.command == "server-check-tag":
+                output(check=server_check_tag(REPO_ROOT, repo, version))
+                return 0
             tag = final(REPO_ROOT, repo, version, args.vm_check)
             output(tag=tag or "")
             if tag is None:
@@ -579,12 +617,13 @@ def main(argv: list[str] | None = None) -> int:
                     REPO_ROOT,
                     repo,
                     version,
-                    "The candidate passed its checks. Deployment files changed, so the final "
-                    "release waits for the manual VM check (docs/maintainers/releasing.md). Then "
-                    f"open {actions}/workflows/release.yml, choose **Run workflow**, step `final`, "
-                    "and write the result of the check, or why you skipped it.",
+                    "The final release did not start: the server check of the candidate did not "
+                    f"pass ({actions}/runs/{os.environ.get('GITHUB_RUN_ID', '')}). Fix the cause "
+                    "on `main` and run step `candidate`, or run the Release workflow again if "
+                    "the check failed for another reason (docs/maintainers/releasing.md).",
                 )
-                print("::notice::waiting for the manual VM check")
+                print("::error::the server check of the candidate did not pass")
+                return 1
     except ReleaseError as exc:
         print(f"::error::{exc}")
         if args.command == "final" and args.candidate and version:

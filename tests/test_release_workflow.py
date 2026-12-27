@@ -265,7 +265,16 @@ def test_next_opens_a_release_or_finishes_the_one_that_was_merged(repo, github) 
     _prepared(repo)
     assert release.next_step(repo) == "candidate"
     _git(repo, "tag", "v1.1.0-rc1")
-    with pytest.raises(release.ReleaseError, match="Choose step `final`"):
+    assert release.next_step(repo) == "final"
+    tests = repo / "services" / "inh-cli" / "tests"
+    tests.mkdir()
+    (tests / "test_x.py").write_text("x = 1\n")
+    (repo / "ci.yml").write_text("on: push\n")
+    _commit(repo, "nothing that ships")
+    assert release.next_step(repo) == "final"
+    (repo / "services" / "inh-cli" / "src" / "code.py").write_text("x = 2\n")
+    _commit(repo, "fix")
+    with pytest.raises(release.ReleaseError, match="changed after v1.1.0-rc1"):
         release.next_step(repo)
     _git(repo, "tag", "v1.1.0")
     assert release.next_step(repo) == "pull-request"
@@ -388,25 +397,40 @@ def test_final_needs_a_verified_candidate(repo, github) -> None:
     assert github.writes == []
 
 
-def test_changed_deployment_files_wait_for_the_vm_check(repo, github) -> None:
+def test_changed_deployment_files_wait_for_the_server_check(repo, github) -> None:
     (repo / "docker-compose.release.yml").write_text("services: {}\n")
     _commit(repo, "compose")
     _prepared(repo)
+    assert release.server_check_tag(repo, REPO, "1.1.0") == ""  # no candidate yet
     release.candidate(repo, REPO)
+    assert release.server_check_tag(repo, REPO, "1.1.0") == "v1.1.0-rc1"
+    github.verified = "failure"
+    with pytest.raises(release.ReleaseError, match="have not passed"):
+        release.server_check_tag(repo, REPO, "1.1.0")
+    github.verified = "success"
     github.writes.clear()
     assert release.final(repo, REPO, "1.1.0", "  ") is None
     assert github.writes == []
     # The outcome is written down where the release notes need it.
     assert release.final(repo, REPO, "1.1.0", "skipped:\nno server at hand") == "v1.1.0"
-    line = "- VM check on v1.1.0-rc1: skipped: no server at hand\n"
+    line = "- Server check on v1.1.0-rc1: skipped: no server at hand\n"
     assert line in github.drafts["v1.1.0"].split("### Upgrade")[1]
 
 
+def test_no_server_check_without_changed_deployment_files(repo, github) -> None:
+    _prepared(repo)
+    release.candidate(repo, REPO)
+    assert release.server_check_tag(repo, REPO, "1.1.0") == ""
+
+
 def test_a_published_release_is_not_touched(repo, github) -> None:
+    (repo / "docker-compose.release.yml").write_text("services: {}\n")
+    _commit(repo, "compose")
     _prepared(repo)
     release.candidate(repo, REPO)
     github.releases.append({"tagName": "v1.1.0", "isDraft": False, "isPrerelease": False})
     github.writes.clear()
+    assert release.server_check_tag(repo, REPO, "1.1.0") == ""
     assert release.final(repo, REPO, "1.1.0") == "v1.1.0"
     assert github.writes == []
 
@@ -435,14 +459,21 @@ def test_a_stopped_final_step_is_reported_where_people_look(repo, github, monkey
     assert "have not passed" in github.comments[0]
 
 
-def test_waiting_for_the_vm_check_is_reported_and_is_no_failure(repo, github, monkeypatch) -> None:
+def test_a_failed_server_check_tags_nothing_and_is_reported(
+    repo, github, monkeypatch, capsys
+) -> None:
     (repo / "docker-compose.release.yml").write_text("services: {}\n")
     _commit(repo, "compose")
     _prepared(repo)
     release.candidate(repo, REPO)
+    github.writes.clear()
     monkeypatch.setattr(release, "REPO_ROOT", repo)
-    assert release.main(["final", "--candidate", "v1.1.0-rc1"]) == 0
-    assert "manual VM check" in github.comments[0]
+    assert release.main(["server-check-tag", "--candidate", "v1.1.0-rc1"]) == 0
+    assert "check=v1.1.0-rc1\n" in capsys.readouterr().out
+    # release.yml passes an empty result on when the check failed.
+    assert release.main(["final", "--candidate", "v1.1.0-rc1", "--vm-check", ""]) == 1
+    assert "server check" in github.comments[0]
+    assert github.writes == []
 
 
 # --- notes -------------------------------------------------------------------
@@ -483,8 +514,8 @@ def test_workflow_starts_only_from_upstream_main() -> None:
     assert "github.ref == 'refs/heads/main'" in plan
     for job in ("pull-request", "candidate", "final"):
         block = _job("release.yml", job)
-        assert "needs: plan" in block
-        assert f"if: needs.plan.outputs.step == '{job}'" in block
+        assert re.search(r"needs: (plan$|\[plan, )", block, re.MULTILINE)
+        assert f"needs.plan.outputs.step == '{job}'" in block
         assert f"          - {job}\n" in text  # offered as a choice
         assert "fetch-depth: 0" in block
     # The preselected step is safe to start without reading the list.
@@ -492,6 +523,20 @@ def test_workflow_starts_only_from_upstream_main() -> None:
     assert "if: inputs.step == 'next'" in plan
     assert "pull_request_target" not in text
     assert "secrets." not in text
+
+
+def test_the_final_step_runs_the_server_check_first() -> None:
+    check = _job("release.yml", "server-check")
+    assert "if: needs.plan.outputs.check != ''" in check
+    assert "uses: ./.github/workflows/server-check.yml" in check
+    final = _job("release.yml", "final")
+    assert "needs: [plan, server-check]" in final
+    # A failed plan must not count as "no check needed".
+    assert "needs.plan.result == 'success'" in final
+    assert "VM_CHECK: ${{ inputs.vm_check || needs.server-check.outputs.result }}" in final
+    # The result exists only when every check passed.
+    script = (REPO_ROOT / "scripts" / "server_check.py").read_text()
+    assert 'if passed and (path := os.environ.get("GITHUB_OUTPUT")):' in script
 
 
 def test_inputs_reach_the_scripts_only_through_env() -> None:

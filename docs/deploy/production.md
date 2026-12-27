@@ -325,6 +325,18 @@ Weaviate is the only store you can fully rebuild (re-embed from the originals),
 and only if the object storage blobs survive. Protect object storage and Postgres
 first.
 
+### After a full disk
+
+Uploads are refused or end as `failed` while the disk is full. Free some space,
+then recreate the containers; the data stays in its volumes. Without this,
+Weaviate stays read-only once disk use passed 90%, so new documents keep failing.
+
+```bash
+docker compose -f docker-compose.release.yml up -d --force-recreate --wait
+```
+
+Then upload the failed documents again.
+
 ## 10. (Optional) Point at managed dependencies
 
 For a hosted deployment, swap the bundled containers for managed services via
