@@ -172,12 +172,26 @@ class Stack:
         return sh("docker", "compose", "-f", str(COMPOSE), *args, check=check, env=self.env)
 
     def boot(self) -> None:
-        self.compose("pull", "--quiet")
+        for wait in (15, 60):  # an image registry can be down for a moment
+            try:
+                self.compose("pull", "--quiet")
+                break
+            except CheckError as error:
+                say(f"pull failed, trying again in {wait}s: {error}")
+                time.sleep(wait)
+        else:
+            self.compose("pull", "--quiet")
         self.compose("up", "-d", "--wait", "--wait-timeout", str(BOOT_SECONDS))
 
     def start_proxy(self) -> None:
         config = self.work / "Caddyfile"
-        config.write_text(f"{HOST} {{\n  tls internal\n  reverse_proxy 127.0.0.1:18000\n}}\n")
+        # Only on the server's own address: something on the runner that already
+        # holds a port on loopback would otherwise keep the proxy from starting.
+        bind = f"  bind {own_ip()}\n"
+        config.write_text(
+            f"http://{HOST} {{\n{bind}  redir https://{HOST}{{uri}} permanent\n}}\n"
+            f"https://{HOST} {{\n{bind}  tls internal\n  reverse_proxy 127.0.0.1:18000\n}}\n"
+        )
         sh(
             "docker", "run", "-d", "--name", PROXY, "--restart", "unless-stopped",
             "--network", "host", "-v", f"{config}:/etc/caddy/Caddyfile:ro", PROXY_IMAGE,
@@ -197,7 +211,8 @@ class Stack:
                 reason = "no certificate yet"
             state = sh("docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", PROXY)
             logs = sh("sh", "-c", f"docker logs --tail 4 {PROXY} 2>&1", check=False)
-            return f"{reason}; proxy {state}: {logs}"
+            held = sh("sudo", "ss", "-Htanp", "( sport = :80 or sport = :443 )", check=False)
+            return f"{reason}; proxy {state}; on ports 80 and 443: {held or 'nothing'}; {logs}"
 
         wait_for("TLS proxy", 90, answers)
 
