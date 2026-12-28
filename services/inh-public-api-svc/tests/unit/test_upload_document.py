@@ -408,6 +408,41 @@ class TestUploadDocumentValidation:
                 )
 
         assert response.status_code == 400
+        # Refused before storing anything: no partial state for oversized uploads.
+        mock_storage.upload_file.assert_not_awaited()
+        mock_db.create_or_reset_pending_document.assert_not_awaited()
+        application.dependency_overrides.clear()
+
+    async def test_file_exactly_at_limit(self, write_key, mock_db, mock_storage, mock_mq):
+        """Exactly 50 MB is accepted; only *over* the limit is rejected."""
+        exactly_limit = b"%PDF-1.4\n" + b"x" * (50 * 1024 * 1024 - len(b"%PDF-1.4\n"))
+
+        application = create_app()
+        application.dependency_overrides[get_api_key_info] = lambda: write_key
+        application.dependency_overrides[get_write_permission] = lambda: write_key
+        application.dependency_overrides[resolve_workspace_write] = lambda: ResolvedAuth(
+            key_info=write_key, workspace_id=write_key.workspace_id
+        )
+        application.dependency_overrides[get_database] = lambda: mock_db
+
+        with (
+            patch.object(document_intake, "get_storage_service", return_value=mock_storage),
+            patch.object(
+                document_intake,
+                "get_mq_service",
+                new_callable=AsyncMock,
+                return_value=mock_mq,
+            ),
+        ):
+            transport = ASGITransport(app=application)
+            async with AsyncClient(transport=transport, base_url="http://test") as ac:
+                response = await ac.post(
+                    "/v1/documents",
+                    files=_file_payload(content=exactly_limit),
+                    headers={"X-API-Key": "ink_test_key"},
+                )
+
+        assert response.status_code == 201
         application.dependency_overrides.clear()
 
     async def test_user_scoped_key_no_workspace_header(

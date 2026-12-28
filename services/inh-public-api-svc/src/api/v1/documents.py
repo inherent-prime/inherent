@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 
 from src.config import settings
+from src.config.constants import MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.models.document import Document, DocumentListResponse, DocumentUploadResponse
 from src.services.auth import ResolvedAuth, resolve_workspace_read, resolve_workspace_write
@@ -46,7 +47,38 @@ async def upload_document(
         )
 
     content_type = file.content_type or "application/octet-stream"
-    file_content = await file.read()
+
+    # Refuse early when the declared body size already exceeds the limit,
+    # BEFORE reading the whole body into memory. UploadFile.size is set from
+    # the `Content-Length` header of the multipart part; if it is absent
+    # (chunked encoding) it is None and we fall through to the streaming
+    # read below, which still caps memory at the global limit.
+    declared_size = getattr(file, "size", None)
+    if declared_size is not None and declared_size > MAX_UPLOAD_SIZE_BYTES:
+        max_mb = MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)
+        raise BadRequestError(
+            detail=f"File size ({declared_size} bytes) exceeds the {max_mb} MB limit.",
+        )
+
+    # Read the body in bounded chunks, aborting as soon as the received bytes
+    # pass the limit, so a streaming/chunked upload can never force us to
+    # buffer an arbitrarily large body in memory.
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024  # 1 MiB chunks
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_SIZE_BYTES:
+            max_mb = MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)
+            raise BadRequestError(
+                detail=f"File size ({total} bytes) exceeds the {max_mb} MB limit.",
+            )
+        chunks.append(chunk)
+
+    file_content = b"".join(chunks)
     filename = file.filename or "unnamed"
 
     # Validation, dedup, S3 upload, pending-row persistence and MQ publish are
