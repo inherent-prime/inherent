@@ -7,11 +7,11 @@ All notable changes to Inherent are documented here. The format follows
 
 ### Added
 
-- Build the default and optional ASR ingestion images with Docker Bake. (#499)
+- Build the default and optional ASR ingestion images with Docker Bake. (#501, #499)
 
 ### Changed
 
-- The ingestion image now ships without uv and reuses cached dependencies when only application source changes. Local builds require BuildKit. (#499)
+- The ingestion image now ships without uv and reuses cached dependencies when only application source changes. Local builds require BuildKit. (#501, #499)
 
 ## [0.10.0] — 2026-12-25
 
