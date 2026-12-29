@@ -5,6 +5,14 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Build the default and optional ASR ingestion images with Docker Bake. (#501, #499)
+
+### Changed
+
+- The ingestion image now ships without uv and reuses cached dependencies when only application source changes. Local builds require BuildKit. (#501, #499)
+
 ## [0.10.0] — 2026-12-25
 
 Package versions: `inh-ingestion-svc`, `inh-public-api-svc` and `inh-cli` 0.10.0, `inh-contracts` 2.5.0.

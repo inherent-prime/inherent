@@ -168,7 +168,7 @@ true:
   hand. Chunks from before migration 027 have no recorded run and are never
   deleted, so an existing backlog does not shrink.
 - It has no `pending` or `retrying` dead-letter job. Retry or abandon those jobs
-  first ([Readme](https://github.com/inherent-prime/inherent/blob/main/services/inh-ingestion-svc/Readme.md)).
+  first ([Readme](https://github.com/inherent-prime/inherent/blob/main/services/inh-ingestion-svc/README.md)).
 - It has no open ingestion run and no vectors in Weaviate, in any tenant of the
   workspace. If Temporal or Weaviate cannot be asked, the chunks are kept until a
   later check.

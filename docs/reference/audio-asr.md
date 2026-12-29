@@ -155,7 +155,7 @@ stack pulls one ingestion image. The public API image has no variant.
 | `services/inh-ingestion-svc/pyproject.toml` | `[project.optional-dependencies] asr` |
 | `services/inh-ingestion-svc/uv.lock` | Lock entries for `faster-whisper` stack |
 | `services/inh-ingestion-svc/tests/test_temporal_activities.py` | Extractor / placeholder pins |
-| `services/inh-ingestion-svc/Readme.md` | Enable ASR notes |
+| `services/inh-ingestion-svc/README.md` | Enable ASR notes |
 | `services/inh-public-api-svc/tests/unit/test_document_intake.py` | Audio 50 MiB cap holds even if the global cap is raised (#431) |
 | `services/inh-public-api-svc/tests/contract/test_mcp_contract.py` | MCP rejects audio MIME types |
 | `services/inh-public-api-svc/tests/unit/test_docs_sync.py` | Docs sync pins |

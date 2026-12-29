@@ -34,7 +34,7 @@ maintained open-source repo is expected to show.
 | --- | --- |
 | About, Why Use It, The Pitch (merged into one "Why Inherent") | README §4 |
 | Typical Flow, What's In The Repo, How It Works | Merged into Architecture |
-| Ingestion `/ingest` curl example | `services/inh-ingestion-svc/Readme.md` |
+| Ingestion `/ingest` curl example | `services/inh-ingestion-svc/README.md` |
 | Bootstrap internals (both principals, `SEED_PRINCIPAL_B`) | `docs/getting-started/local.md` |
 | Full smoke test script | `docs/getting-started/local.md` |
 | Local Endpoints table | `docs/getting-started/local.md` |

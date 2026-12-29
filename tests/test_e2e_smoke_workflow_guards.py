@@ -247,10 +247,10 @@ def test_service_declares_the_smoke_marker(pyproject: Path) -> None:
 
 
 def test_ingestion_smoke_step_forbids_skips() -> None:
-    # #258: the lone smoke test skips on datastore connection errors.
+    # The smoke test skips when it cannot reach the databases, and CI shows a skip as a pass.
     text = _text()
     step = text[text.index("- name: Ingestion smoke tests") :]
-    step = step[: step.index("# Jobs cannot share")]
+    step = step[: step.index("- name: Build local images for the CLI wheel")]
     assert "set -o pipefail" in step
     assert "-rs" in step
     assert "grep -q '^SKIPPED' pytest.log" in step

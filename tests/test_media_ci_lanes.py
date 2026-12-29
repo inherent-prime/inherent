@@ -1,10 +1,8 @@
-"""Pins the CI lanes that run real OCR and real speech-to-text (#433).
+"""Pins the CI lanes that run real OCR and real speech-to-text.
 
-Before #433 the ingestion job installed only the `dev` extra, so every
-real-tesseract test skipped, and no lane used docker-compose.asr.yml, so the
-audio E2E skipped too. A skip is a green check: an OCR or ASR regression
-(e.g. ignored EXIF orientation) passed CI. These tests read the workflows as
-text (no YAML dependency), like the other root pins.
+Without the right extras and stack, those tests skip. CI shows a skip as a pass,
+so broken OCR or transcription could merge unnoticed. These tests read the
+workflows as text because the root suite has no YAML dependency.
 """
 
 from __future__ import annotations
@@ -15,6 +13,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 INTEGRATION = REPO_ROOT / ".github" / "workflows" / "integration.yml"
+E2E_SMOKE = REPO_ROOT / ".github" / "workflows" / "e2e-smoke.yml"
+IMAGE_CHECK = "services/inh-ingestion-svc/scripts/test_docker_image.py"
 
 # Each lane greps pytest's `-rs` report and fails on any SKIPPED line.
 NO_SKIP_CHECK = "if grep -q '^SKIPPED' pytest.log; then"
@@ -56,6 +56,21 @@ def test_ingestion_ci_runs_real_ocr_with_skips_forbidden() -> None:
     assert job.index("Install Tesseract OCR (ingestion)") < job.index(
         "Real OCR tests (skips forbidden)"
     )
+
+
+def test_both_ingestion_images_are_checked_from_inside() -> None:
+    default = _step("Check the ingestion image", E2E_SMOKE.read_text())
+    assert f"python - < {IMAGE_CHECK}" in default
+
+    asr = _step(
+        "Check the ASR ingestion image", _job("asr-integration", INTEGRATION.read_text())
+    )
+    assert f"python - --asr < {IMAGE_CHECK}" in asr
+
+    # An empty script exits 0, so each step must also require the final message.
+    for step in (default, asr):
+        assert "set -o pipefail" in step
+        assert "| grep '^Image smoke checks passed'" in step
 
 
 def test_asr_lane_runs_real_whisper_and_the_compose_audio_e2e() -> None:

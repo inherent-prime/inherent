@@ -36,7 +36,7 @@ The root `docker-compose.yml` starts the full local dependency stack.
 uv sync --extra dev --group dev
 ```
 
-Optional speech-to-text for mp3/wav/m4a (#128):
+Optional speech-to-text for mp3/wav/m4a:
 
 ```bash
 uv sync --extra asr
@@ -45,6 +45,27 @@ uv sync --extra asr
 
 Without the `asr` extra, audio uploads still succeed but extraction stores
 the placeholder `[audio: <name>, transcription unavailable]`.
+
+### Build and check the Docker images
+
+Run from the repository root with BuildKit enabled. The builder installs
+locked dependencies before copying application source. The runtime uses
+`/opt/venv/bin/python` and runs as UID 1000. Keep source files read-only
+and mount the model cache at `/var/cache/huggingface`.
+
+```bash
+svc=services/inh-ingestion-svc
+docker buildx bake -f docker-bake.hcl --load ingestion
+docker run --rm --network none -i ingestion:local python - < "$svc/scripts/test_docker_image.py"
+
+docker buildx bake -f docker-bake.hcl --load ingestion-asr
+docker run --rm --network none -i ingestion:asr python - --asr < "$svc/scripts/test_docker_image.py"
+```
+
+Bake defaults to `ingestion`. The `ingestion-asr` target sets `WITH_ASR=1`.
+For direct Docker builds, any nonempty `WITH_ASR` value enables transcription.
+The offline checks exercise OCR and import the ASR backend without downloading
+model weights. Publish API port 8000 and metrics port 9090 explicitly as needed.
 
 ### Run in Standalone Mode
 

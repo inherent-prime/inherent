@@ -300,6 +300,13 @@ healthy.
 | `make clean` | Stop the stack and remove local Compose volumes. |
 | `make check` | Run validation, lint, formatting, typing, security checks, and tests. |
 
+### Apply local ingestion changes
+
+Edit the source in your checkout, then rerun `make up` with BuildKit enabled.
+Compose rebuilds the image and reuses cached dependencies for source-only edits.
+The container user can only read the bundled source. Compose does not mount
+your checkout or reload edits automatically.
+
 ## Optional ASR (speech-to-text for audio uploads)
 
 Default Compose leaves audio extraction as a **placeholder**

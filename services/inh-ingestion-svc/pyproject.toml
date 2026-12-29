@@ -2,7 +2,7 @@
 name = "inh-ingestion-svc"
 version = "0.10.0"
 description = "Document ingestion service with multi-tenancy for processing and storing documents in PostgreSQL and Weaviate"
-readme = "Readme.md"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "inh-contracts",
@@ -16,20 +16,15 @@ dependencies = [
     "pypdf>=3.0.0",
     "python-docx>=1.0.0",
     "beautifulsoup4>=4.12.0",
-    # XLSX extraction (#118). Core (non-optional) dependency: the registry's
-    # xlsx spec declares degradation="hard_fail" (the default), so this must
-    # always be installed -- mirrors python-docx above, not the OCR pattern.
+    # XLSX extraction. Required, not an extra: without it, XLSX uploads fail instead
+    # of falling back to a placeholder as images do.
     "openpyxl>=3.1.0",
-    # PPTX extraction (#119). Same OOXML family as python-docx; also a core
-    # dependency for the same hard_fail reason as openpyxl above.
+    # PPTX extraction. Required for the same reason as openpyxl.
     "python-pptx>=1.0.0",
-    # RTF extraction (#126) -- tiny, pure-Python, no C extensions or system
-    # binaries, so it's a core dependency (like python-docx/pypdf above)
-    # rather than an optional extra.
+    # RTF extraction. Small and pure Python, so it is always installed.
     "striprtf>=0.0.26,<0.1",
-    # Charset detection for text extraction (#117) -- replaces
-    # `errors="ignore"`, which silently DROPPED any non-UTF-8 byte instead of
-    # decoding it, with a real best-guess decode of the file's actual encoding.
+    # Detects the encoding of text files, so that non-UTF-8 characters are decoded
+    # instead of dropped.
     "charset-normalizer>=3.3.0",
     "boto3>=1.34.0",
     "httpx>=0.25.0",
@@ -49,22 +44,21 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Optional OCR support for PNG image uploads. Requires BOTH this extra and the
-# 'tesseract' system binary (e.g. apt-get install tesseract-ocr). When absent,
-# image extraction falls back gracefully to a placeholder (see extract.py).
+# OCR for image uploads. Also needs the `tesseract` system binary
+# (apt-get install tesseract-ocr). Without both, extraction stores a placeholder
+# (see extract.py).
 ocr = [
     "pytesseract>=0.3.10",
     "pillow>=10.0.0",
 ]
-# Optional speech-to-text for mp3/wav/m4a (#128). When absent, audio extraction
-# returns `[audio: <name>, transcription unavailable]` (see extract.py).
-# Opt-in only — not baked into the default ingestion image (see plan).
-# Decode uses PyAV (pulled in by faster-whisper); system ffmpeg is optional.
+# Speech-to-text for mp3, wav and m4a. Without it, extraction stores
+# `[audio: <name>, transcription unavailable]` (see extract.py). The default image
+# leaves it out; build with WITH_ASR=1 to add it. PyAV, which comes with
+# faster-whisper, decodes the audio, so ffmpeg is not needed.
 asr = [
     "faster-whisper>=1.1.0,<2",
 ]
-# Dev tooling versions are normalized across all three services (M7 #21).
-# See docs/developer/dependencies.md for the shared pin policy.
+# Every service pins the same tool versions. See docs/developer/dependencies.md.
 dev = [
     "pytest==9.0.2",
     "pytest-asyncio==1.3.0",
@@ -105,15 +99,9 @@ warn_unused_configs = true
 disallow_untyped_defs = false
 ignore_missing_imports = true
 
-# Baselined [no-any-return] debt, tracked in #247. mypy started running for
-# this service in CI (it previously ran for inh-public-api-svc only) and found
-# 15 sites where a function annotated `-> str` / `-> bool` / `-> int` /
-# Mirrors inh-public-api-svc's [tool.bandit] verbatim so all three services
-# gate on the SAME severity threshold. CI invokes `bandit -c pyproject.toml -r
-# src` (not `-ll`) everywhere: with a severity floor of MEDIUM here and LOW in
-# public-api, an identical LOW finding would have failed one service and passed
-# another. B101 is the one project-wide skip -- asserts are used as type
-# narrowing in src/ and as, well, assertions in tests/.
+# Keep this the same in every service, so that they all fail on the same findings.
+# B101 (use of assert) is skipped because src/ uses assert to narrow types and
+# tests use it throughout.
 [tool.bandit]
 exclude_dirs = ["tests", "build", "dist"]
 skips = ["B101"]  # Skip assert_used check (used in tests)
@@ -165,8 +153,8 @@ exclude_lines = [
     "@(abc\\.)?abstractmethod",
 ]
 
-# Mirrors [project.optional-dependencies].dev so `uv sync --extra dev --group dev`
-# resolves to the same normalized pins regardless of which flag is used (M7 #21).
+# Keep in step with the `dev` extra above, so `--extra dev` and `--group dev`
+# install the same versions.
 [dependency-groups]
 dev = [
     "pytest==9.0.2",
