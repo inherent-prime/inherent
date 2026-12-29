@@ -17,7 +17,7 @@ from fastapi import (
 from inh_contracts.events import ChunkingStrategy
 
 from src.config import settings
-from src.config.constants import MAX_UPLOAD_SIZE_BYTES
+from src.config.constants import MAX_UPLOAD_SIZE_BYTES, UPLOAD_CHUNK_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.mcp_server.quotas import check_quota, quota_denial_to_rate_limit_error
 from src.middleware.request_context import current_correlation_id
@@ -137,7 +137,7 @@ async def upload_document(
     # buffer an arbitrarily large body in memory.
     chunks: list[bytes] = []
     total = 0
-    chunk_size = 1024 * 1024  # 1 MiB chunks
+    chunk_size = UPLOAD_CHUNK_SIZE_BYTES  # 1 MiB chunks
     while True:
         chunk = await file.read(chunk_size)
         if not chunk:

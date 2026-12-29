@@ -96,6 +96,7 @@ HEALTH_STATUS_UNHEALTHY: Final[HealthStatus] = "unhealthy"
 
 # Upload limits
 MAX_UPLOAD_SIZE_BYTES: Final[int] = 50 * 1024 * 1024  # 50 MB
+UPLOAD_CHUNK_SIZE_BYTES: Final[int] = 1024 * 1024  # 1 MiB chunk size for streaming uploads
 
 # Derived from the single file-type registry (#117) --
 # services/inh-contracts/src/inh_contracts/file_types.py. Do NOT hand-edit
