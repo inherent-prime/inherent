@@ -1,6 +1,6 @@
 [project]
 name = "inh-ingestion-svc"
-version = "0.6.0"
+version = "0.10.0"
 description = "Document ingestion service with multi-tenancy for processing and storing documents in PostgreSQL and Weaviate"
 readme = "Readme.md"
 requires-python = ">=3.11"
@@ -45,6 +45,7 @@ dependencies = [
     # Metrics
     "prometheus-client>=0.19.0",
     "motor>=3.7.1",
+    "defusedxml>=0.7.1",
 ]
 
 [project.optional-dependencies]
@@ -54,6 +55,13 @@ dependencies = [
 ocr = [
     "pytesseract>=0.3.10",
     "pillow>=10.0.0",
+]
+# Optional speech-to-text for mp3/wav/m4a (#128). When absent, audio extraction
+# returns `[audio: <name>, transcription unavailable]` (see extract.py).
+# Opt-in only — not baked into the default ingestion image (see plan).
+# Decode uses PyAV (pulled in by faster-whisper); system ffmpeg is optional.
+asr = [
+    "faster-whisper>=1.1.0,<2",
 ]
 # Dev tooling versions are normalized across all three services (M7 #21).
 # See docs/developer/dependencies.md for the shared pin policy.
@@ -100,27 +108,6 @@ ignore_missing_imports = true
 # Baselined [no-any-return] debt, tracked in #247. mypy started running for
 # this service in CI (it previously ran for inh-public-api-svc only) and found
 # 15 sites where a function annotated `-> str` / `-> bool` / `-> int` /
-# `-> dict[str, Any]` returns an untyped value straight out of a stubless
-# third-party client (weaviate, motor, boto3, temporal).
-#
-# `warn_return_any` is switched off HERE, per module, rather than globally the
-# way inh-public-api-svc does it, so the rest of the service keeps the check
-# and this list stays a punch-list: annotate/cast the returns in a module,
-# then delete the module from `module` below. Every OTHER mypy check still
-# runs on these modules -- only the Any-return warning is suppressed. When the
-# list is empty, delete this whole block.
-[[tool.mypy.overrides]]
-module = [
-    "src.api.ownership",             # 2
-    "src.services.database",         # 1
-    "src.services.embedder",         # 1
-    "src.services.processor",        # 1
-    "src.services.weaviate",         # 7
-    "src.temporal.activities.extract",  # 1
-    "src.temporal.activities.status",   # 2
-]
-warn_return_any = false
-
 # Mirrors inh-public-api-svc's [tool.bandit] verbatim so all three services
 # gate on the SAME severity threshold. CI invokes `bandit -c pyproject.toml -r
 # src` (not `-ll`) everywhere: with a severity floor of MEDIUM here and LOW in

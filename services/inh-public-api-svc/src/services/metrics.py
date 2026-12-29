@@ -3,7 +3,7 @@
 Provides counters and histograms for monitoring API performance and health.
 """
 
-from prometheus_client import Counter, Gauge, Histogram, generate_latest
+from prometheus_client import Counter, Gauge, Histogram
 
 # Request metrics
 REQUEST_COUNT = Counter(
@@ -100,6 +100,18 @@ document_compensation_exhausted_total = Counter(
     "Compensating mark-failed writes that exhausted retries, leaving a "
     "document orphaned as 'pending' (#99) — alert on any increase",
     ["operation"],
+)
+
+# Best-effort domain-event publishes that failed (#406). The action the event
+# describes (e.g. a delete) already happened and is not rolled back, so a
+# downstream mirror can now be stale -- alert on any increase. Labeled by the
+# bounded event type, never by document/workspace id (#20); those are in the
+# error log line emitted alongside.
+document_event_publish_failed_total = Counter(
+    "document_event_publish_failed_total",
+    "Best-effort document events that could not be published (#406); "
+    "downstream mirrors may be stale",
+    ["event_type"],
 )
 
 # Workspace-ownership lookup metrics (#184)
@@ -208,7 +220,7 @@ def record_workspace_ownership_lookup_degraded(source: str) -> None:
 
     Call this from the log-and-swallow sites in
     ``DatabaseService.get_user_workspace_ids`` (source="mongo" /
-    "postgres_fallback") and from ``user_owns_workspace_in_mongo``'s raise
+    "postgres_fallback") and from ``get_workspace_role_in_mongo``'s raise
     path (source="mongo_ownership_check") — the metric emission itself must
     never be allowed to break the caller; it is observability only.
     """
@@ -224,8 +236,3 @@ def set_health_status(component: str, status: str) -> None:
     """
     status_value = {"healthy": 1.0, "degraded": 0.5, "unhealthy": 0.0}.get(status, 0.0)
     HEALTH_CHECK_STATUS.labels(component=component).set(status_value)
-
-
-def get_metrics() -> bytes:
-    """Generate Prometheus metrics output."""
-    return generate_latest()

@@ -5,7 +5,7 @@ import sys
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI, Response
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.api import router
@@ -15,6 +15,7 @@ from src.mcp_server.http_transport import mount_mcp_http
 from src.middleware import (
     AuditLoggingMiddleware,
     AuthenticationMiddleware,
+    BodyAuthMiddleware,
     ErrorHandlerMiddleware,
     RateLimitingMiddleware,
     RequestContextMiddleware,
@@ -73,6 +74,11 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         docs_url="/docs" if settings.is_development else None,
         redoc_url="/redoc" if settings.is_development else None,
+        # The schema is unauthenticated, so leaving it on in production listed
+        # every route -- including the flag-gated /v1/admin/* surface, whose
+        # 404-not-403 design exists precisely so its existence is not
+        # confirmable. Gate it with the docs it serves.
+        openapi_url="/openapi.json" if settings.is_development else None,
     )
 
     # Register exception handlers for RFC 7807 responses
@@ -85,13 +91,17 @@ def create_app() -> FastAPI:
     # request flow (#149 follow-up: a same-order-as-here-but-not-reversed stack
     # previously ran RateLimit/Audit before Auth ever set request.state, so every
     # request looked unauthenticated to both).
-    # Request flow: CORS -> Security -> Context -> ErrorHandler -> Auth -> Audit -> Rate Limit -> Handler
-    # Response flow: Handler -> Rate Limit -> Audit -> Auth -> ErrorHandler -> Context -> Security -> CORS
+    # Request flow: CORS -> Security -> Context -> ErrorHandler -> Auth -> Audit -> Rate Limit -> Body Auth -> Handler
+    # Response flow: Handler -> Body Auth -> Rate Limit -> Audit -> Auth -> ErrorHandler -> Context -> Security -> CORS
     # ErrorHandler sits INSIDE Context (so get_request_context() still resolves
     # a trace_id, #222) and OUTSIDE Auth/Audit/Rate Limit (so an exception any
     # of those three raise is still rendered as problem+json, not a bare 500).
 
-    # 6. Rate limiting (added first = innermost; reads api_key_info from state)
+    # 7. Body auth (added first = innermost, so a refused request is still rate
+    # limited and audited): no /v1 body is read before the key check passes
+    app.add_middleware(BodyAuthMiddleware)
+
+    # 6. Rate limiting (reads api_key_info from state)
     app.add_middleware(RateLimitingMiddleware)
 
     # 5. Audit logging (logs after response, reads api_key_info from state)
@@ -130,19 +140,18 @@ def create_app() -> FastAPI:
         allow_headers=settings.cors_allow_headers,
     )
 
-    # Metrics endpoint
-    if settings.metrics_enabled:
-        from src.services.metrics import get_metrics
-
-        @app.get(settings.metrics_path, include_in_schema=False)
-        async def metrics():
-            return Response(
-                content=get_metrics(),
-                media_type="text/plain; version=0.0.4; charset=utf-8",
-            )
-
     # Include health check router at root level
     app.include_router(health_router.router)
+
+    # RFC 9728 protected-resource metadata (#295) -- included ONLY when
+    # OAuth is enabled, so a deployment that never opted in never serves
+    # `/.well-known/oauth-protected-resource` at all (see
+    # src/api/well_known.py's module docstring for why "never registered"
+    # rather than "registered but 404s" is the deliberate choice here).
+    if settings.oauth_enabled:
+        from src.api import well_known as well_known_router
+
+        app.include_router(well_known_router.router)
 
     # Include API router
     app.include_router(router)
@@ -158,16 +167,30 @@ def create_app() -> FastAPI:
     return app
 
 
-async def run_api_server() -> None:
-    """Run the REST API server."""
-    app = create_app()
-    config = uvicorn.Config(
+def uvicorn_config(app: FastAPI) -> uvicorn.Config:
+    """In production uvicorn must not install its own text handlers: its lines
+    then reach the JSON handler from configure_logging.
+    """
+    return uvicorn.Config(
         app,
         host="0.0.0.0",  # nosec B104
         port=settings.effective_api_port,
         log_level=settings.log_level.lower(),
+        log_config=None if settings.is_production else uvicorn.config.LOGGING_CONFIG,
     )
-    server = uvicorn.Server(config)
+
+
+async def run_api_server() -> None:
+    """Run the REST API server."""
+    app = create_app()
+    if settings.metrics_enabled:
+        # Separate listener (#405): /metrics is never reachable through the
+        # public API port, so a proxy forwarding "/" cannot expose it.
+        from prometheus_client import start_http_server
+
+        start_http_server(settings.metrics_port)
+        logger.info("Prometheus metrics server started", port=settings.metrics_port)
+    server = uvicorn.Server(uvicorn_config(app))
     await server.serve()
 
 

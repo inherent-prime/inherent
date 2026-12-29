@@ -54,6 +54,7 @@ METRIC_COLUMNS: tuple[tuple[str, str], ...] = (
     ("recall@5", "Recall@5"),
     ("mrr", "MRR"),
     ("ndcg@5", "nDCG@5"),
+    ("answer@5", "Answer@5"),
 )
 
 #: Rendered in place of a metric the baseline does not track. Deliberately not

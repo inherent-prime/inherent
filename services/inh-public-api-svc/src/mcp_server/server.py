@@ -36,11 +36,23 @@ Search-feature parity (#14)
 min_score, alpha) and build the SearchRequest through the shared
 ``build_search_request`` helper so the two surfaces never drift.
 
-Output convention (#40)
------------------------
+Output convention (#40, #409)
+-----------------------------
 Tools return ``list[TextContent]`` (existing convention). For the memory
 primitives the text payload embeds a JSON ``structured`` block so agents can
 parse the result deterministically while humans still get a readable summary.
+Since #409 both dispatchers (stdio here, HTTP in ``http_transport.py``) also
+return that same payload as MCP ``CallToolResult.structuredContent`` on
+success (see ``StructuredTextContent``); the text is unchanged for clients
+that still parse the embedded block.
+
+Behaviour annotations (#308)
+----------------------------
+Every ``ToolDef`` carries MCP ``ToolAnnotations`` (read-only / write,
+destructive, idempotent) that both transports advertise on ``tools/list``.
+The field has no default, so a new tool must choose one of ``_READ_ONLY`` /
+``_WRITE_IDEMPOTENT`` / ``_WRITE_ADDITIVE`` / ``_DESTRUCTIVE``;
+``tests/contract/test_mcp_tool_annotations.py`` pins the choice per tool.
 
 Workspace scoping parity (#138)
 --------------------------------
@@ -90,43 +102,80 @@ POST /v1/documents. Both surfaces share the exact same
 validate/dedup/store/enqueue pipeline via ``src.services.document_intake``.
 """
 
+import hashlib
 import json
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
+from inh_contracts.events import CHUNKING_STRATEGIES
 from inh_contracts.file_types import (
     explicitly_unsupported_message_for_extension,
     explicitly_unsupported_message_for_mime,
+    get_narrower_spec,
     get_spec_for_extension,
+    junk_file_message,
+    legacy_format_hint_for_mime,
     mcp_mime_types,
     mime_type_for_extension,
 )
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import TextContent, Tool, ToolAnnotations
+from pydantic import ValidationError
+from sqlalchemy import text
 
+from src.api.v1.whoami import build_whoami
 from src.config.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from src.config.settings import settings
+from src.core.exceptions import BadRequestError, ServiceUnavailableError
+from src.mcp_server.audit import (
+    audit_denied,
+    dispatch_and_audit,
+    record_returned_chunk_ids,
+    record_workspace_ids,
+)
+from src.middleware.request_context import current_correlation_id
 from src.models.api_key import APIKeyInfo
+from src.models.conversation import ConversationTurnBatchRequest, ConversationTurnIn
 from src.models.document import (
     DEFAULT_MAX_CHARS,
+    MAX_CHUNK_CONTENT_CHARS,
     MAX_MAX_CHARS,
     MIN_MAX_CHARS,
+    chunk_content_error,
     windowed_document_context,
 )
 from src.models.evals import FeedbackRequest
-from src.services.auth import describe_workspace_denial, get_authorized_workspace_ids
+from src.models.search import SearchResult
+from src.services.auth import (
+    describe_workspace_denial,
+    get_authorized_workspace_ids,
+    viewer_write_denial,
+)
 from src.services.compensation import mark_document_failed_with_retry
+from src.services.conversation_intake import intake_turns
+from src.services.data_plane import data_plane_user_id
 from src.services.database import get_database
 from src.services.document_intake import intake_document
+from src.services.eval_capture import capture_enabled, capture_search_event, purge_expired_events
 from src.services.eval_feedback import EventNotFoundError, submit_feedback
 from src.services.eval_scorecard import build_scorecard
 from src.services.lineage import build_lineage
+from src.services.quality_gate import evaluate as evaluate_quality
 from src.services.search import (
     SearchService,
+    TagFilterError,
     build_search_request,
     get_search_service,
+    merge_page,
 )
 from src.services.verify import verify_claim
+from src.services.workspace_provisioning import (
+    WorkspaceProvisioningError,
+    create_workspace_via_host,
+)
 from src.utils import get_logger
 
 logger = get_logger(__name__)
@@ -190,6 +239,12 @@ class ToolDef:
     input_schema: dict
     permission: str  # mirrors the REST per-route dependency (#14)
     handler: ToolHandler
+    # MCP behaviour hints (#308): read-only vs. write, destructive or not,
+    # idempotent or not. Advertised on ``tools/list`` by both transports so
+    # agents know which calls need a confirmation. Deliberately NO default:
+    # a new tool must pick one of the constants below (``_READ_ONLY`` etc.)
+    # or the registry entry does not construct.
+    annotations: ToolAnnotations
     # Whether this tool is advertised on the Streamable HTTP transport (#220).
     # Default True: a tool is on HTTP unless explicitly opted out here, so
     # exclusion is DATA on the registry entry itself (see http_transport.py's
@@ -197,6 +252,41 @@ class ToolDef:
     # this one. stdio (this module) ignores the flag entirely -- every tool
     # stays reachable over stdio regardless of its HTTP exposure.
     http_exposed: bool = True
+    # Whether this tool returns retrieved chunk content, and so must be
+    # attributed in the audit trail (inherent#393). Default False: most
+    # tools (whoami, upload_document, delete_document, ...) never surface
+    # evidence and are audited exactly as before this change -- no event at
+    # all. True for search_documents/search_memory/get_citations/
+    # get_document_context/list_chunks and every vertical-pack profile tool
+    # (``tool_profiles.build_profile_tools``). ``src/mcp_server/audit.py``'s
+    # ``dispatch_and_audit``/``audit_denied`` are the ONE choke point that
+    # reads this flag; nothing else in this module checks it.
+    returns_chunk_content: bool = False
+
+
+# Behaviour annotations (#308), one per kind of tool. Every tool works only on
+# this deployment's own knowledge base, so openWorldHint is False throughout.
+# destructive/idempotent hints are left unset on read-only tools: the MCP
+# spec says they only mean something when readOnlyHint is false.
+_READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+# Adds data; repeating the same call changes nothing (content-hash dedup,
+# turn_id dedup, re-ingest of the same bytes, last-write-wins upsert).
+_WRITE_IDEMPOTENT = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+# Adds data; repeating the call adds it again (a new chunk, a new workspace).
+_WRITE_ADDITIVE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+)
+# Removes or overwrites stored data; repeating it has no further effect.
+_DESTRUCTIVE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
+)
+# Overwrites stored data and each call re-runs the work (refresh re-chunks the
+# document, discarding manual chunk edits), so a retry is not a no-op (#308).
+_DESTRUCTIVE_NON_IDEMPOTENT = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
+)
 
 
 # Schema shared by the two search-shaped tools so they stay identical (#14/#40).
@@ -236,6 +326,26 @@ _SEARCH_INPUT_SCHEMA = {
             "type": "number",
             "description": "Hybrid fusion weight in [0,1] (1.0=vector-heavy, 0.0=keyword-heavy); only used when search_mode=hybrid",
             "default": 0.7,
+        },
+        # Vertical pack tag filters (inherent#392) -- same shape REST's
+        # SearchRequest.filters has had since #390: {field: value} or
+        # {field: [values]} (any-of). Only valid for a workspace bound to a
+        # vertical pack; an unbound workspace or an unknown field name gets a
+        # friendly "Error: ..." message (TagFilterError), never a traceback
+        # -- see _run_search's try/except below.
+        "filters": {
+            "type": "object",
+            "description": "Optional: vertical pack tag filters, {field: value} or "
+            "{field: [values]} (any-of). Requires the (single) searched workspace to be "
+            "bound to a vertical pack; an unknown field name is rejected with a message "
+            "naming the pack's actual fields.",
+        },
+        "user_tags": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional: only return memories and conversation turns that have at "
+            "least one of these tags (the `tags` given to remember or "
+            "append_conversation_turns). Matches whole tags, ignoring case.",
         },
         # include_context / context_window were advertised but never honored by
         # _run_search (a silent no-op). Use the dedicated get_document_context
@@ -288,13 +398,27 @@ def create_mcp_server() -> Server:
     async def list_tools() -> list[Tool]:
         """List available MCP tools straight from the registry (#100)."""
         return [
-            Tool(name=name, description=tool.description, inputSchema=tool.input_schema)
+            Tool(
+                name=name,
+                description=tool.description,
+                inputSchema=tool.input_schema,
+                annotations=tool.annotations,
+            )
             for name, tool in _TOOLS.items()
         ]
 
     @server.call_tool()
-    async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-        """Handle tool calls: authenticate, enforce permission, then dispatch."""
+    async def call_tool(
+        name: str, arguments: dict
+    ) -> list[TextContent] | tuple[list[TextContent], dict]:
+        """Handle tool calls: authenticate, enforce permission, then dispatch.
+
+        A successful handler result that carries a structured payload
+        (``_structured``, #409) is returned as a ``(content, structured)``
+        tuple, which the MCP SDK turns into ``CallToolResult`` with the text
+        unchanged in ``content`` and the payload in ``structuredContent``.
+        Every error path still returns plain text, exactly as before.
+        """
         try:
             api_key = arguments.get("api_key")
             if not api_key:
@@ -330,6 +454,11 @@ def create_mcp_server() -> Server:
             # Permission parity with REST (#14): check BEFORE executing the body
             # so a denied key never reaches the search/db/verify services.
             if not key_info.has_permission(tool.permission):
+                # Attribution (#393): a permission-denied call to a
+                # retrieval-returning tool is still logged, with
+                # outcome="denied" and no returned ids -- see audit.py's
+                # docstring for why this is a no-op for every other tool.
+                audit_denied(tool, name, key_info, arguments, surface="mcp")
                 return [
                     TextContent(
                         type="text",
@@ -337,7 +466,13 @@ def create_mcp_server() -> Server:
                     )
                 ]
 
-            return await tool.handler(key_info, arguments)
+            # Attribution (#393): the ONE choke point for stdio -- see
+            # src/mcp_server/audit.py's module docstring.
+            content = await dispatch_and_audit(tool, name, key_info, arguments, surface="mcp")
+            structured = structured_content_of(content)
+            if structured is not None:
+                return content, structured
+            return content
 
         except Exception as e:
             logger.error("MCP tool error", tool=name, error=str(e))
@@ -346,18 +481,56 @@ def create_mcp_server() -> Server:
     return server
 
 
-def _structured(summary: str, payload: object) -> list[TextContent]:
+class StructuredTextContent(list[TextContent]):
+    """A handler's ``list[TextContent]`` that also carries its payload (#409).
+
+    Handlers keep returning a plain list of ``TextContent`` (the #40
+    convention every dispatcher, the audit choke point and every existing test
+    relies on), so this is a ``list`` subclass rather than a new return type:
+    anything that only reads the text is unaffected. The two dispatchers read
+    ``.structured`` back via ``structured_content_of`` and return it as MCP
+    ``CallToolResult.structuredContent`` -- the field MCP clients actually
+    read -- so an agent no longer has to dig ``event_id`` out of a JSON block
+    embedded in prose.
+    """
+
+    def __init__(self, content: list[TextContent], structured: object) -> None:
+        super().__init__(content)
+        self.structured = structured
+
+
+def structured_content_of(content: list[TextContent]) -> dict | None:
+    """The payload to return as ``structuredContent`` for a handler result,
+    or ``None`` when there is none (#409).
+
+    Only a JSON *object* qualifies: the MCP spec types ``structuredContent``
+    as an object, so a handler whose payload is not a dict keeps returning
+    text only, exactly as before.
+    """
+    structured = getattr(content, "structured", None)
+    return structured if isinstance(structured, dict) else None
+
+
+def _structured(summary: str, payload: object) -> StructuredTextContent:
     """Wrap a human summary plus a machine-parseable JSON block (#40).
 
     The text content keeps the existing list[TextContent] convention while
     embedding a ``structured`` JSON object agents can parse deterministically.
+    Since #409 the same payload also rides along on the returned list (see
+    ``StructuredTextContent``) so the dispatchers can return it as MCP
+    ``structuredContent``. It is the JSON round-trip of the embedded block
+    (``default=str`` applied once), so ``structuredContent`` and the text
+    block can never disagree and never hold a non-JSON value (datetime, ...).
     """
     block = json.dumps({"structured": payload}, default=str)
-    return [TextContent(type="text", text=f"{summary}\n\n```json\n{block}\n```")]
+    return StructuredTextContent(
+        [TextContent(type="text", text=f"{summary}\n\n```json\n{block}\n```")],
+        json.loads(block)["structured"],
+    )
 
 
 async def _get_workspace_ids(
-    key_info: APIKeyInfo, requested_workspace_id: str | None
+    key_info: APIKeyInfo, requested_workspace_id: str | None, *, permission: str = "read"
 ) -> tuple[list[str], str | None]:
     """
     Determine which workspace IDs to use for a query.
@@ -379,16 +552,28 @@ async def _get_workspace_ids(
     key's own bound workspace costs nothing (it's the caller's own grant) and
     lets the caller retry immediately with the right id.
 
+    ``permission="write"`` (prime#331) applies the workspace role rule: a
+    workspace where the caller is only a viewer is not authorised, and the
+    rejection says so. Write tools pass it; read/search tools keep the default.
+
     Returns:
         tuple of (workspace_ids list, error message or None)
     """
     database = await get_database()
-    authorized = await get_authorized_workspace_ids(key_info, database)
+    authorized = await get_authorized_workspace_ids(key_info, database, permission=permission)
 
     if requested_workspace_id:
         # User specified a workspace - verify it is in the key's authorised set.
         if requested_workspace_id not in authorized:
-            return [], f"Error: {describe_workspace_denial(key_info, requested_workspace_id)}"
+            viewer_detail = (
+                await viewer_write_denial(key_info, requested_workspace_id, database)
+                if permission == "write"
+                else None
+            )
+            return (
+                [],
+                f"Error: {viewer_detail or describe_workspace_denial(key_info, requested_workspace_id)}",
+            )
         return [requested_workspace_id], None
     else:
         # No workspace specified - use every workspace the key is authorised
@@ -401,40 +586,104 @@ async def _get_workspace_ids(
 async def _run_search(
     key_info: APIKeyInfo,
     arguments: dict,
-) -> tuple[list, list[str], str | None]:
+    *,
+    capture: bool = False,
+) -> tuple[list, list[str], str | None, str | None]:
     """Shared retrieval used by search_documents/search_memory/get_citations.
 
     Builds the SearchRequest via the shared ``build_search_request`` helper (so
     it matches REST exactly, #14), fans out over the authorised workspaces, and
-    returns (results, workspaces_searched, error). ``results`` items are
-    ``(workspace_id, SearchResult)`` tuples sorted by score and truncated to the
-    requested limit. ``workspaces_searched`` is the ACTUAL set queried — not
-    the caller's ``workspace_id`` argument, which is often absent — so callers
-    can state real coverage instead of assuming "all workspaces" (#138
+    returns (results, workspaces_searched, error, event_id). ``results`` items
+    are ``(workspace_id, SearchResult)`` tuples sorted by score and truncated to
+    the requested limit. ``workspaces_searched`` is the ACTUAL set queried —
+    not the caller's ``workspace_id`` argument, which is often absent — so
+    callers can state real coverage instead of assuming "all workspaces" (#138
     follow-up: a workspace-scoped key silently narrows this to one, and the
     caller must be able to see that, not just guess it from an unqualified
     "across all workspaces" claim).
+
+    Evals capture (#241, and #241 review finding 1): capture is OPT-IN via the
+    ``capture`` keyword-only parameter, default ``False`` — it is never an
+    implicit side effect of calling this shared retrieval helper. Only when a
+    SINGLE-workspace search is run with ``capture=True`` does it mint an eval
+    capture event through ``capture_search_event`` — the exact same shared
+    helper ``src/api/v1/search.py`` calls for REST — so the two transports
+    capture through one code path instead of two independently-written ones
+    that could drift. ``_handle_search`` (search_documents / search_memory)
+    passes ``capture=True`` explicitly: report_feedback's schema promises an
+    event_id "from the search response you are judging", and that promise is
+    a search a caller can give feedback on. ``_handle_get_citations`` does
+    NOT set it — get_citations is a citation *view* over the same retrieval,
+    not a user-facing search result an agent judges, and it has never
+    returned an event_id, so a minted event would be an orphan no agent could
+    ever submit feedback against (before this fix, capture ran unconditionally
+    here and get_citations silently double-counted every MCP query in
+    analytics while depressing MCP feedback-rate metrics). A multi-workspace
+    fan-out never mints an event regardless of ``capture``, matching REST
+    (which only ever captures its own single-workspace branch): there is no
+    one response to attribute a multi-workspace event to. ``event_id`` is
+    ``None`` whenever capture wasn't requested, wasn't single-workspace,
+    capture is disabled, or the write failed — the caller decides
+    whether/how to surface it.
     """
     requested_workspace_id = arguments.get("workspace_id")
     query = arguments.get("query", "")
     if not query:
-        return [], [], "Error: Query is required"
+        return [], [], "Error: Query is required", None
 
     workspace_ids, error = await _get_workspace_ids(key_info, requested_workspace_id)
     if error:
-        return [], [], error
+        return [], [], error, None
 
-    request = build_search_request(arguments)
+    try:
+        request = build_search_request(arguments)
+    except ValidationError as exc:
+        # Names the bad fields only, like append_conversation_turns.
+        return [], workspace_ids, f"Error: invalid search: {_validation_problems(exc)}", None
     search_service: SearchService = await get_search_service()
 
-    tagged: list[tuple[str, object]] = []
+    tagged: list[tuple[str, SearchResult]] = []
+    event_id: str | None = None
+    single_workspace = len(workspace_ids) == 1
     for workspace_id in workspace_ids:
-        response = await search_service.search(workspace_id, key_info.user_id, request)
+        # Friendly errors (inherent#392): TagFilterError (an unbound
+        # workspace, or a filter field the pack's tag schema doesn't
+        # declare) must surface as a normal "Error: ..." tool result, never
+        # an unhandled exception -- the stdio dispatcher's outer try/except
+        # would already turn this into text, but doing it here gives the
+        # SAME message on both transports and lets http_transport.py
+        # classify it as a `tool_error`/`validation_error` instead of the
+        # generic `internal_error` an uncaught exception gets there.
+        try:
+            # Search the workspace OWNER's tenant so a member sees the whole
+            # workspace (prime#331); capture below keeps the real caller.
+            tenant_user_id = await data_plane_user_id(
+                await get_database(), workspace_id, key_info.user_id
+            )
+            response = await search_service.search(workspace_id, tenant_user_id, request)
+        except TagFilterError as exc:
+            return [], workspace_ids, f"Error: {exc}", None
         for result in response.results:
             tagged.append((workspace_id, result))
 
-    tagged.sort(key=_search_rank_key)
-    return tagged[: request.limit], workspace_ids, None
+        if capture and single_workspace and capture_enabled(workspace_id):
+            event_id = await capture_search_event(
+                transport="mcp",
+                workspace_id=workspace_id,
+                user_id=key_info.user_id,
+                request=request,
+                response=response,
+            )
+            # Retention purge is the slow half of capture (#240) and MCP has
+            # no BackgroundTasks-style queue to defer it onto the way REST
+            # does — awaited here rather than fired-and-forgotten so there is
+            # no unmanaged task whose exceptions/lifecycle nothing owns.
+            # purge_expired_events never raises (best-effort by contract), so
+            # this cannot turn into a search failure.
+            await purge_expired_events(workspace_id)
+
+    page = merge_page(tagged, request.limit)
+    return page, workspace_ids, None, event_id
 
 
 def _coverage_note(workspace_ids: list[str]) -> str:
@@ -456,18 +705,6 @@ def _coverage_note(workspace_ids: list[str]) -> str:
     return f" across your {len(workspace_ids)} authorized workspaces ({', '.join(workspace_ids)})"
 
 
-def _search_rank_key(pair: tuple[str, object]) -> tuple[float, str, str]:
-    """Stable sort key for merged multi-workspace results (#28).
-
-    Sort by score descending, then by (chunk_id, document_id) so equal-scored
-    results at the top-k cutoff order deterministically across identical
-    requests — matching the REST path. Workspaces are iterated in a set's
-    (nondeterministic) order, so score alone is not stable.
-    """
-    result = pair[1]
-    return (-result.score, result.chunk_id, result.document_id)  # type: ignore[attr-defined]
-
-
 async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
     """Handle search_documents / search_memory tools (#14/#40).
 
@@ -477,17 +714,43 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
     workspace is correct behavior, but claiming "across all workspaces" while
     only one was searched is a false affirmation an agent has no way to catch
     from prose alone. ``workspaces_searched`` gives it a programmatic check.
+
+    ``event_id`` (#241) is the capture handle ``report_feedback``'s schema
+    promises: "pass the event_id from the search response." It is ``None``
+    for a multi-workspace search or when capture is disabled/failed — the
+    same shape REST's ``SearchResponse.event_id`` already has, so an agent
+    reading either transport's payload sees the identical contract.
+    ``_run_search`` is called with ``capture=True`` explicitly (#241 review
+    finding 1) — this is the tool that makes capture's opt-in decision, not
+    a default any caller inherits silently.
     """
-    tagged, workspace_ids, error = await _run_search(key_info, arguments)
+    tagged, workspace_ids, error, event_id = await _run_search(key_info, arguments, capture=True)
     if error:
         return [TextContent(type="text", text=error)]
 
+    # Attribution (#393): report the actually-returned chunk ids and searched
+    # workspaces to the audit choke point (src/mcp_server/audit.py). A no-op
+    # when this handler isn't running inside an audited dispatch (e.g. a unit
+    # test calling it directly).
+    record_returned_chunk_ids([result.chunk_id for _, result in tagged if result.chunk_id])
+    record_workspace_ids(workspace_ids)
+
     query = arguments.get("query", "")
     note = _coverage_note(workspace_ids)
+    # Same verdict REST returns (#407), but no fallback retry runs here.
+    verdict = evaluate_quality(
+        [result for _, result in tagged], build_search_request(arguments)
+    ).model_dump()
     if not tagged:
         return _structured(
             f"No results found for: {query}{note}",
-            {"query": query, "results": [], "workspaces_searched": workspace_ids},
+            {
+                "query": query,
+                "results": [],
+                "quality_verdict": verdict,
+                "workspaces_searched": workspace_ids,
+                "event_id": event_id,
+            },
         )
 
     summary = f"Found {len(tagged)} results for '{query}'{note}:\n\n"
@@ -508,13 +771,23 @@ async def _handle_search(key_info: APIKeyInfo, arguments: dict) -> list[TextCont
                 "score_source": result.score_source,
                 "is_stale": result.is_stale,
                 "source_uri": result.source_uri,
+                # Source link (inherent#391): the connector's link to the
+                # original file, distinct from source_uri above.
+                "source_url": result.source_url,
                 "content_hash": result.content_hash,
+                "user_tags": result.user_tags,
             }
         )
 
     return _structured(
         summary.rstrip(),
-        {"query": query, "results": structured_results, "workspaces_searched": workspace_ids},
+        {
+            "query": query,
+            "results": structured_results,
+            "quality_verdict": verdict,
+            "workspaces_searched": workspace_ids,
+            "event_id": event_id,
+        },
     )
 
 
@@ -524,8 +797,21 @@ async def _handle_get_citations(key_info: APIKeyInfo, arguments: dict) -> list[T
     Carries ``workspaces_searched`` in the structured payload for the same
     reason ``_handle_search`` does (#138 follow-up): the caller must be able
     to verify actual coverage, not infer it from result count alone.
+
+    ``_run_search`` is called WITHOUT ``capture=True`` (#241 review finding 1):
+    get_citations is a citation *view* over the same retrieval, not a
+    user-facing search an agent can judge, and it has never returned an
+    ``event_id``. report_feedback is documented as judging a *search you got
+    back an event_id for* — minting one here that this tool never surfaces
+    would be an orphan `eval_query_events` row no agent could ever attach
+    feedback to, double-counting this query in MCP analytics for nothing.
+    (Before this fix, capture ran unconditionally inside ``_run_search`` and
+    every get_citations call silently did exactly that.) Returning an
+    ``event_id`` from get_citations at all remains a separate, undiscussed
+    product decision, not part of #241's scope (only search_documents /
+    search_memory's payload is in the issue's DoD).
     """
-    tagged, workspace_ids, error = await _run_search(key_info, arguments)
+    tagged, workspace_ids, error, _event_id = await _run_search(key_info, arguments)
     if error:
         return [TextContent(type="text", text=error)]
 
@@ -534,6 +820,10 @@ async def _handle_get_citations(key_info: APIKeyInfo, arguments: dict) -> list[T
     for workspace_id, result in tagged:
         if result.citation is not None:
             citations.append({"workspace_id": workspace_id, **result.citation.model_dump()})
+
+    # Attribution (#393): see _handle_search's comment above.
+    record_returned_chunk_ids([cit["chunk_id"] for cit in citations if cit.get("chunk_id")])
+    record_workspace_ids(workspace_ids)
 
     if not citations:
         return _structured(
@@ -616,6 +906,9 @@ async def _handle_get_context(key_info: APIKeyInfo, arguments: dict) -> list[Tex
         "offset": window.offset,
         "next_offset": window.next_offset,
     }
+    # Attribution (#393): see _handle_search's comment for the mechanism.
+    record_returned_chunk_ids([chunk.id for chunk in window.chunks])
+    record_workspace_ids([document.workspace_id])
     return _structured(result_text, payload)
 
 
@@ -694,7 +987,9 @@ async def _handle_verify_claim(key_info: APIKeyInfo, arguments: dict) -> list[Te
     return _structured(summary, verdict.model_dump())
 
 
-async def _resolve_document_for_user(key_info: APIKeyInfo, document_id: str):
+async def _resolve_document_for_user(
+    key_info: APIKeyInfo, document_id: str, *, permission: str = "read"
+):
     """Fetch a document by id and verify the key is authorised for its workspace.
 
     Authorisation via ``get_authorized_workspace_ids`` (#138): a
@@ -713,6 +1008,12 @@ async def _resolve_document_for_user(key_info: APIKeyInfo, document_id: str):
     REST's undifferentiated 404 exists to prevent. Do not reintroduce a
     distinguishable message for the unauthorized branch.
 
+    ``permission="write"`` (prime#331) is passed by every document-scoped
+    write tool: a viewer of the document's workspace is refused with a
+    role-specific message (safe: they can already read the document, so it
+    is not an existence oracle). Everyone else still gets the undifferentiated
+    "not found".
+
     Returns (document, workspace_ids, error_text). On any access failure the
     error_text is set and the document is None, so callers return without
     ever reading further data.
@@ -722,8 +1023,12 @@ async def _resolve_document_for_user(key_info: APIKeyInfo, document_id: str):
     not_found = f"Error: Document '{document_id}' not found"
     if not document:
         return None, [], not_found
-    authorized = await get_authorized_workspace_ids(key_info, database)
+    authorized = await get_authorized_workspace_ids(key_info, database, permission=permission)
     if document.workspace_id not in authorized:
+        if permission == "write":
+            viewer_detail = await viewer_write_denial(key_info, document.workspace_id, database)
+            if viewer_detail:
+                return None, authorized, f"Error: {viewer_detail}"
         return None, authorized, not_found
     return document, authorized, None
 
@@ -732,8 +1037,9 @@ async def _handle_explain_lineage(key_info: APIKeyInfo, arguments: dict) -> list
     """Handle explain_lineage: return provenance + freshness for a doc/chunk (#40).
 
     Reuses already-ingested data only (no new business logic): the document row
-    and its chunks, with provenance fields (``source_uri``, ``content_hash``,
-    ``ingested_at``) read from chunk/document metadata. ``is_stale`` is computed
+    and its chunks, with provenance fields (``source_uri``, ``source_url``,
+    ``content_hash``, ``ingested_at``) read from chunk/document metadata.
+    ``is_stale`` is computed
     with the SAME freshness logic the search path uses
     (``SearchService._compute_is_stale``), so lineage and search agree.
     """
@@ -779,7 +1085,7 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
     if not document_id:
         return [TextContent(type="text", text="Error: Document ID is required")]
 
-    document, _, error = await _resolve_document_for_user(key_info, document_id)
+    document, _, error = await _resolve_document_for_user(key_info, document_id, permission="write")
     if error:
         return [TextContent(type="text", text=error)]
 
@@ -798,6 +1104,7 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         document_id=fields["document_id"],
         workspace_id=fields["workspace_id"],
         user_id=fields["user_id"],
+        uploaded_by=fields.get("uploaded_by"),  # preserved on refresh
         filename=fields["filename"],
         original_filename=fields["original_filename"],
         content_type=fields["content_type"],
@@ -806,6 +1113,8 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         storage_path=fields["storage_path"],
         storage_bucket=fields.get("storage_bucket"),
         storage_url=fields.get("storage_url"),
+        chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
+        keep_metadata=True,
     )
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -814,6 +1123,7 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         "document_id": fields["document_id"],
         "workspace_id": fields["workspace_id"],
         "user_id": fields["user_id"],
+        "uploaded_by": fields.get("uploaded_by"),
         "filename": fields["filename"],
         "original_filename": fields["original_filename"],
         "content_type": fields["content_type"],
@@ -822,8 +1132,11 @@ async def _handle_refresh_stale_source(key_info: APIKeyInfo, arguments: dict) ->
         "storage_path": fields["storage_path"],
         "storage_bucket": fields.get("storage_bucket"),
         "storage_url": fields.get("storage_url"),
+        "chunking_strategy": fields.get("chunking_strategy"),
         "timestamp": now_iso,
         "contract_version": "1.0.0",
+        # Trace id of THIS refresh request, as on REST refresh (#411).
+        "correlation_id": current_correlation_id(),
     }
 
     mq = await get_mq_service()
@@ -880,7 +1193,10 @@ async def _handle_report_feedback(key_info: APIKeyInfo, arguments: dict) -> list
     workspace, matching REST's ``[auth.workspace_id]`` (src/api/v1/evals.py).
     """
     database = await get_database()
-    workspace_ids = await get_authorized_workspace_ids(key_info, database)
+    # Feedback is an eval write: viewer workspaces are excluded (role rule).
+    workspace_ids = await get_authorized_workspace_ids(key_info, database, permission="write")
+    if not workspace_ids:
+        return [TextContent(type="text", text="Error: your role does not allow eval writes")]
     req = FeedbackRequest(
         event_id=arguments["event_id"],
         verdict=arguments["verdict"],
@@ -936,7 +1252,7 @@ async def _handle_delete_document(key_info: APIKeyInfo, arguments: dict) -> list
     if not document_id:
         return [TextContent(type="text", text="Error: Document ID is required")]
 
-    document, _, error = await _resolve_document_for_user(key_info, document_id)
+    document, _, error = await _resolve_document_for_user(key_info, document_id, permission="write")
     if error:
         return [TextContent(type="text", text=error)]
 
@@ -998,7 +1314,155 @@ async def _handle_list_chunks(key_info: APIKeyInfo, arguments: dict) -> list[Tex
     database = await get_database()
     chunks = await database.get_document_chunks_by_doc_id(document.id)
     payload = [chunk.model_dump() for chunk in chunks]
+    # Attribution (#393): see _handle_search's comment for the mechanism.
+    record_returned_chunk_ids([chunk.id for chunk in chunks])
+    record_workspace_ids([document.workspace_id])
     return _structured(f"{len(chunks)} chunks for document '{document.id}'", payload)
+
+
+async def _handle_create_chunk(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
+    """Append a chunk — same as POST /v1/chunks/{document_id} (#133)."""
+    document_id = arguments.get("document_id", "")
+    content = arguments.get("content")
+    if not document_id:
+        return [TextContent(type="text", text="Error: Document ID is required")]
+    content_err = chunk_content_error(content)
+    if content_err:
+        return [TextContent(type="text", text=content_err)]
+
+    document, _, error = await _resolve_document_for_user(key_info, document_id, permission="write")
+    if error:
+        return [TextContent(type="text", text=error)]
+
+    from src.services.chunk_writes import create_chunk_everywhere
+
+    database = await get_database()
+    try:
+        outcome = await create_chunk_everywhere(
+            database, document_id, document.workspace_id, str(content)
+        )
+    except Exception as exc:
+        logger.error(
+            "Chunk create failed after compensation attempt",
+            document_id=document_id,
+            workspace_id=document.workspace_id,
+            error=str(exc),
+        )
+        return [
+            TextContent(
+                type="text", text="Error: Failed to create the chunk. Please try again later."
+            )
+        ]
+    if not outcome.found or outcome.chunk is None:
+        return [TextContent(type="text", text=f"Error: Document '{document_id}' not found")]
+
+    return _structured(
+        f"Created chunk {outcome.chunk.chunk_index} on document '{document_id}'.",
+        outcome.chunk.model_dump(),
+    )
+
+
+async def _handle_edit_chunk(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
+    """Edit a chunk by chunk_index — same as PATCH /v1/chunks/.../index/... (#133)."""
+    document_id = arguments.get("document_id", "")
+    content = arguments.get("content")
+    chunk_index = arguments.get("chunk_index")
+    if not document_id:
+        return [TextContent(type="text", text="Error: Document ID is required")]
+    if chunk_index is None:
+        return [TextContent(type="text", text="Error: chunk_index is required")]
+    content_err = chunk_content_error(content)
+    if content_err:
+        return [TextContent(type="text", text=content_err)]
+
+    try:
+        chunk_index_int = int(chunk_index)
+    except (TypeError, ValueError):
+        return [TextContent(type="text", text="Error: chunk_index must be an integer")]
+
+    document, _, error = await _resolve_document_for_user(key_info, document_id, permission="write")
+    if error:
+        return [TextContent(type="text", text=error)]
+
+    from src.services.chunk_writes import update_chunk_everywhere
+
+    database = await get_database()
+    try:
+        outcome = await update_chunk_everywhere(
+            database, document_id, document.workspace_id, chunk_index_int, str(content)
+        )
+    except Exception as exc:
+        logger.error(
+            "Chunk update failed after compensation attempt",
+            document_id=document_id,
+            workspace_id=document.workspace_id,
+            chunk_index=chunk_index_int,
+            error=str(exc),
+        )
+        return [
+            TextContent(
+                type="text", text="Error: Failed to update the chunk. Please try again later."
+            )
+        ]
+    if not outcome.found or outcome.chunk is None:
+        return [TextContent(type="text", text="Error: Chunk not found")]
+
+    return _structured(
+        f"Updated chunk {chunk_index_int} on document '{document_id}'.",
+        outcome.chunk.model_dump(),
+    )
+
+
+async def _handle_delete_chunk(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
+    """Hard-delete a chunk — same as DELETE /v1/chunks/.../index/... (#133 Option A)."""
+    document_id = arguments.get("document_id", "")
+    chunk_index = arguments.get("chunk_index")
+    if not document_id:
+        return [TextContent(type="text", text="Error: Document ID is required")]
+    if chunk_index is None:
+        return [TextContent(type="text", text="Error: chunk_index is required")]
+
+    try:
+        chunk_index_int = int(chunk_index)
+    except (TypeError, ValueError):
+        return [TextContent(type="text", text="Error: chunk_index must be an integer")]
+
+    document, _, error = await _resolve_document_for_user(key_info, document_id, permission="write")
+    if error:
+        return [TextContent(type="text", text=error)]
+
+    from src.services.chunk_writes import delete_chunk_everywhere
+
+    database = await get_database()
+    try:
+        outcome = await delete_chunk_everywhere(
+            database, document_id, document.workspace_id, chunk_index_int
+        )
+    except Exception as exc:
+        logger.error(
+            "Chunk deletion failed; chunk left intact",
+            document_id=document_id,
+            workspace_id=document.workspace_id,
+            chunk_index=chunk_index_int,
+            error=str(exc),
+        )
+        return [
+            TextContent(
+                type="text", text="Error: Failed to delete the chunk. Please try again later."
+            )
+        ]
+    if not outcome.found:
+        return [TextContent(type="text", text="Error: Chunk not found")]
+
+    payload = {
+        "document_id": document_id,
+        "chunk_index": chunk_index_int,
+        "deleted": True,
+    }
+    return _structured(
+        f"Deleted chunk {chunk_index_int} from document '{document_id}'.",
+        payload,
+    )
 
 
 async def _resolve_single_workspace_for_upload(
@@ -1022,7 +1486,9 @@ async def _resolve_single_workspace_for_upload(
     Returns (workspace_id, error_text); on error workspace_id is None.
     """
     if requested_workspace_id:
-        workspace_ids, error = await _get_workspace_ids(key_info, requested_workspace_id)
+        workspace_ids, error = await _get_workspace_ids(
+            key_info, requested_workspace_id, permission="write"
+        )
         if error:
             return None, error
         return workspace_ids[0], None
@@ -1031,7 +1497,7 @@ async def _resolve_single_workspace_for_upload(
     # narrows to its one workspace here too (len(owned) == 1), never forcing
     # disambiguation among workspaces the key isn't even bound to.
     database = await get_database()
-    owned = await get_authorized_workspace_ids(key_info, database)
+    owned = await get_authorized_workspace_ids(key_info, database, permission="write")
     if not owned:
         return None, "Error: No workspaces found. Upload documents to create a workspace."
     if len(owned) > 1:
@@ -1108,11 +1574,23 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
     filename = arguments.get("filename", "")
     content = arguments.get("content", "")
     declared_content_type = arguments.get("content_type")
+    # Optional per-document chunking override (#198), same values REST
+    # accepts (shared CHUNKING_STRATEGIES). Rejected up front, before any
+    # storage or publish, exactly like REST's 422.
+    chunking_strategy = arguments.get("chunking_strategy")
 
     if not filename:
         return [TextContent(type="text", text="Error: filename is required")]
     if not content:
         return [TextContent(type="text", text="Error: content is required and cannot be empty")]
+    if chunking_strategy is not None and chunking_strategy not in CHUNKING_STRATEGIES:
+        return [
+            TextContent(
+                type="text",
+                text=f"Error: chunking_strategy must be one of "
+                f"{', '.join(CHUNKING_STRATEGIES)} (got {chunking_strategy!r})",
+            )
+        ]
 
     # Explicitly-unsupported formats (#124/#126 review blocker 3) -- checked
     # BEFORE the content_type default is resolved below, against BOTH the
@@ -1127,26 +1605,45 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
     # outcome both issues forbid. Sourced from the SAME
     # inh_contracts.EXPLICITLY_UNSUPPORTED table REST's intake_document
     # reads, so the two surfaces cannot drift on which formats this covers.
+    # Junk names (#162) go first, as in intake_document, so both surfaces give
+    # the same reason whatever content_type was declared.
     rejection_message = (
-        declared_content_type and explicitly_unsupported_message_for_mime(declared_content_type)
-    ) or explicitly_unsupported_message_for_extension(filename)
+        junk_file_message(filename)
+        or (
+            declared_content_type and explicitly_unsupported_message_for_mime(declared_content_type)
+        )
+        or explicitly_unsupported_message_for_extension(filename)
+    )
     if rejection_message is not None:
         return [TextContent(type="text", text=f"Error: {rejection_message}")]
 
     content_type = declared_content_type or _default_upload_content_type(filename)
+    # A notebook declared as plain JSON is still a notebook (#123), and an email
+    # declared as plain text is still an email, which only REST accepts (#191).
+    # Same rule REST applies in resolve_upload_spec; applied here so the check
+    # below judges the real type.
+    narrower_spec = get_narrower_spec(content_type, filename)
+    if narrower_spec is not None:
+        content_type = narrower_spec.mime_types[0]
 
     if content_type not in SUPPORTED_TEXT_MIME_TYPES:
-        return [
-            TextContent(
-                type="text",
-                text=(
-                    f"Error: upload_document accepts only these text content types: "
-                    f"{', '.join(SUPPORTED_TEXT_MIME_TYPES)} (got '{content_type}'). "
-                    f"Other formats (PDF, DOCX, PNG, ...) are REST-only by design — use "
-                    f"POST /v1/documents instead."
-                ),
-            )
-        ]
+        message = (
+            f"Error: upload_document accepts only these text content types: "
+            f"{', '.join(SUPPORTED_TEXT_MIME_TYPES)} (got '{content_type}'). "
+            f"Other formats (PDF, DOCX, PNG, ...) are REST-only by design — use "
+            f"POST /v1/documents instead."
+        )
+        # #192: additive, not a replacement -- same treatment as REST's
+        # document_intake (see that module for the shared helper). A
+        # declared legacy MIME (currently .xls/.ppt) gets one more sentence
+        # naming its modern replacement on top of this message, same as
+        # REST -- #211 is the open cross-surface divergence defect, so both
+        # surfaces call the same `legacy_format_hint_for_mime` rather than
+        # each hand-rolling their own wording.
+        legacy_hint = legacy_format_hint_for_mime(content_type)
+        if legacy_hint is not None:
+            message = f"{message} {legacy_hint}"
+        return [TextContent(type="text", text=message)]
 
     workspace_id, error = await _resolve_single_workspace_for_upload(
         key_info, arguments.get("workspace_id")
@@ -1163,8 +1660,335 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
         content_bytes=content.encode("utf-8"),
         filename=filename,
         content_type=content_type,
+        chunking_strategy=chunking_strategy,
     )
     return [TextContent(type="text", text=result.model_dump_json())]
+
+
+async def _handle_list_workspaces(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
+    """Handle list_workspaces tool.
+
+    Returns the caller's authorized workspaces with their metadata, using the
+    same authorization rule as every other tool (#138): a workspace-scoped key
+    sees exactly its one bound workspace; a user-scoped key sees every workspace
+    the user owns. Returns only ``workspace_id``, ``name`` (from metadata JSONB
+    if present), and ``document_count`` to match the existing tool surface
+    constraints (#297). Top-level ``is_scoped_binding`` flag indicates whether
+    the key is workspace-scoped (always identical across all workspaces since it
+    describes the caller's key, not individual workspaces).
+    """
+    database = await get_database()
+    authorized = await get_authorized_workspace_ids(key_info, database)
+
+    if not authorized:
+        # No workspaces found — return empty list, not an error (#297)
+        return _structured(
+            "No workspaces found.",
+            {
+                "is_scoped_binding": bool(key_info.workspace_id),
+                "workspaces": [],
+            },
+        )
+
+    # Fetch workspace metadata for all authorized workspaces in a single query
+    # (not N+1 per-workspace queries, #297).
+    async with database.session() as session:
+        result = await session.execute(
+            text(
+                """
+                SELECT workspace_id, document_count, metadata
+                FROM workspace_metadata
+                WHERE workspace_id = ANY(:workspace_ids)
+                """
+            ),
+            {"workspace_ids": authorized},
+        )
+        rows = result.fetchall()
+
+    # Mongo ``workspaces.name`` is the canonical name; the metadata JSONB is
+    # usually empty, which made callers see bare UUIDs.
+    mongo_names = await database.get_workspace_names_in_mongo(authorized)
+    if not isinstance(mongo_names, dict):
+        mongo_names = {}
+
+    # Build a lookup map from query results
+    metadata_by_ws = {
+        row.workspace_id: {
+            "document_count": row.document_count or 0,
+            "name": (row.metadata.get("name") if isinstance(row.metadata, dict) else None),
+        }
+        for row in rows
+    }
+    for ws_id, ws_name in mongo_names.items():
+        if ws_id in metadata_by_ws:
+            metadata_by_ws[ws_id]["name"] = ws_name
+
+    # Build workspaces list, preserving order from authorized list and handling
+    # missing workspace_metadata rows (include them with count=0, name=null).
+    workspaces = []
+    for workspace_id in authorized:
+        if workspace_id in metadata_by_ws:
+            ws_meta = metadata_by_ws[workspace_id]
+            workspaces.append(
+                {
+                    "workspace_id": workspace_id,
+                    "name": ws_meta["name"],
+                    "document_count": ws_meta["document_count"],
+                }
+            )
+        else:
+            # Workspace in authorized set but no metadata row yet (new workspace).
+            workspaces.append(
+                {
+                    "workspace_id": workspace_id,
+                    "name": mongo_names.get(workspace_id),
+                    "document_count": 0,
+                }
+            )
+
+    # Build human-readable summary
+    summary_parts = [f"Found {len(workspaces)} workspace(s):\n"]
+    for ws in workspaces:
+        summary_parts.append(f"- **{ws['workspace_id']}**")
+        if ws["name"]:
+            summary_parts.append(f" ({ws['name']})")
+        summary_parts.append(f" — {ws['document_count']} documents\n")
+
+    summary = "".join(summary_parts).rstrip()
+    is_scoped = bool(key_info.workspace_id)
+    return _structured(
+        summary,
+        {
+            "is_scoped_binding": is_scoped,
+            "workspaces": workspaces,
+        },
+    )
+
+
+# Prefix `http_transport._api_key_info_for_oauth` puts on `APIKeyInfo.key_id` for
+# an OAuth caller; the remainder is the token's `sub` (the Clerk user id).
+_OAUTH_KEY_ID_PREFIX = "oauth:"
+
+
+async def _handle_create_workspace(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
+    """Handle create_workspace: ask the host app to create a workspace.
+
+    The engine owns no workspace-creation logic (ownership and plan limits
+    live in the host app), so this validates the caller and delegates to
+    ``create_workspace_via_host``. The 'write' permission (OAuth: kb:write) is
+    already enforced by the dispatcher before this runs.
+
+    Identity: the workspace must belong to a real user, so only a user-scoped
+    OAuth caller qualifies -- its Clerk user id is the token ``sub``, carried
+    on ``key_info.key_id`` as ``oauth:<sub>``. A workspace-scoped key is bound
+    to one workspace and must not mint new ones; a plain API key has no Clerk
+    identity to hand the host.
+    """
+    if key_info.workspace_id:
+        return [
+            TextContent(
+                type="text",
+                text="Error: a workspace-scoped API key cannot create workspaces; "
+                "sign in with OAuth (user-scoped access) instead",
+            )
+        ]
+    if not key_info.key_id.startswith(_OAUTH_KEY_ID_PREFIX):
+        return [
+            TextContent(
+                type="text",
+                text="Error: create_workspace requires signing in with OAuth "
+                "(for example from Claude); API keys have no user identity to own a workspace",
+            )
+        ]
+    clerk_user_id = key_info.key_id[len(_OAUTH_KEY_ID_PREFIX) :]
+
+    name = arguments.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return [TextContent(type="text", text="Error: name is required (a non-empty string)")]
+    description = arguments.get("description")
+    if description is not None and not isinstance(description, str):
+        return [TextContent(type="text", text="Error: description must be a string")]
+
+    try:
+        created = await create_workspace_via_host(
+            clerk_user_id, name.strip(), description.strip() if description else None
+        )
+    except WorkspaceProvisioningError as exc:
+        return [TextContent(type="text", text=exc.message)]
+
+    # Audit trail for the write: who created what. Ids only -- never the
+    # service secret, never the workspace description.
+    logger.info(
+        "workspace_created_via_mcp",
+        user_id=key_info.user_id,
+        principal_id=clerk_user_id,
+        workspace_id=created["workspace_id"],
+    )
+    return _structured(
+        f"Created workspace **{created['name']}** ({created['workspace_id']}).", created
+    )
+
+
+# Set by the HTTP transport per request so `whoami` can echo the URL the caller
+# actually reached. A ContextVar, not a tool argument: an argument would have to
+# be smuggled past the tool's own input_schema and would put a tool NAME back
+# into the transport's dispatch, which this registry exists to prevent.
+current_mcp_endpoint: ContextVar[str | None] = ContextVar("mcp_endpoint", default=None)
+
+
+async def _handle_whoami(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
+    """Return the same safe identity shape as ``GET /v1/whoami``."""
+    database = await get_database()
+    endpoint = current_mcp_endpoint.get() or f"http://localhost:{settings.effective_api_port}"
+    identity = await build_whoami(key_info, database, endpoint)
+    return _structured("Authenticated identity", identity.model_dump(mode="json"))
+
+
+# Prefix of the conversation id a standalone memory (no ``conversation_id``)
+# is stored under; the rest is a hash of the text (see ``_handle_remember``).
+_STANDALONE_MEMORY_PREFIX = "memory-"
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def standalone_memory_conversation_id(text: str) -> str:
+    """Conversation id a standalone ``remember`` (no ``conversation_id``) uses."""
+    return f"{_STANDALONE_MEMORY_PREFIX}{_sha256_hex(text)[:32]}"
+
+
+def _validation_problems(exc: ValidationError) -> str:
+    """Name the bad fields only; the message must not echo the caller's text."""
+    return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:5])
+
+
+async def _handle_remember(key_info: APIKeyInfo, arguments: dict) -> list[TextContent]:
+    """Handle remember: save a short memory into the caller's workspace (#308).
+
+    Reuses the conversation ingestion path unchanged -- ``intake_turns``, the
+    same service ``POST /v1/conversations/{external_id}/turns`` calls (#306)
+    -- by sending the memory as ONE conversation turn. It therefore gets the
+    same redaction, chunking, storage and tenant rules as any conversation,
+    and becomes searchable once the conversation workflow flushes (idle
+    debounce, ``CONVERSATION_FLUSH_IDLE_SECONDS`` in inh-ingestion-svc).
+
+    - ``conversation_id`` given: the memory appends to that conversation.
+    - omitted: a standalone memory, stored as its own conversation whose id
+      is derived from the text (``memory-<sha256(text)[:32]>``).
+
+    Idempotent on retry: ``turn_id`` is a hash of (conversation id, text), so
+    a retried call publishes the identical turn and the workflow drops it as
+    a duplicate (``ConversationMemoryWorkflow.add_turn``). The flip side, by
+    design: remembering the exact same text twice in one conversation stores
+    it once. ``tags`` are not part of the id: saving the text again with other
+    tags replaces the tags of the stored memory (#449).
+
+    Workspace auth and role rules are the ones ``upload_document`` uses
+    (``_resolve_single_workspace_for_upload``): an explicit ``workspace_id``
+    must be writable by the caller (a viewer is refused), and an omitted one
+    must resolve to exactly one writable workspace.
+    """
+    text = arguments.get("text") or ""
+    if not text.strip():
+        return [TextContent(type="text", text="Error: text is required and cannot be empty")]
+
+    workspace_id, error = await _resolve_single_workspace_for_upload(
+        key_info, arguments.get("workspace_id")
+    )
+    if error:
+        return [TextContent(type="text", text=error)]
+    assert workspace_id is not None  # narrowed by the error check above
+
+    conversation_id = arguments.get("conversation_id") or standalone_memory_conversation_id(text)
+    # Same (conversation, text) -> same turn_id -> a retry is a no-op downstream.
+    turn_key = f"{conversation_id}\n{text}"
+    try:
+        turn = ConversationTurnIn(
+            turn_id=f"remember-{_sha256_hex(turn_key)[:32]}",
+            # The memory is a statement made for the user, so it is stored as the
+            # user's turn; ConversationTurnIn allows only "user" / "assistant".
+            role="user",
+            text=text,
+            ts=datetime.now(timezone.utc).isoformat(),
+            client="mcp:remember",
+            tags=arguments.get("tags"),
+        )
+    except ValidationError as exc:
+        return [
+            TextContent(type="text", text=f"Error: memory not saved: {_validation_problems(exc)}")
+        ]
+    try:
+        accepted = await intake_turns(
+            workspace_id=workspace_id,
+            user_id=key_info.user_id,
+            external_id=conversation_id,
+            turns=[turn],
+        )
+    except BadRequestError as exc:
+        return [TextContent(type="text", text=f"Error: memory not saved: {exc.detail}")]
+    except ServiceUnavailableError as exc:
+        # intake_turns' own message already says a retry is safe.
+        return [TextContent(type="text", text=f"Error: memory not saved: {exc.detail}")]
+
+    return _structured(
+        f"Memory saved to workspace '{workspace_id}' (conversation '{conversation_id}'). "
+        "It becomes searchable after a short processing delay.",
+        {
+            "workspace_id": accepted.workspace_id,
+            "conversation_id": accepted.external_id,
+            "turn_id": turn.turn_id,
+            "accepted": accepted.accepted,
+        },
+    )
+
+
+async def _handle_append_conversation_turns(
+    key_info: APIKeyInfo, arguments: dict
+) -> list[TextContent]:
+    """Handle append_conversation_turns: save real conversation turns (#436).
+
+    The MCP twin of ``POST /v1/conversations/{external_id}/turns``: same
+    request model and same ``intake_turns`` service. Workspace and role rules
+    are those of ``remember``.
+    """
+    conversation_id = arguments.get("conversation_id")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return [TextContent(type="text", text="Error: conversation_id is required")]
+    try:
+        batch = ConversationTurnBatchRequest(turns=arguments.get("turns"))  # type: ignore[arg-type]
+    except ValidationError as exc:
+        problems = _validation_problems(exc)
+        return [
+            TextContent(type="text", text=f"Error: turns must be a list of valid turns: {problems}")
+        ]
+
+    workspace_id, error = await _resolve_single_workspace_for_upload(
+        key_info, arguments.get("workspace_id")
+    )
+    if error:
+        return [TextContent(type="text", text=error)]
+    assert workspace_id is not None  # narrowed by the error check above
+
+    try:
+        accepted = await intake_turns(
+            workspace_id=workspace_id,
+            user_id=key_info.user_id,
+            external_id=conversation_id,
+            turns=batch.turns,
+        )
+    except (BadRequestError, ServiceUnavailableError) as exc:
+        return [TextContent(type="text", text=f"Error: turns not saved: {exc.detail}")]
+
+    return _structured(
+        f"Accepted {accepted.accepted} turn(s) for conversation '{conversation_id}' in "
+        f"workspace '{workspace_id}'. They become searchable after a short processing delay.",
+        {
+            "workspace_id": accepted.workspace_id,
+            "conversation_id": accepted.external_id,
+            "accepted": accepted.accepted,
+        },
+    )
 
 
 # =============================================================================
@@ -1175,27 +1999,55 @@ async def _handle_upload_document(key_info: APIKeyInfo, arguments: dict) -> list
 # never be advertised-but-unusable or callable-but-hidden. Defined after the
 # handlers so the entries can reference them directly.
 
+_TAGS_DESCRIPTION = (
+    "Optional: tags to find it by later, with user_tags in search_documents. At most 10, "
+    "each up to 64 characters; case is ignored. {what} again with other tags replaces them."
+)
+
 _TOOLS: dict[str, ToolDef] = {
+    "whoami": ToolDef(
+        description="Identify the authenticated key, its binding, and every workspace it is "
+        "authorized to access. Requires 'read' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {"api_key": {"type": "string", "description": "Your Inherent API key"}},
+            "required": ["api_key"],
+        },
+        # ToolDef requires a permission; CLI-created keys always carry read.
+        permission="read",
+        handler=_handle_whoami,
+        annotations=_READ_ONLY,
+    ),
     "search_documents": ToolDef(
         description="Search for relevant documents and chunks using semantic, hybrid, or "
         "keyword search. Omit workspace_id to search every workspace your key is authorized "
-        "for (a workspace-scoped key: exactly its bound workspace). Requires 'search' "
-        "permission.",
+        "for (a workspace-scoped key: exactly its bound workspace). A single-workspace search "
+        "returns an event_id in the structured result -- pass it to report_feedback afterwards. "
+        "Check quality_verdict before citing results: insufficient_evidence means they may not "
+        "answer the query. "
+        "Requires 'search' permission.",
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_search,
+        annotations=_READ_ONLY,
+        returns_chunk_content=True,
     ),
     "search_memory": ToolDef(
         description="Memory primitive: retrieve evidence chunks for a query (canonical "
         "agent search). Same parameters and behaviour as search_documents; returns "
-        "structured results with scores and provenance. Requires 'search' permission.",
+        "structured results with scores, provenance, and (for a single-workspace search) "
+        "an event_id for report_feedback. Check quality_verdict before citing results: "
+        "insufficient_evidence means they may not answer the query. "
+        "Requires 'search' permission.",
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_search,
+        annotations=_READ_ONLY,
         # Excluded from HTTP (#220): identical behavior to search_documents --
         # two tools doing one job costs every HTTP agent permanent context
         # overhead with no capability gained. Unchanged on stdio.
         http_exposed=False,
+        returns_chunk_content=True,
     ),
     "get_citations": ToolDef(
         description="Run a search and return the claim-level Citation objects attached to "
@@ -1204,11 +2056,13 @@ _TOOLS: dict[str, ToolDef] = {
         input_schema=_SEARCH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_get_citations,
+        annotations=_READ_ONLY,
         # Excluded from HTTP (#220): same params/endpoint as search_documents,
         # whose results already carry a full `citation` object per result
         # (chunk_id, document_name, content, start_char, end_char). Unchanged
         # on stdio.
         http_exposed=False,
+        returns_chunk_content=True,
     ),
     "get_document_context": ToolDef(
         description="Get a bounded window of a document's content for context. Response is "
@@ -1241,6 +2095,8 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_get_context,
+        annotations=_READ_ONLY,
+        returns_chunk_content=True,
     ),
     "list_documents": ToolDef(
         description="List all documents. Omit workspace_id to list from every workspace "
@@ -1271,6 +2127,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_list_documents,
+        annotations=_READ_ONLY,
     ),
     "verify_claim": ToolDef(
         description="Memory primitive: verify how well a list of evidence passages "
@@ -1294,6 +2151,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_verify_claim,
+        annotations=_READ_ONLY,
         # Excluded from HTTP (#220): src/services/verify.py is an offline
         # lexical token-overlap counter with no LLM and no negation handling
         # -- it scores "Neither party may cancel this Agreement at any time"
@@ -1307,8 +2165,8 @@ _TOOLS: dict[str, ToolDef] = {
     ),
     "explain_lineage": ToolDef(
         description="Memory primitive: explain a document's (or chunk's) provenance and "
-        "freshness — source_uri, content_hash, ingested_at, is_stale and document_name — "
-        "from already-ingested data. Requires 'read' permission.",
+        "freshness — source_uri, source_url, content_hash, ingested_at, is_stale and "
+        "document_name — from already-ingested data. Requires 'read' permission.",
         input_schema={
             "type": "object",
             "properties": {
@@ -1326,6 +2184,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_explain_lineage,
+        annotations=_READ_ONLY,
     ),
     "refresh_stale_source": ToolDef(
         description="Memory primitive: re-ingest an already-uploaded document to clear "
@@ -1344,6 +2203,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_refresh_stale_source,
+        annotations=_DESTRUCTIVE_NON_IDEMPOTENT,
     ),
     "report_feedback": ToolDef(
         description="ALWAYS call this after using search results: report whether the "
@@ -1353,6 +2213,8 @@ _TOOLS: dict[str, ToolDef] = {
         input_schema=_FEEDBACK_INPUT_SCHEMA,
         permission="search",
         handler=_handle_report_feedback,
+        # Idempotent: upserts the caller's verdict on one event (last write wins).
+        annotations=_WRITE_IDEMPOTENT,
         # Excluded from HTTP (#220): the issue's "10, not 13" acceptance list
         # enumerates exactly search_documents/list_documents/get_document/
         # list_chunks/get_document_context/explain_lineage/upload_document/
@@ -1372,6 +2234,7 @@ _TOOLS: dict[str, ToolDef] = {
         input_schema=_HEALTH_INPUT_SCHEMA,
         permission="search",
         handler=_handle_get_retrieval_health,
+        annotations=_READ_ONLY,
     ),
     "delete_document": ToolDef(
         description="Memory primitive: permanently delete a document and all of its "
@@ -1391,6 +2254,7 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="write",
         handler=_handle_delete_document,
+        annotations=_DESTRUCTIVE,
     ),
     "get_document": ToolDef(
         description="Get a single document's metadata (name, source_type, mime_type, "
@@ -1409,11 +2273,12 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_get_document,
+        annotations=_READ_ONLY,
     ),
     "list_chunks": ToolDef(
         description="List all chunks belonging to a document (id, content, chunk_index, "
-        "token_count) — same data as GET /v1/chunks/{document_id}. Requires 'read' "
-        "permission.",
+        "token_count) — same data as GET /v1/chunks/{document_id}. chunk_index may have "
+        "gaps after deletes (#133 Option A). Requires 'read' permission.",
         input_schema={
             "type": "object",
             "properties": {
@@ -1427,6 +2292,89 @@ _TOOLS: dict[str, ToolDef] = {
         },
         permission="read",
         handler=_handle_list_chunks,
+        annotations=_READ_ONLY,
+        returns_chunk_content=True,
+    ),
+    "create_chunk": ToolDef(
+        description="Append a chunk to a document at max(chunk_index)+1 (#133 Option A) — "
+        "same as POST /v1/chunks/{document_id}. Writes PostgreSQL then Weaviate with a "
+        "fresh embedding; vector failure rolls the PG row back. chunk_index is a stable "
+        "id (gaps allowed after deletes). Requires 'write' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "document_id": {
+                    "type": "string",
+                    "description": "The document ID to append a chunk to",
+                },
+                "content": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_CHUNK_CONTENT_CHARS,
+                    "description": "Chunk text content",
+                },
+            },
+            "required": ["api_key", "document_id", "content"],
+        },
+        permission="write",
+        handler=_handle_create_chunk,
+        annotations=_WRITE_ADDITIVE,
+    ),
+    "edit_chunk": ToolDef(
+        description="Edit one chunk by stable chunk_index (#133) — same as PATCH "
+        "/v1/chunks/{document_id}/index/{chunk_index}. Recomputes content_hash/token_count "
+        "and re-embeds in Weaviate; vector failure restores prior PG content if this "
+        "request's hash is still on the row. Requires 'write' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "document_id": {
+                    "type": "string",
+                    "description": "The document ID that owns the chunk",
+                },
+                "chunk_index": {
+                    "type": "integer",
+                    "description": "Stable chunk_index (not the BIGSERIAL id; gaps OK)",
+                },
+                "content": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_CHUNK_CONTENT_CHARS,
+                    "description": "Replacement chunk text",
+                },
+            },
+            "required": ["api_key", "document_id", "chunk_index", "content"],
+        },
+        permission="write",
+        handler=_handle_edit_chunk,
+        # Destructive: replaces the chunk's previous content in place.
+        annotations=_DESTRUCTIVE,
+    ),
+    "delete_chunk": ToolDef(
+        description="Hard-delete one chunk by stable chunk_index (#133 Option A) — same "
+        "as DELETE /v1/chunks/{document_id}/index/{chunk_index}. Deletes the Weaviate "
+        "object first, then the PG row (gaps left; no sibling re-index). Vector failure "
+        "leaves the row intact. Requires 'write' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "document_id": {
+                    "type": "string",
+                    "description": "The document ID that owns the chunk",
+                },
+                "chunk_index": {
+                    "type": "integer",
+                    "description": "Stable chunk_index to delete (gaps OK)",
+                },
+            },
+            "required": ["api_key", "document_id", "chunk_index"],
+        },
+        permission="write",
+        handler=_handle_delete_chunk,
+        annotations=_DESTRUCTIVE,
     ),
     "upload_document": ToolDef(
         # Deliberately does NOT repeat the full type list here (that copy
@@ -1474,18 +2422,169 @@ _TOOLS: dict[str, ToolDef] = {
                     "would turn every filename-based derivation into the same fixed "
                     "value regardless of the real extension. A value YOU declare "
                     "explicitly is always honored as-is and never re-derived from "
-                    "the filename.",
+                    "the filename, except application/json for an .ipynb file, "
+                    "which is stored as a notebook, and text/plain for an .eml "
+                    "file, which is refused (email is REST-only).",
                 },
                 "workspace_id": {
                     "type": "string",
                     "description": "Optional: target workspace. Required if your key "
                     "has access to more than one workspace.",
                 },
+                # #198: no schema `default`, for the same auto-fill reason
+                # as content_type above.
+                "chunking_strategy": {
+                    "type": "string",
+                    "enum": list(CHUNKING_STRATEGIES),
+                    "description": "Optional: force one chunking strategy for this "
+                    "document. Omit to use the format's default.",
+                },
             },
             "required": ["api_key", "filename", "content"],
         },
         permission="write",
         handler=_handle_upload_document,
+        annotations=_DESTRUCTIVE,
+    ),
+    "list_workspaces": ToolDef(
+        description="List the caller's authorized workspaces with their metadata "
+        "(workspace_id, name, document_count, is_scoped_binding). A workspace-scoped "
+        "API key sees exactly its bound workspace; a user-scoped key sees every workspace "
+        "the user owns. Requires 'read' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+            },
+            "required": ["api_key"],
+        },
+        permission="read",
+        handler=_handle_list_workspaces,
+        annotations=_READ_ONLY,
+    ),
+    "create_workspace": ToolDef(
+        description="Create a new workspace owned by the signed-in user. Requires "
+        "OAuth sign-in (a user-scoped identity) and 'write' permission (kb:write "
+        "scope); workspace-scoped API keys and plain API keys are refused. Plan "
+        "limits are enforced by the host app and reported in the error. Returns "
+        "workspace_id, name, description, role.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "name": {"type": "string", "description": "Workspace name"},
+                "description": {
+                    "type": "string",
+                    "description": "Optional: what the workspace is for",
+                },
+            },
+            "required": ["api_key", "name"],
+        },
+        permission="write",
+        handler=_handle_create_workspace,
+        annotations=_WRITE_ADDITIVE,
+    ),
+    "remember": ToolDef(
+        description="Save a short fact, decision or note to long-term memory in your "
+        "workspace. Call it when the user asks you to remember something, or when you "
+        "learn something worth recalling in a later session; use upload_document for "
+        "whole files instead. Pass conversation_id to add the memory to that "
+        "conversation; omit it for a standalone memory. Memories are searchable with "
+        "search_documents after a short processing delay. Safe to retry: the same "
+        "text is stored once. Requires 'write' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The memory to save, as a self-contained statement",
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional: id of the conversation to add this memory "
+                    "to (same id as POST /v1/conversations/{id}/turns). Omit for a "
+                    "standalone memory.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": _TAGS_DESCRIPTION.format(what="Saving the same text"),
+                },
+                "workspace_id": {
+                    "type": "string",
+                    "description": "Optional: target workspace. Required if your key "
+                    "can write to more than one workspace.",
+                },
+            },
+            "required": ["api_key", "text"],
+        },
+        permission="write",
+        handler=_handle_remember,
+        annotations=_WRITE_IDEMPOTENT,
+    ),
+    "append_conversation_turns": ToolDef(
+        description="Save turns of a conversation, with who said what, so it can be "
+        "searched in later sessions. Use remember instead for a single fact or note. "
+        "Reuse the same conversation_id for the whole conversation. Safe to retry: a "
+        "turn_id that was already saved is ignored, except for its tags, so give every "
+        "turn its own stable turn_id. Turns are searchable with search_documents after a short processing "
+        "delay. Requires 'write' permission.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "api_key": {"type": "string", "description": "Your Inherent API key"},
+                "conversation_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Your id for this conversation (same id as "
+                    "POST /v1/conversations/{id}/turns)",
+                },
+                "turns": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "The turns to add, oldest first",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "turn_id": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Unique within the conversation",
+                            },
+                            "role": {"type": "string", "enum": ["user", "assistant"]},
+                            "text": {"type": "string", "minLength": 1},
+                            "ts": {
+                                "type": "string",
+                                "description": "When the turn was produced (ISO 8601)",
+                            },
+                            "client": {
+                                "type": "string",
+                                "description": "Optional: name of the application",
+                            },
+                            "tags": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": _TAGS_DESCRIPTION.format(
+                                    what="Sending the same turn_id"
+                                ),
+                            },
+                        },
+                        "required": ["turn_id", "role", "text", "ts"],
+                    },
+                },
+                "workspace_id": {
+                    "type": "string",
+                    "description": "Optional: target workspace. Required if your key "
+                    "can write to more than one workspace.",
+                },
+            },
+            "required": ["api_key", "conversation_id", "turns"],
+        },
+        permission="write",
+        handler=_handle_append_conversation_turns,
+        annotations=_WRITE_IDEMPOTENT,
     ),
 }
 

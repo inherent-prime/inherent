@@ -78,6 +78,7 @@ async def test_db_create_pending_returns_true_on_insert():
         yield session
 
     db.get_session = _gs
+    db._workspace_is_purged = lambda *_: False
 
     created = await db.create_pending_document(
         document_id="doc-1",
@@ -138,6 +139,7 @@ class TestCreatePendingDocumentClaimsFencingToken:
             yield session
 
         db.get_session = _gs
+        db._workspace_is_purged = lambda *_: False
         return db, executed
 
     @pytest.mark.asyncio
@@ -223,7 +225,7 @@ class TestClaimOrderingIsMonotonic:
     async def test_earlier_starting_runs_late_claim_does_not_overwrite_later_run(
         self, db_service: DatabaseService
     ):
-        document_id = "doc_claim_order_1"
+        document_id = "test_doc_claim_order_1"
         t_a = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
         t_b = t_a + timedelta(milliseconds=50)  # B started AFTER A
 
@@ -271,7 +273,7 @@ class TestClaimOrderingIsMonotonic:
         the ordering fix, not just the row-ownership column."""
         from src.models.document import DocumentChunk, DocumentUploadMessage
 
-        document_id = "doc_claim_order_2"
+        document_id = "test_doc_claim_order_2"
         t_a = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
         t_b = t_a + timedelta(milliseconds=50)
 
@@ -326,3 +328,18 @@ class TestClaimOrderingIsMonotonic:
             "step by A's stale, late-arriving claim -- the exact inversion "
             "the follow-up review flagged"
         )
+
+
+@pytest.mark.asyncio
+async def test_activity_forwards_uploaded_by_next_to_the_owner_user_id():
+    """prime#331: user_id is the workspace owner's tenant; the actual uploader
+    travels separately so member uploads stay attributable."""
+    db = MagicMock()
+    db.create_pending_document = AsyncMock(return_value=True)
+    input_ = _input()
+    input_.uploaded_by = "member-1"
+    with patch("src.temporal.shared_services.get_db_service", return_value=db):
+        await create_pending_document(input_)
+    kwargs = db.create_pending_document.await_args.kwargs
+    assert kwargs["user_id"] == "u"
+    assert kwargs["uploaded_by"] == "member-1"

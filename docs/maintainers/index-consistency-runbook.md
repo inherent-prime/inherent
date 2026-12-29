@@ -52,9 +52,12 @@ uv --project services/inh-public-api-svc run python \
 ```
 
 Run from the repository root. The script is read-only against both stores.
+It flags every processed document with fewer vectors than chunks: none at all,
+or only some (left by deletes before #223). A document that is being written
+during the scan can show up once; run the scan again before you reindex it.
 For each flagged document it prints `document_id`, `name`, `chunk_count`,
-`ingested_at`, and `content_hash` — enough to answer directly, from the
-output, how many documents share a given backfill's timestamp with a null
+`vector_count`, `ingested_at`, and `content_hash` — enough to answer directly,
+from the output, how many documents share a given backfill's timestamp with a null
 `content_hash` (printed as its own "Backfill-signature summary" section).
 Exit code is `1` when anything is flagged (safe to wire into a monitoring
 job), `0` when the workspace(s) are clean.
@@ -93,10 +96,25 @@ which reuses `WeaviateService.store_chunks_with_tenant` — the same
 primitive the normal pipeline's `store_in_weaviate` activity calls — so a
 document reindexed this way lands in Weaviate identically to one the
 pipeline just processed. It clears any partial/stale vectors for the
-document first (idempotent — safe to re-run).
+document first (idempotent — safe to re-run). When they cannot be cleared, it
+writes nothing and reports the document as `SKIPPED`; run it again.
+
+It also skips the document, with nothing removed, when the collection records
+no embedding model or another one (see the
+[adoption runbook](embedding-identity-adoption-runbook.md)), or when the
+embedding service does not answer.
 
 Re-run step 1 afterward to confirm the document no longer appears in the
 report.
+
+### Running from the host
+
+The scripts read `.env` in the repository root. Its addresses name Compose
+services, which only containers can resolve, so the scripts switch them to the
+ports Compose publishes on `localhost` and print each switch. Exported
+variables win over `.env`. For a deployment other than the local Compose stack,
+export `DATABASE_URL`, `WEAVIATE_URL`, `WEAVIATE_API_KEY`,
+`EMBEDDING_SERVICE_URL` and, unless it is `50051`, `WEAVIATE_GRPC_PORT`.
 
 ## 3. Prevent recurrence
 

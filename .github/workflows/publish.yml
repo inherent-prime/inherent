@@ -1,4 +1,4 @@
-name: Publish images
+name: Publish images and Python packages
 
 # Build and push the two custom Inherent service images to GitHub Container
 # Registry (ghcr.io/<owner>/<service>). The eight upstream OSS images in the
@@ -6,14 +6,22 @@ name: Publish images
 # are NOT republished — they are pulled from their own public registries.
 #
 # Flow:
-#   1. A release candidate is cut by pushing a version tag, e.g.
-#        git tag v0.4.0-rc1 && git push origin v0.4.0-rc1   (candidate)
-#        git tag v0.4.0     && git push origin v0.4.0        (final)
-#   2. The `build` job validates BOTH images build (multi-arch, no push).
+#   1. release.yml creates the version tag (v0.4.0-rc1, then v0.4.0) and starts
+#      this workflow on it. Pushing the tag by hand does the same.
+#   2. The `build` job validates every image builds (multi-arch, no push),
+#      including the ingestion-svc `-asr` variant (#430).
 #   3. The `publish` job is gated on the `release-publish` Environment, which
 #      must be configured in repo Settings → Environments with "Required
 #      reviewers". GitHub pauses the job until a human approves — nothing is
 #      pushed to GHCR without that approval.
+#   4. `verify-published` pulls the images just pushed, boots
+#      docker-compose.release.yml with them and runs the smoke suite (#375).
+#   5. On a final tag, `github-release` publishes the maintainer's draft
+#      release, only after 4 passed; `release-consistency` then checks the
+#      result. Skip conditions live on jobs, never on single steps: a skipped
+#      job shows as skipped, a job with skipped steps shows as green.
+#   6. On a candidate tag, `next-step` hands over to release.yml instead, which
+#      tags the final release.
 
 on:
   push:
@@ -26,20 +34,206 @@ permissions:
   packages: write
 
 jobs:
-  # Stage 1 — build both images (multi-arch) WITHOUT pushing, so reviewers are
-  # only asked to approve a release that actually builds. The gha cache is
-  # populated here and reused by the publish stage for a fast second build.
-  build:
-    name: build ${{ matrix.image }}
+  # A release whose packages carry another version makes /health/ready and
+  # whoami lie about the running engine (0.9.0 images reported 0.6.0, #410).
+  # Everything below needs this job, so a mismatched tag builds nothing.
+  check-versions:
+    name: check package versions match the tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # A branch dispatch has no tag to compare; the service, lockfile and
+      # changelog versions must still agree.
+      - name: Compare versions
+        run: |
+          args=()
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            args=(--tag "$GITHUB_REF_NAME")
+          fi
+          python3 scripts/check_release.py versions "${args[@]}"
+
+  # A final tag always matches the CLI version (check-versions above). A -rcN
+  # tag usually sits on the commit that already carries the final version, so
+  # the CLI wheel must not go out as that final version yet: this job decides,
+  # once, and build-cli/publish-cli skip the inherent leg when it doesn't match.
+  check-cli-version:
+    name: check inherent version matches tag
+    runs-on: ubuntu-latest
+    outputs:
+      matches: ${{ steps.check.outputs.matches }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compare inh-cli pyproject version to the tag
+        id: check
+        working-directory: services/inh-cli
+        # Compare with hyphens/underscores stripped: the release convention
+        # tags prereleases as vX.Y.Z-rcN (see releasing.md), but PEP 440
+        # canonicalizes a pyproject.toml prerelease version to X.Y.ZrcN (no
+        # separator) -- a literal string match would reject a valid RC tag.
+        run: |
+          version=$(grep -m1 '^version = ' pyproject.toml | cut -d '"' -f 2)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "${version//[-_]/}" = "${tag//[-_]/}" ]; then
+            echo "matches=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "matches=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Tag $GITHUB_REF_NAME does not match inh-cli's pyproject version ($version) — the inherent CLI wheel will not be built or published this run."
+          fi
+
+  # The CLI imports shared file-type contracts at runtime. Build both wheels so
+  # a pip-installed CLI never depends on a checkout-only path source.
+  build-cli:
+    name: build ${{ matrix.package }} wheel
+    needs: [check-versions, check-cli-version]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
+          - package: inh-contracts
+            directory: services/inh-contracts
+          - package: inherent
+            directory: services/inh-cli
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Build and validate wheel
+        if: matrix.package != 'inherent' || needs.check-cli-version.outputs.matches == 'true'
+        working-directory: ${{ matrix.directory }}
+        # inherent's force-include pulls docker-compose.release.yml from
+        # outside the package root, which an sdist round-trip can't see, so
+        # only the CLI is built wheel-only; inh-contracts gets its normal
+        # sdist + wheel pair.
+        run: |
+          if [ "${{ matrix.package }}" = "inherent" ]; then
+            uv build --wheel
+          else
+            uv build
+          fi
+          uvx twine check dist/*
+
+      - name: Upload wheel
+        if: matrix.package != 'inherent' || needs.check-cli-version.outputs.matches == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.package }}-dist
+          path: ${{ matrix.directory }}/dist/*
+
+  # A release artifact is only useful if its installed console script and its
+  # bundled Compose file work with no checkout on sys.path. This gates
+  # publish-cli below so a packaging regression can't reach PyPI.
+  wheel-install-check:
+    name: verify inherent wheel install
+    needs: [check-cli-version, build-cli]
+    if: needs.check-cli-version.outputs.matches == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-dist'
+          merge-multiple: true
+          path: dist
+
+      - name: Install from wheels in a clean venv
+        run: |
+          python -m venv .wheel-venv
+          # Install the downloaded wheel files directly, not "inherent" by
+          # name -- `--find-links` still lets pip resolve the requirement
+          # from PyPI, which would validate the wrong artifact.
+          .wheel-venv/bin/pip install dist/*.whl
+          .wheel-venv/bin/inherent --version
+          .wheel-venv/bin/python -c "import importlib.resources; assert importlib.resources.files('inh_cli').joinpath('data/docker-compose.release.yml').is_file()"
+
+  # OIDC means PyPI verifies this repository and approved workflow identity;
+  # no long-lived upload credential is stored in repository secrets.
+  #
+  # The environment MUST be per-package (#386): PyPI's Trusted Publisher match
+  # key is (owner, repository, workflow, environment) -- it does not see
+  # matrix.package. A single shared "pypi-publish" environment makes both
+  # packages present an identical OIDC `sub` claim, so PyPI can only ever hold
+  # a pending registration for whichever project claimed that tuple first;
+  # registering the second package's Trusted Publisher is refused outright
+  # ("already been registered for a different project name").
+  publish-cli:
+    name: publish ${{ matrix.package }} to PyPI
+    needs: [check-cli-version, build-cli, wheel-install-check]
+    # wheel-install-check only runs (and must pass) when this tag also carries
+    # a CLI release; on an image-only tag it's skipped, and inh-contracts
+    # still needs to publish on its own.
+    if: |
+      always() &&
+      needs.build-cli.result == 'success' &&
+      (needs.check-cli-version.outputs.matches != 'true' || needs.wheel-install-check.result == 'success')
+    runs-on: ubuntu-latest
+    environment: pypi-publish-${{ matrix.package }}
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [inh-contracts, inherent]
+    steps:
+      - name: Download wheel
+        if: matrix.package != 'inherent' || needs.check-cli-version.outputs.matches == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.package }}-dist
+          path: dist
+
+      - name: Publish wheel
+        if: matrix.package != 'inherent' || needs.check-cli-version.outputs.matches == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          # Only a tag push with an unhyphenated version (a final release) goes
+          # to production PyPI. workflow_dispatch can run against an arbitrary
+          # branch, where ref_name has no tag-version guarantee at all -- route
+          # anything that isn't a `v*` tag push to TestPyPI.
+          repository-url: ${{ (github.ref_type == 'tag' && !contains(github.ref_name, '-')) && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          skip-existing: true
+
+  # Stage 1 — build every image (multi-arch) WITHOUT pushing, so reviewers are
+  # only asked to approve a release that actually builds. The gha cache is
+  # populated here and reused by the publish stage for a fast second build.
+  build:
+    name: build ${{ matrix.image }}${{ matrix.suffix }}
+    needs: check-versions
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # `suffix` and `build-args` are empty except on the ASR row (#430):
+        # the same ingestion Dockerfile with WITH_ASR=1 (adds faster-whisper),
+        # published as ingestion-svc:<tag>-asr. Release installs select it
+        # with INHERENT_ASR=1 / `inherent up --asr`; the default image stays
+        # OCR-only and small.
+        include:
           - image: ingestion-svc
+            suffix: ""
             dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: ""
+          - image: ingestion-svc
+            suffix: "-asr"
+            dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: WITH_ASR=1
           - image: public-api-svc
+            suffix: ""
             dockerfile: services/inh-public-api-svc/Dockerfile
+            build-args: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -59,25 +253,42 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: ${{ matrix.build-args }}
+          # One gha cache scope per matrix row: rows sharing the default
+          # scope overwrite each other's cache index, so the publish stage
+          # below would rebuild from cold.
+          cache-from: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}${{ matrix.suffix }}
 
   # Stage 2 — push to GHCR. Gated on the `release-publish` Environment: with
   # required reviewers configured, this job waits for human approval before it
   # runs, so the push cannot happen unattended.
   publish:
-    name: publish ${{ matrix.image }}
+    name: publish ${{ matrix.image }}${{ matrix.suffix }}
     needs: build
     runs-on: ubuntu-latest
     environment: release-publish
     strategy:
       fail-fast: false
       matrix:
+        # `suffix` and `build-args` are empty except on the ASR row (#430):
+        # the same ingestion Dockerfile with WITH_ASR=1 (adds faster-whisper),
+        # published as ingestion-svc:<tag>-asr. Release installs select it
+        # with INHERENT_ASR=1 / `inherent up --asr`; the default image stays
+        # OCR-only and small.
         include:
           - image: ingestion-svc
+            suffix: ""
             dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: ""
+          - image: ingestion-svc
+            suffix: "-asr"
+            dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: WITH_ASR=1
           - image: public-api-svc
+            suffix: ""
             dockerfile: services/inh-public-api-svc/Dockerfile
+            build-args: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -112,17 +323,20 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=ref,event=branch
+            type=ref,event=branch,prefix=branch-
             type=sha,prefix=sha-
+          # suffix= tags every variant consistently (0.9.0-asr, 0.9-asr,
+          # sha-<sha>-asr); empty for the default images.
           flavor: |
             latest=false
+            suffix=${{ matrix.suffix }}
 
       - name: Promote :latest on final releases only
         id: latest
         run: |
           ref="${GITHUB_REF_NAME}"
-          if [[ "$ref" == v* && "$ref" != *-* ]]; then
-            echo "tags=ghcr.io/${{ steps.ns.outputs.owner }}/${{ matrix.image }}:latest" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tags=ghcr.io/${{ steps.ns.outputs.owner }}/${{ matrix.image }}:latest${{ matrix.suffix }}" >> "$GITHUB_OUTPUT"
           else
             echo "tags=" >> "$GITHUB_OUTPUT"
           fi
@@ -145,5 +359,145 @@ jobs:
           # shows "No description provided" even though metadata-action
           # generated the values (#112).
           annotations: ${{ steps.meta.outputs.annotations }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: ${{ matrix.build-args }}
+          cache-from: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}${{ matrix.suffix }}
+
+  # Stage 3 -- test what consumers pull. CI everywhere else builds from source
+  # with docker-compose.yml; this is the only place the pushed images and
+  # docker-compose.release.yml run together (#375).
+  verify-published:
+    name: verify published images
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      COMPOSE_FILE: docker-compose.release.yml
+      # Throwaway values for a stack that lives and dies on this runner. The
+      # PostgreSQL password is the one the ingestion smoke test connects with.
+      POSTGRES_PASSWORD: postgres
+      WEAVIATE_API_KEY: verify-published-weaviate
+      INGESTION_API_KEY: verify-published-ingestion
+      INHERENT_API_KEY: ink_verify_published_stack
+      # CPU embedding on a runner is slow; same budget as e2e-smoke.yml.
+      INTEGRATION_TIMEOUT: "600"
+      # A smoke test that skips proves nothing about the images.
+      SUITE_MAX_SKIP_PCT: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      # The tags metadata-action pushed above: X.Y.Z[-rcN] for a tag,
+      # sha-<7 characters> for a branch dispatch.
+      - name: Select the pushed image tag
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="sha-${GITHUB_SHA::7}"
+          fi
+          echo "INHERENT_VERSION=$version" >> "$GITHUB_ENV"
+          echo "INHERENT_REGISTRY=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      # No registry login, on purpose: consumers pull anonymously. The revision
+      # label proves the tag points at this build, not at an older push.
+      - name: Pull the published images
+        run: |
+          docker compose pull --quiet
+          for image in ingestion-svc public-api-svc; do
+            ref="$INHERENT_REGISTRY/$image:$INHERENT_VERSION"
+            revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$ref")
+            if [ "$revision" != "$GITHUB_SHA" ]; then
+              echo "::error::$ref was built from '$revision', expected $GITHUB_SHA"
+              exit 1
+            fi
+          done
+
+      - name: Boot the release stack
+        run: docker compose up -d --wait
+
+      - name: Services report the released version
+        run: python3 scripts/check_release.py running
+
+      # Same principals the smoke tests use on the source stack.
+      - name: Bootstrap test workspaces and API keys
+        run: make bootstrap
+
+      - name: Public API smoke tests
+        run: >-
+          bash scripts/dev/run-suite.sh services/inh-public-api-svc published-public-api 10
+          uv run --frozen --extra dev --group dev pytest -m "smoke and compose" -v --no-cov -rs
+
+      - name: Ingestion smoke tests
+        run: >-
+          bash scripts/dev/run-suite.sh services/inh-ingestion-svc published-ingestion 1
+          uv run --frozen --extra dev --group dev pytest -m "smoke and compose" -v --no-cov -rs
+
+      - name: Dump Compose logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          echo "### ingestion (full)"; docker compose logs --no-color inh-ingestion-svc || true
+          echo "### other services (tail)"; docker compose logs --no-color --tail=200 || true
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  # Stage 4 -- the maintainer writes the notes as a DRAFT release
+  # (docs/maintainers/releasing.md); this job is what makes it public. No
+  # draft, or a draft that misses a migration, fails here: fix the draft and
+  # re-run this job. Candidates (-rcN) get no GitHub Release from here.
+  github-release:
+    name: publish the GitHub Release
+    needs: verify-published
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # read the draft and publish it
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags, for the list of new migrations
+
+      - name: Check the draft before publishing it
+        run: python3 scripts/check_release.py published --tag "$GITHUB_REF_NAME" --allow-draft
+
+      - name: Publish the draft
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  # A candidate whose images passed moves on by itself: release.yml checks this
+  # run again and tags the final release, which then stops at `release-publish`.
+  next-step:
+    name: hand the candidate to release.yml
+    needs: verify-published
+    if: github.ref_type == 'tag' && contains(github.ref_name, '-rc')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # start release.yml
+    steps:
+      - name: Start the final step
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main
+          -f step=final -f candidate="$GITHUB_REF_NAME"
+
+  # Called directly because a release published with the workflow token does not
+  # trigger other workflows, so release-consistency.yml would never see it.
+  release-consistency:
+    name: release consistency
+    needs: github-release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-consistency.yml
+    with:
+      tag: ${{ github.ref_name }}

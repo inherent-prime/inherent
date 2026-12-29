@@ -27,6 +27,15 @@ See also: [docs/testing.md](../testing.md) (profiles + markers) and
 | 7 | inh-ingestion  | Failure injection           | `uv run pytest -m failure_injection`                         | Graceful degradation under dependency failure. |
 | 8 | inh-contracts  | Contract/schema             | `uv run pytest`                                               | Shared event + naming contracts remain stable. |
 
+`make release-check` first recreates a throwaway, fully migrated database
+(`inherent_test`, `scripts/dev/prepare-test-db.sh`) and stops without
+PostgreSQL; before #375 it passed with hundreds of tests skipped. It never uses
+the `make dev` data. Every suite runs through `scripts/dev/run-suite.sh`, which
+reads pytest's JUnit report and fails when fewer tests executed than the suite's
+floor in the `Makefile`, or when more than 5% skipped. The remaining skips are
+the optional OCR and ASR extras, which have their own CI lanes. Root `tests/`
+may skip 30%: those are parametrized cases that do not apply to a workflow job.
+
 > `make check` (#1) already runs each service's default `pytest`
 > (`-m 'not compose'`, with coverage), so #2 and #5 are covered by it; they are
 > listed explicitly because they are also the things release notes speak to.
@@ -66,8 +75,8 @@ Locally you can reproduce it with `make dev` (stack up) followed by
 three targets now fail fast with a non-zero exit and an actionable message
 if the stack isn't up (`scripts/dev/require-stack.sh`, wired as a Makefile
 prerequisite), and separately fail if the suite executed zero tests even
-though the stack looked healthy (`scripts/dev/run-compose-suite.sh`, which
-checks pytest's own JUnit report rather than trusting `$?` — an all-skipped
+though the stack looked healthy (`scripts/dev/run-compose-suite.sh`, a wrapper
+around `run-suite.sh` that checks pytest's own JUnit report rather than trusting `$?` — an all-skipped
 pytest run exits 0). Before this fix, `make test-integration` printed "N
 skipped" and exited 0 with no stack up at all — indistinguishable from a
 real pass to anyone who only checks the exit code, exactly the failure mode
@@ -92,6 +101,17 @@ The same Compose runs also upload `search-benchmark-report.json` /
 `ingestion-benchmark-report.json` (REQ-EVL-3) — visibility only, not a gate;
 see [docs/testing.md § Benchmark JSON report artifacts](../testing.md#benchmark-json-report-artifacts-req-evl-3).
 
+### Published artifact (runs in `publish.yml`, after the push)
+
+The suites above test source. These jobs test what consumers get, and the
+GitHub Release is published only after the first one passes:
+
+| Job                   | Checks |
+| --------------------- | ------ |
+| `verify-published`    | The pushed images, pulled anonymously, boot with `docker-compose.release.yml`, report the released version, and pass `-m "smoke and compose"` for both services with zero skips |
+| `github-release`      | The draft Release exists and its Upgrade section lists every migration new since the last published release; then publishes it |
+| `release-consistency` | Tag, `CHANGELOG.md` section, published Release and both images exist and agree, and the images were built from the tagged commit; also daily and on manually published Releases |
+
 ## README claim → covering tests
 
 | README / product claim                                              | Covering suite(s) |
@@ -112,4 +132,5 @@ see [docs/testing.md § Benchmark JSON report artifacts](../testing.md#benchmark
 1. `make release-check` — all offline acceptance suites green.
 2. Confirm the latest `integration.yml` run (Compose e2e gate) is green.
 3. Confirm coverage floors held in the latest CI run.
-4. Follow the [release checklist](releasing.md).
+4. Follow the [release checklist](releasing.md). After the tag, `publish.yml`
+   verifies the published images before the GitHub Release goes public.

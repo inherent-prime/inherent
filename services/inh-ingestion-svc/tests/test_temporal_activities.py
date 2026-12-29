@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 from temporalio.exceptions import ApplicationError
 
+from src.services.database import WorkspacePurgedError
 from src.temporal.models import (
     ExtractTextInput,
     ExtractTextOutput,
@@ -347,6 +348,24 @@ class TestExtractTextActivity:
         with pytest.raises(ApplicationError, match="No extractor registered") as exc_info:
             _resolve_extractor("application/vnd.ms-powerpoint")
         assert exc_info.value.non_retryable
+
+    def test_legacy_xls_and_ppt_still_unregistered_after_192(self):
+        """#192 added a bespoke "convert to xlsx/pptx" sentence to the
+        REST/MCP rejection messages (inh-contracts' file_types.py,
+        `legacy_format_hint_for_mime`) but deliberately did NOT touch this
+        extraction-dispatch path or its message -- #117 removed per-type
+        branching from dispatch and #192 keeps that: the two tests above
+        (unchanged) already pin that `_resolve_extractor` still hard-fails
+        identically for both legacy MIME types. This test only pins that the
+        two facts hold together: still unregistered here, AND the hint table
+        (consulted by REST/MCP, never by this module) agrees on both types
+        so the two never drift on which formats are "legacy with a
+        replacement"."""
+        from inh_contracts.file_types import get_spec_for_mime, legacy_format_hint_for_mime
+
+        for legacy_mime in ("application/vnd.ms-excel", "application/vnd.ms-powerpoint"):
+            assert get_spec_for_mime(legacy_mime) is None
+            assert legacy_format_hint_for_mime(legacy_mime) is not None
 
     @patch("src.temporal.shared_services.get_staging_service")
     @patch("src.temporal.shared_services.get_storage_service")
@@ -732,6 +751,25 @@ class TestExtractSubtitleText:
         assert "Line one Line two" in result
 
 
+class TestAudioAsrStub:
+    """#128: without the optional asr extra, extraction returns the
+    placeholder (default CI/dev venv does not install faster-whisper)."""
+
+    def test_extract_audio_returns_placeholder_when_extra_absent(self):
+        from src.temporal.activities.extract import _extract_audio_text
+
+        text = _extract_audio_text(b"RIFF....WAVE fake", "meeting.mp3")
+        assert text == "[audio: meeting.mp3, transcription unavailable]"
+
+    def test_audio_asr_key_is_wired_in_extractors(self):
+        from src.temporal.activities.extract import EXTRACTORS
+
+        assert "audio_asr" in EXTRACTORS
+        assert EXTRACTORS["audio_asr"](b"x", "a.wav") == (
+            "[audio: a.wav, transcription unavailable]"
+        )
+
+
 # =========================================================================
 # set_document_status activity tests
 # =========================================================================
@@ -962,6 +1000,105 @@ class TestSetDocumentStatusActivity:
 
 
 # =========================================================================
+# _risk_metadata conversation turn attribution (#306)
+# =========================================================================
+
+
+class TestRiskMetadataTurnAttribution:
+    """`_risk_metadata` additively stamps conversation-turn fields (#306)
+    onto chunk metadata when the staged chunk dict carries `turn_id` -- and
+    must be a total no-op for ordinary document chunks that don't."""
+
+    def test_conversation_chunk_gets_all_five_turn_fields(self):
+        """A chunk_dict with turn_id present must have all five turn fields
+        stamped onto the returned metadata, with the right values."""
+        from src.temporal.activities.store import _risk_metadata
+
+        chunk_dict = {
+            "content": "hello",
+            "turn_id": "turn_abc123",
+            "turn_index": 2,
+            "role": "user",
+            "turn_ts": "2026-01-01T00:00:00Z",
+            "client": "web",
+        }
+
+        metadata = _risk_metadata(chunk_dict)
+
+        assert metadata == {
+            "turn_index": 2,
+            "turn_id": "turn_abc123",
+            "role": "user",
+            "turn_ts": "2026-01-01T00:00:00Z",
+            "client": "web",
+        }
+
+    def test_ordinary_document_chunk_has_no_turn_fields(self):
+        """An ordinary document chunk (no turn_id key at all) must not have
+        any of the five turn fields added -- the block is a no-op, per the
+        docstring's claim for every non-conversation document. With no risk
+        signal or chunking strategy either, metadata is None."""
+        from src.temporal.activities.store import _risk_metadata
+
+        chunk_dict = {
+            "content": "plain document text",
+            "chunk_index": 0,
+        }
+
+        metadata = _risk_metadata(chunk_dict)
+
+        assert metadata is None
+
+    def test_turn_id_explicitly_none_is_not_a_conversation_chunk(self):
+        """The guard is `is not None`, not truthiness -- a chunk_dict that
+        explicitly carries turn_id=None (as opposed to omitting the key
+        entirely) must still be treated as "not a conversation chunk"."""
+        from src.temporal.activities.store import _risk_metadata
+
+        chunk_dict = {
+            "content": "plain document text",
+            "turn_id": None,
+            "turn_index": 5,
+            "role": "user",
+        }
+
+        metadata = _risk_metadata(chunk_dict)
+
+        assert metadata is None
+
+    def test_turn_fields_coexist_with_risk_and_strategy_signals(self):
+        """The three additive blocks (#44 risk, #129 strategy, #306 turn
+        attribution) must all land in the same metadata dict without
+        clobbering each other."""
+        from src.temporal.activities.store import _risk_metadata
+
+        chunk_dict = {
+            "content": "hello",
+            "content_risk": "prompt_injection",
+            "content_risk_reasons": ["suspicious phrase"],
+            "chunking_strategy": "sentences",
+            "turn_id": "turn_1",
+            "turn_index": 0,
+            "role": "assistant",
+            "turn_ts": "2026-01-01T00:00:00Z",
+            "client": "api",
+        }
+
+        metadata = _risk_metadata(chunk_dict)
+
+        assert metadata == {
+            "content_risk": "prompt_injection",
+            "content_risk_reasons": ["suspicious phrase"],
+            "chunking_strategy": "sentences",
+            "turn_index": 0,
+            "turn_id": "turn_1",
+            "role": "assistant",
+            "turn_ts": "2026-01-01T00:00:00Z",
+            "client": "api",
+        }
+
+
+# =========================================================================
 # store_in_weaviate idempotent reindex tests (Fix #11)
 # =========================================================================
 
@@ -990,7 +1127,7 @@ class TestStoreInWeaviateReindex:
     @patch("src.temporal.shared_services.get_staging_service")
     @pytest.mark.asyncio
     async def test_deletes_before_storing(self, mock_get_staging, mock_get_weaviate, mock_get_db):
-        """delete_document_chunks_graceful must be called before store_chunks_with_tenant."""
+        """delete_document_chunks_with_tenant must be called before store_chunks_with_tenant."""
         from src.temporal.activities.store import store_in_weaviate
 
         mock_staging = MagicMock()
@@ -1009,9 +1146,10 @@ class TestStoreInWeaviateReindex:
         manager = MagicMock()
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
-        weaviate.delete_document_chunks_graceful = AsyncMock(return_value=(True, 3))
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=3)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
-        manager.attach_mock(weaviate.delete_document_chunks_graceful, "delete")
+        manager.attach_mock(weaviate.delete_document_chunks_with_tenant, "delete")
         manager.attach_mock(weaviate.store_chunks_with_tenant, "store")
         mock_get_weaviate.return_value = weaviate
 
@@ -1020,12 +1158,13 @@ class TestStoreInWeaviateReindex:
         # (#110) fencing pre-check must pass so the test's actual concern
         # (delete-before-store ordering) is reached at all.
         mock_db.is_active_run = AsyncMock(return_value=True)
+        mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
         mock_get_db.return_value = mock_db
 
         result = await store_in_weaviate(self._store_input())
 
         assert result.success is True
-        weaviate.delete_document_chunks_graceful.assert_awaited_once_with(
+        weaviate.delete_document_chunks_with_tenant.assert_awaited_once_with(
             workspace_id="ws_1",
             document_id="doc_1",
             user_id="user_1",
@@ -1042,10 +1181,11 @@ class TestStoreInWeaviateReindex:
     @patch("src.temporal.shared_services.get_weaviate_service")
     @patch("src.temporal.shared_services.get_staging_service")
     @pytest.mark.asyncio
-    async def test_store_proceeds_when_delete_unavailable(
+    async def test_source_url_is_threaded_to_weaviate(
         self, mock_get_staging, mock_get_weaviate, mock_get_db
     ):
-        """A graceful-delete failure (returns False) must not block the write."""
+        """StoreDocumentInput.source_url (inherent#391) reaches
+        store_chunks_with_tenant unchanged, alongside source_uri."""
         from src.temporal.activities.store import store_in_weaviate
 
         mock_staging = MagicMock()
@@ -1062,21 +1202,167 @@ class TestStoreInWeaviateReindex:
 
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
-        weaviate.delete_document_chunks_graceful = AsyncMock(return_value=(False, 0))
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
+        weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
+        mock_get_weaviate.return_value = weaviate
+
+        mock_db = MagicMock()
+        mock_db.record_ingestion_event = AsyncMock(return_value=None)
+        mock_db.is_active_run = AsyncMock(return_value=True)
+        mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
+        mock_get_db.return_value = mock_db
+
+        store_input = self._store_input()
+        store_input.source_url = "https://drive.google.com/file/d/abc123/view"
+
+        result = await store_in_weaviate(store_input)
+
+        assert result.success is True
+        _, kwargs = weaviate.store_chunks_with_tenant.await_args
+        assert kwargs["source_url"] == "https://drive.google.com/file/d/abc123/view"
+        assert kwargs["source_uri"] == "storage/f.txt"
+
+    @patch("src.temporal.shared_services.get_db_service")
+    @patch("src.temporal.shared_services.get_weaviate_service")
+    @patch("src.temporal.shared_services.get_staging_service")
+    @pytest.mark.asyncio
+    async def test_failed_delete_fails_the_store(
+        self, mock_get_staging, mock_get_weaviate, mock_get_db
+    ):
+        """#223: writing after a failed delete would leave old chunks searchable.
+
+        Raising lets Temporal retry the whole step."""
+        from src.temporal.activities.store import store_in_weaviate
+
+        mock_staging = MagicMock()
+        mock_staging.read_chunks.return_value = [
+            {
+                "document_id": "doc_1",
+                "content": "chunk text",
+                "chunk_index": 0,
+                "start_char": 0,
+                "end_char": 10,
+            }
+        ]
+        mock_get_staging.return_value = mock_staging
+
+        weaviate = MagicMock()
+        weaviate.is_connected.return_value = True
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(
+            side_effect=RuntimeError("batch failed")
+        )
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 
         mock_db = MagicMock()
         mock_db.record_ingestion_event = AsyncMock(return_value=None)
         # (#110) fencing pre-check must pass so the test's actual concern
-        # (delete-unavailable still proceeds to store) is reached at all.
+        # (a failed delete stops the store) is reached at all.
         mock_db.is_active_run = AsyncMock(return_value=True)
+        mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
         mock_get_db.return_value = mock_db
 
-        result = await store_in_weaviate(self._store_input())
+        with pytest.raises(RuntimeError, match="batch failed"):
+            await store_in_weaviate(self._store_input())
+
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
+
+    @patch("src.temporal.shared_services.get_db_service")
+    @patch("src.temporal.shared_services.get_weaviate_service")
+    @patch("src.temporal.shared_services.get_staging_service")
+    @pytest.mark.asyncio
+    async def test_append_true_skips_delete_but_still_stores(
+        self, mock_get_staging, mock_get_weaviate, mock_get_db
+    ):
+        """(#306) append=True must SKIP delete_document_chunks_with_tenant
+        entirely -- a previous flush's objects must survive this one --
+        while still calling store_chunks_with_tenant for the new chunks."""
+        from src.temporal.activities.store import store_in_weaviate
+
+        mock_staging = MagicMock()
+        mock_staging.read_chunks.return_value = [
+            {
+                "document_id": "doc_1",
+                "content": "chunk text",
+                "chunk_index": 3,
+                "start_char": 0,
+                "end_char": 10,
+            }
+        ]
+        mock_get_staging.return_value = mock_staging
+
+        weaviate = MagicMock()
+        weaviate.is_connected.return_value = True
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
+        weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
+        mock_get_weaviate.return_value = weaviate
+
+        mock_db = MagicMock()
+        mock_db.record_ingestion_event = AsyncMock(return_value=None)
+        mock_db.is_active_run = AsyncMock(return_value=True)
+        mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
+        mock_get_db.return_value = mock_db
+
+        store_input = self._store_input()
+        store_input.append = True
+
+        result = await store_in_weaviate(store_input)
 
         assert result.success is True
-        weaviate.delete_document_chunks_graceful.assert_awaited_once()
+        weaviate.delete_document_chunks_with_tenant.assert_not_awaited()
+        weaviate.store_chunks_with_tenant.assert_awaited_once()
+
+    @patch("src.temporal.shared_services.get_db_service")
+    @patch("src.temporal.shared_services.get_weaviate_service")
+    @patch("src.temporal.shared_services.get_staging_service")
+    @pytest.mark.asyncio
+    async def test_append_false_still_deletes_before_storing(
+        self, mock_get_staging, mock_get_weaviate, mock_get_db
+    ):
+        """(#306) append=False (the pre-#306 default) must preserve existing
+        behaviour: delete_document_chunks_with_tenant IS awaited before the
+        store call."""
+        from src.temporal.activities.store import store_in_weaviate
+
+        mock_staging = MagicMock()
+        mock_staging.read_chunks.return_value = [
+            {
+                "document_id": "doc_1",
+                "content": "chunk text",
+                "chunk_index": 0,
+                "start_char": 0,
+                "end_char": 10,
+            }
+        ]
+        mock_get_staging.return_value = mock_staging
+
+        weaviate = MagicMock()
+        weaviate.is_connected.return_value = True
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=1)
+        weaviate.ensure_workspace_collection = AsyncMock()
+        weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
+        mock_get_weaviate.return_value = weaviate
+
+        mock_db = MagicMock()
+        mock_db.record_ingestion_event = AsyncMock(return_value=None)
+        mock_db.is_active_run = AsyncMock(return_value=True)
+        mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
+        mock_get_db.return_value = mock_db
+
+        store_input = self._store_input()
+        store_input.append = False
+
+        result = await store_in_weaviate(store_input)
+
+        assert result.success is True
+        weaviate.delete_document_chunks_with_tenant.assert_awaited_once_with(
+            workspace_id="ws_1",
+            document_id="doc_1",
+            user_id="user_1",
+        )
         weaviate.store_chunks_with_tenant.assert_awaited_once()
 
 
@@ -1157,7 +1443,8 @@ class TestStoreAndTenantRaiseOnFailure:
 
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
-        weaviate.delete_document_chunks_graceful = AsyncMock(return_value=(True, 0))
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(side_effect=RuntimeError("weaviate 503"))
         mock_get_weaviate.return_value = weaviate
 
@@ -1166,6 +1453,7 @@ class TestStoreAndTenantRaiseOnFailure:
         # (#110) fencing pre-check must pass so the test reaches the actual
         # store call whose failure it's asserting on.
         mock_db.is_active_run = AsyncMock(return_value=True)
+        mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
         mock_get_db.return_value = mock_db
 
         with pytest.raises(RuntimeError, match="weaviate 503"):
@@ -1205,6 +1493,107 @@ class TestStoreAndTenantRaiseOnFailure:
                 )
         # Failure lineage still recorded before re-raising.
         mock_db.record_ingestion_event.assert_awaited()
+
+
+# =========================================================================
+# Writes into a purged workspace (#450)
+# =========================================================================
+
+
+class TestStoreInWeaviatePurgedWorkspace:
+    @pytest.fixture(autouse=True)
+    def no_waiting(self, monkeypatch):
+        monkeypatch.setattr("src.temporal.activities.store._PURGE_CLEANUP_BACKOFF_SECONDS", (0, 0))
+
+    async def _store(
+        self,
+        statuses,
+        store_error=None,
+        weaviate=None,
+        raises=WorkspacePurgedError,
+        delete_error=None,
+    ):
+        from src.temporal.activities.store import store_in_weaviate
+
+        staging = MagicMock()
+        staging.read_chunks.return_value = [
+            {
+                "document_id": "doc_1",
+                "content": "t",
+                "chunk_index": 0,
+                "start_char": 0,
+                "end_char": 1,
+            }
+        ]
+        if weaviate is None:
+            weaviate = MagicMock()
+            weaviate.delete_workspace_collection = AsyncMock(return_value=True)
+        weaviate.ensure_workspace_collection = AsyncMock()
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(side_effect=delete_error)
+        weaviate.store_chunks_with_tenant = AsyncMock(side_effect=store_error)
+        db = MagicMock()
+        db.record_ingestion_event = AsyncMock()
+        db.is_active_run = AsyncMock(return_value=True)
+        db.get_workspace_purge_status = AsyncMock(side_effect=statuses)
+        with (
+            patch("src.temporal.shared_services.get_db_service", return_value=db),
+            patch(
+                "src.temporal.shared_services.get_weaviate_service",
+                return_value=weaviate,
+            ),
+            patch("src.temporal.shared_services.get_staging_service", return_value=staging),
+            pytest.raises(raises),
+        ):
+            await store_in_weaviate(TestStoreInWeaviateReindex()._store_input())
+        return weaviate
+
+    @pytest.mark.asyncio
+    async def test_refused_when_already_purged(self):
+        weaviate = await self._store(["purged"])
+
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
+        weaviate.ensure_workspace_collection.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_undone_when_clearing_old_chunks_fails_during_a_purge(self):
+        """Checking the collection's model (#223) can recreate the purged collection."""
+        weaviate = await self._store([None, "purging"], delete_error=RuntimeError("gone"))
+
+        weaviate.delete_workspace_collection.assert_awaited_once()
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
+
+    @pytest.mark.parametrize("store_error", [None, RuntimeError("half written")])
+    @pytest.mark.asyncio
+    async def test_undone_when_the_purge_started_during_the_write(self, store_error):
+        weaviate = await self._store([None, "purging"], store_error)
+
+        weaviate.store_chunks_with_tenant.assert_awaited_once()
+        weaviate.delete_workspace_collection.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_failed_cleanup_is_tried_again_at_once(self):
+        """The purge closed the workflow, so Temporal will not retry this."""
+        weaviate = MagicMock()
+        weaviate.delete_workspace_collection = AsyncMock(
+            side_effect=[ConnectionError("down"), True]
+        )
+
+        await self._store([None, "purged", "purged"], weaviate=weaviate)
+
+        assert weaviate.delete_workspace_collection.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_next_attempt_finishes_a_failed_cleanup(self):
+        weaviate = MagicMock()
+        weaviate.delete_workspace_collection = AsyncMock(side_effect=ConnectionError("down"))
+        # Not WorkspacePurgedError: that is final, and the vectors would stay.
+        await self._store([None] + ["purged"] * 3, weaviate=weaviate, raises=ConnectionError)
+
+        weaviate.delete_workspace_collection = AsyncMock(return_value=True)
+        await self._store(["purged"], weaviate=weaviate)
+
+        weaviate.delete_workspace_collection.assert_awaited_once()
+        weaviate.store_chunks_with_tenant.assert_not_awaited()
 
 
 # =========================================================================
@@ -1280,6 +1669,32 @@ class TestStoreActivitiesSupersededHandling:
         assert mock_db.record_ingestion_event.await_args.kwargs["status"] == "superseded"
 
     @patch("src.temporal.shared_services.get_db_service")
+    @patch("src.temporal.shared_services.get_staging_service")
+    @pytest.mark.asyncio
+    async def test_source_url_is_threaded_to_postgresql(self, mock_get_staging, mock_get_db):
+        """StoreDocumentInput.source_url (inherent#391) reaches the
+        DocumentUploadMessage passed to store_processed_document."""
+        from src.temporal.activities.store import store_in_postgresql
+
+        mock_staging = MagicMock()
+        mock_staging.read_chunks.return_value = self._one_chunk()
+        mock_get_staging.return_value = mock_staging
+
+        mock_db = MagicMock()
+        mock_db.store_processed_document = AsyncMock(return_value=1)
+        mock_db.record_ingestion_event = AsyncMock(return_value=None)
+        mock_get_db.return_value = mock_db
+
+        store_input = self._store_input()
+        store_input.source_url = "https://drive.google.com/file/d/abc123/view"
+
+        result = await store_in_postgresql(store_input)
+
+        assert result.success is True
+        message = mock_db.store_processed_document.await_args.kwargs["message"]
+        assert message.source_url == "https://drive.google.com/file/d/abc123/view"
+
+    @patch("src.temporal.shared_services.get_db_service")
     @patch("src.temporal.shared_services.get_weaviate_service")
     @patch("src.temporal.shared_services.get_staging_service")
     @pytest.mark.asyncio
@@ -1298,12 +1713,14 @@ class TestStoreActivitiesSupersededHandling:
 
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
-        weaviate.delete_document_chunks_graceful = AsyncMock(return_value=(True, 0))
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 
         mock_db = MagicMock()
         mock_db.is_active_run = AsyncMock(return_value=False)  # fenced out
+        mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
         mock_db.record_ingestion_event = AsyncMock(return_value=None)
         mock_get_db.return_value = mock_db
 
@@ -1312,7 +1729,7 @@ class TestStoreActivitiesSupersededHandling:
         assert result.success is False
         assert result.superseded is True
         # The whole point: neither the delete nor the write happened.
-        weaviate.delete_document_chunks_graceful.assert_not_awaited()
+        weaviate.delete_document_chunks_with_tenant.assert_not_awaited()
         weaviate.store_chunks_with_tenant.assert_not_awaited()
 
     @patch("src.temporal.shared_services.get_db_service")
@@ -1332,12 +1749,14 @@ class TestStoreActivitiesSupersededHandling:
 
         weaviate = MagicMock()
         weaviate.is_connected.return_value = True
-        weaviate.delete_document_chunks_graceful = AsyncMock(return_value=(True, 0))
+        weaviate.delete_document_chunks_with_tenant = AsyncMock(return_value=0)
+        weaviate.ensure_workspace_collection = AsyncMock()
         weaviate.store_chunks_with_tenant = AsyncMock(return_value=None)
         mock_get_weaviate.return_value = weaviate
 
         mock_db = MagicMock()
         mock_db.is_active_run = AsyncMock(return_value=True)
+        mock_db.get_workspace_purge_status = AsyncMock(return_value=None)
         mock_db.record_ingestion_event = AsyncMock(return_value=None)
         mock_get_db.return_value = mock_db
 

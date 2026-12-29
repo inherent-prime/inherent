@@ -244,7 +244,7 @@
                   "key": "file",
                   "type": "file",
                   "src": [],
-                  "description": "Pick a file. Allowed: text/plain, text/markdown, text/csv, text/html, application/pdf, application/json, application/vnd.openxmlformats-officedocument.wordprocessingml.document, image/png. See docs/reference/file-types.md for the current list. Max 50 MB. e.g. docs/examples/sample-documents/sample.txt"
+                  "description": "Pick a file. Allowed: text/plain, text/markdown, text/csv, text/html, application/pdf, application/json, application/vnd.openxmlformats-officedocument.wordprocessingml.document, image/png, image/jpeg, image/webp, image/tiff, image/bmp. See docs/reference/file-types.md for the current list. Max 50 MB. e.g. docs/examples/sample-documents/sample.txt"
                 }
               ]
             },
@@ -1933,6 +1933,46 @@
                   "body": "{\n  \"retried\": true,\n  \"job_id\": 1,\n  \"new_workflow_id\": \"ingest-3fa85f64-5717-4562-b3fc-2c963f66afa6\"\n}"
                 }
               ]
+            },
+            {
+              "name": "Retry All Dead-letter Jobs",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "POST",
+                "header": [],
+                "url": {
+                  "raw": "{{ingest_base}}/dead-letter/retry?workspace_id={{workspace_id}}&limit=50",
+                  "host": [
+                    "{{ingest_base}}"
+                  ],
+                  "path": [
+                    "dead-letter",
+                    "retry"
+                  ],
+                  "query": [
+                    {
+                      "key": "workspace_id",
+                      "value": "{{workspace_id}}"
+                    },
+                    {
+                      "key": "limit",
+                      "value": "50"
+                    }
+                  ]
+                },
+                "description": "Retry a workspace's `pending` dead-letter jobs, newest first (#370). Returns one result per job. To continue, pass `next_before_id` from the response as `before_id`; null means done."
+              },
+              "response": []
             },
             {
               "name": "Abandon Dead-letter Job",

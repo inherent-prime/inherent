@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.routing import Match
 
 from src.config import settings
 from src.middleware.request_context import get_request_context
@@ -17,19 +18,23 @@ from src.utils import get_logger
 
 logger = get_logger("audit")
 
+# Metrics label values must not come from user input (#405): some HTTP parsers
+# (h11) accept arbitrary method tokens.
+_METRIC_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
 
 class AuditLoggingMiddleware(BaseHTTPMiddleware):
     """Middleware that logs structured audit events for all requests."""
 
     # Paths that don't need audit logging
-    QUIET_PATHS = {"/health", "/health/ready", "/health/live", "/metrics"}
+    QUIET_PATHS = {"/health", "/health/ready", "/health/live"}
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Skip audit logging if disabled
         if not settings.audit_log_enabled:
             return await call_next(request)
 
-        # Skip quiet paths (health checks, metrics)
+        # Skip quiet paths (health checks)
         if request.url.path in self.QUIET_PATHS:
             return await call_next(request)
 
@@ -92,12 +97,12 @@ class AuditLoggingMiddleware(BaseHTTPMiddleware):
         """Record Prometheus metrics for the request."""
         ctx = get_request_context()
 
-        # Normalize endpoint for metrics (remove IDs)
-        endpoint = self._normalize_endpoint(request.url.path)
+        endpoint = self._endpoint_label(request)
+        method = request.method if request.method in _METRIC_METHODS else "OTHER"
 
         # Record request count
         metrics.record_request(
-            method=request.method,
+            method=method,
             endpoint=endpoint,
             status_code=response.status_code,
         )
@@ -106,31 +111,26 @@ class AuditLoggingMiddleware(BaseHTTPMiddleware):
         if ctx:
             duration_seconds = ctx.duration_ms / 1000
             metrics.observe_request_latency(
-                method=request.method,
+                method=method,
                 endpoint=endpoint,
                 duration_seconds=duration_seconds,
             )
 
-    def _normalize_endpoint(self, path: str) -> str:
-        """Normalize endpoint path for metrics.
+    @staticmethod
+    def _endpoint_label(request: Request) -> str:
+        """Route template for the metrics label, never the raw path (#405).
 
-        Replaces dynamic path segments (UUIDs, IDs) with placeholders
-        to prevent metric cardinality explosion.
+        Raw paths are attacker-controlled (scanner probes), so labelling by
+        them gives unbounded series. FastAPI routes record themselves in the
+        scope; plain Starlette routes (``/mcp``) are matched against the route
+        table. Anything that matched no route collapses to ``"unmatched"``.
         """
-        import re
-
-        # Replace UUIDs with {id}
-        path = re.sub(
-            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-            "{id}",
-            path,
-            flags=re.IGNORECASE,
-        )
-
-        # Replace MongoDB ObjectIds with {id}
-        path = re.sub(r"/[0-9a-f]{24}(?=/|$)", "/{id}", path, flags=re.IGNORECASE)
-
-        # Replace numeric IDs with {id}
-        path = re.sub(r"/\d+(?=/|$)", "/{id}", path)
-
-        return path
+        route = request.scope.get("route")
+        if route is None:
+            for candidate in request.app.router.routes:
+                # PARTIAL = path matched, method didn't (405): still a bounded template.
+                if candidate.matches(request.scope)[0] != Match.NONE:
+                    route = candidate
+                    break
+        path = getattr(route, "path", None)
+        return path if isinstance(path, str) else "unmatched"

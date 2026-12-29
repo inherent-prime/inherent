@@ -22,35 +22,53 @@ TestFileTypeRegistryDispatch``), never a silent lossy decode:
   so, instead of a bare ``KeyError`` crashing the Temporal worker.
 """
 
+import asyncio
+import contextvars
 import datetime
 import email
 import io
+import math
 import re
+import threading
+import time
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from email import policy
+from typing import Any, NamedTuple
 from urllib.parse import unquote
 
-# The three ET.fromstring() calls below parse XML pulled out of a
-# customer-uploaded archive (EPUB container.xml / content.opf, ODT
-# content.xml), so bandit flags the import as B405 and each call as B314.
-# CPython >= 3.7.1 does not resolve external entities, which rules out classic
-# XXE, but a hostile archive can still drive entity-expansion CPU burn -- so
-# each call carries a `# nosec B314` pointing here, and #247 tracks moving all
-# three to defusedxml (a runtime dependency add, out of scope for the CI
-# change that first surfaced these).
-from xml.etree import ElementTree as ET  # nosec B405 -- see above
-
 import charset_normalizer
+
+# EPUB container.xml / content.opf and ODT content.xml come from a
+# customer-uploaded archive, so they are parsed with defusedxml (rejects
+# entity-expansion / quadratic-blowup bombs) rather than stdlib ElementTree
+# (#247). defusedxml raises DefusedXmlException (not ParseError) on a bomb, so
+# the call sites catch both.
+import defusedxml.ElementTree
 import structlog
+from defusedxml.common import DefusedXmlException
 from inh_contracts.file_types import all_mime_types, get_spec_for_upload
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from src.temporal.activities.notebook import extract_notebook_text
 from src.temporal.lineage import track_event
 from src.temporal.models import ExtractTextInput, ExtractTextOutput
 
 logger = structlog.get_logger(__name__)
+
+
+class ExtractedDocument(NamedTuple):
+    """What an extractor returns when it has facts to record besides text.
+
+    ``metadata`` is merged into the document's ``metadata`` JSONB (#191). Use
+    it for anything that describes the file but is not its content, so it can
+    never be searched or quoted as if the document said it.
+    """
+
+    text: str
+    metadata: dict[str, Any]
 
 
 @activity.defn
@@ -80,27 +98,22 @@ async def extract_text(input: ExtractTextInput) -> ExtractTextOutput:
         return await _extract_text_inner(input)
 
 
-async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
-    """Inner implementation for text extraction (wrapped by lineage tracking)."""
-    from src.temporal.shared_services import get_staging_service, get_storage_service
-
-    # Fetch file content from storage
-    storage_service = get_storage_service()
-
+def _read_content_from_storage(storage_service: Any, input: ExtractTextInput) -> Any:
+    """Blocking storage read for ``extract_text``; run it off the event loop (#429)."""
     if input.storage_backend == "local":
-        content = storage_service.read_file(
+        return storage_service.read_file(
             path=input.storage_path,
             backend="local",
             bucket=input.storage_bucket,
         )
     elif input.storage_backend == "gcs":
-        content = storage_service.read_file(
+        return storage_service.read_file(
             path=input.storage_path,
             backend="gcs",
             bucket=input.storage_bucket,
         )
     elif input.storage_backend == "s3":
-        content = storage_service.read_file(
+        return storage_service.read_file(
             path=input.storage_path,
             backend="s3",
             bucket=input.storage_bucket,
@@ -120,11 +133,27 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
                 "(ALLOW_URL_BASED_INGESTION is not set) -- see #214"
             )
         if input.storage_url:
-            content = storage_service.read_file_from_url(input.storage_url)
+            return storage_service.read_file_from_url(input.storage_url)
         else:
             raise RuntimeError(f"Storage backend '{input.storage_backend}' requires storage_url")
     else:
         raise RuntimeError(f"Unknown storage backend: {input.storage_backend}")
+
+
+async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
+    """Inner implementation for text extraction (wrapped by lineage tracking)."""
+    from src.temporal.shared_services import get_staging_service, get_storage_service
+
+    # Fetch file content from storage. The read is blocking, so it runs off the
+    # event loop; for audio (2-minute heartbeat_timeout) the activity also
+    # heartbeats while a slow download runs (#429).
+    storage_service = get_storage_service()
+    if _is_audio_asr(input):
+        content = await _run_blocking_with_heartbeat(
+            _read_content_from_storage, storage_service, input
+        )
+    else:
+        content = await asyncio.to_thread(_read_content_from_storage, storage_service, input)
 
     if content is None:
         raise RuntimeError("Failed to fetch document content from storage")
@@ -149,7 +178,13 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
     # persisted by the #122 upload-time extension fallback resolves the same
     # way here that it did at intake -- see `_resolve_extractor`.
     extractor = _resolve_extractor(content_type, input.original_filename)
-    text = extractor(content, input.original_filename)
+    # Extractors are synchronous and CPU-bound; running one on the event loop
+    # stalls health checks and every other activity (#128).
+    if extractor is EXTRACTORS["audio_asr"]:
+        extracted = await _run_asr_with_heartbeat(extractor, content, input.original_filename)
+    else:
+        extracted = await asyncio.to_thread(extractor, content, input.original_filename)
+    text, metadata = extracted if isinstance(extracted, ExtractedDocument) else (extracted, None)
 
     # Run data quality checks on extracted text
     from src.services.quality import DataQualityService
@@ -194,7 +229,7 @@ async def _extract_text_inner(input: ExtractTextInput) -> ExtractTextOutput:
     staging = get_staging_service()
     staging.write_text(input.workflow_run_id, text)
 
-    return ExtractTextOutput(text_length=len(text))
+    return ExtractTextOutput(text_length=len(text), metadata=metadata)
 
 
 def _decode_text(content: bytes) -> str:
@@ -260,7 +295,8 @@ def _extract_json_text(content: bytes) -> str:
 
 
 # Extraction dispatch table (#117): one entry per FileTypeSpec.extractor key
-# in inh_contracts.FILE_TYPE_REGISTRY. Adding a sibling format (#118 XLSX,
+# in inh_contracts.FILE_TYPE_REGISTRY. An extractor returns the text, or an
+# ExtractedDocument when it also has metadata to record. Adding a sibling format (#118 XLSX,
 # #119 PPTX, ...) means adding ONE FileTypeSpec entry (services/inh-contracts)
 # and ONE function + entry here -- `test_every_registry_extractor_key_is_wired`
 # fails CI if the two ever disagree. Every extractor has the uniform
@@ -271,7 +307,7 @@ def _extract_json_text(content: bytes) -> str:
 # untouched. Lambdas also defer name lookup to call time, so this table can
 # sit above the helper functions it references without a definition-order
 # NameError at import.
-EXTRACTORS: dict[str, Callable[[bytes, str], str]] = {
+EXTRACTORS: dict[str, Callable[[bytes, str], str | ExtractedDocument]] = {
     "text_passthrough": lambda content, filename: _decode_text(content),
     "json_pretty": lambda content, filename: _extract_json_text(content),
     "html": lambda content, filename: _extract_html_text(content),
@@ -292,10 +328,17 @@ EXTRACTORS: dict[str, Callable[[bytes, str], str]] = {
     # #127: SRT and WebVTT share one cue parser (see `_extract_subtitle_text`).
     "srt": lambda content, filename: _extract_subtitle_text(content, filename),
     "vtt": lambda content, filename: _extract_subtitle_text(content, filename),
+    # #128: mp3/wav/m4a share one ASR extractor (optional `asr` extra;
+    # missing faster-whisper → placeholder, same shape as OCR; #428: an
+    # installed-but-failing ASR fails the document instead).
+    "audio_asr": lambda content, filename: _extract_audio_text(content, filename),
+    "ipynb": lambda content, filename: extract_notebook_text(content),  # #123
 }
 
 
-def _resolve_extractor(content_type: str, filename: str = "") -> Callable[[bytes, str], str]:
+def _resolve_extractor(
+    content_type: str, filename: str = ""
+) -> Callable[[bytes, str], str | ExtractedDocument]:
     """Resolve the extractor function for `content_type`, or fail loudly.
 
     Two distinct, explicit failure modes -- both DETERMINISTIC (the same
@@ -353,8 +396,52 @@ def _resolve_extractor(content_type: str, filename: str = "") -> Callable[[bytes
     return extractor
 
 
+# Rejoins a word split across a line-wrap hyphen (#389: "normalise
+# hyphenation ... conservatively"), e.g. "informa-\ntion" -> "information".
+# Deliberately narrow: both the character before the hyphen and the one
+# after the following newline must be lowercase LETTERS -- this is what
+# makes it "conservative" rather than a blanket dehyphenator:
+# - A numbered-section marker like "1.1" or "(a)" never matches (digits and
+#   punctuation aren't `[a-z]`), so #389's whole point -- keeping numbered
+#   heading lines legible and intact -- is never touched by this.
+# - An UPPERCASE word (an acronym, a defined term like "Force-Majeure"
+#   written in title case) is also left alone, since a genuine wrap-artifact
+#   hyphen in body prose is overwhelmingly lowercase-lowercase.
+# The accepted tradeoff, stated plainly: a genuine compound word that
+# happens to line-wrap right at its hyphen (e.g. "well-\nbeing") loses its
+# hyphen too ("wellbeing") -- indistinguishable from a wrap artifact without
+# a dictionary, and pypdf gives no other signal to tell the two apart.
+_PDF_HYPHEN_LINEBREAK_RE = re.compile(r"(?<=[a-z])-\n(?=[a-z])")
+
+
+def _normalize_pdf_page_text(text: str) -> str:
+    """Conservatively clean up one page's raw `extract_text()` output
+    (#389), without ever touching the LINE STRUCTURE pypdf already produced
+    -- newlines are exactly what keeps a numbered heading ("1.1 The Seller
+    shall...") on its own line rather than run together with the paragraph
+    before or after it, so this only:
+
+    1. Rejoins line-wrap-hyphenated words (`_PDF_HYPHEN_LINEBREAK_RE`).
+    2. Collapses runs of horizontal whitespace (spaces/tabs -- never `\\n`)
+       within a line, and strips trailing whitespace from each line -- pypdf
+       can emit multiple spaces where a PDF's content stream used explicit
+       positioning (`Tz`/`TJ` kerning arrays) instead of a literal space
+       character.
+    """
+    text = _PDF_HYPHEN_LINEBREAK_RE.sub("", text)
+    lines = [re.sub(r"[ \t]+", " ", line).rstrip() for line in text.split("\n")]
+    return "\n".join(lines)
+
+
 def _extract_pdf_text(content: bytes) -> str:
-    """Extract text from PDF content.
+    """Extract text from PDF content, preserving per-page line structure so
+    numbered heading lines (e.g. "1.1 The Seller shall...") stay on their
+    own line rather than running together with adjacent text (#389).
+    pypdf's own `extract_text()` already reconstructs line breaks from each
+    page's text-positioning operators (verified against hand-built PDFs with
+    both generous and tight line leading) -- #389's contribution is
+    `_normalize_pdf_page_text`'s conservative hyphenation/whitespace cleanup
+    layered on top, never a change to pypdf's own line-break placement.
 
     Deterministic given fixed `content` bytes -- retrying cannot change the
     outcome, so both failure modes below raise a non-retryable
@@ -435,12 +522,171 @@ def _extract_pdf_text(content: bytes) -> str:
     for page in reader.pages:
         text = page.extract_text()
         if text:
-            text_parts.append(text)
+            text_parts.append(_normalize_pdf_page_text(text))
     return "\n\n".join(text_parts)
 
 
+# DOCX heading styles (Title, Heading 1..6) are emitted as plain lines of their
+# own, with no markdown "#" marker: DOCX is chunked as prose (which ignores "#"),
+# the numbered_sections strategy detects sections by numbering, and the marker
+# measurably lowered retrieval (the compose retrieval-eval gate's semantic
+# recall@5 fell 0.88 -> 0.84 when #389 first added it).
+
+
+def _docx_escape_table_cell(text: str) -> str:
+    """Escape one table cell's text for a GitHub-flavoured markdown table
+    row (#389): ``|`` is the column delimiter and must be escaped, and a
+    cell spanning multiple paragraphs (embedded newlines) would otherwise
+    break the single-line row syntax entirely -- collapsed to a space
+    instead of dropped."""
+    return text.replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _docx_table_to_markdown(table: Any) -> str:
+    """Render a python-docx ``Table`` as a GitHub-flavoured markdown table
+    (#389 requirement: "Tables -> GitHub markdown tables"). `table` is typed
+    ``Any`` (not ``docx.table.Table``) so this module has no top-level
+    import of ``docx`` -- see `_extract_docx_text`'s docstring for why that
+    matters (the "python-docx not installed" degrade path).
+
+    The FIRST row is always treated as the header: markdown tables have no
+    other way to mark a row as a header, and a DOCX table used as data
+    overwhelmingly has its column labels in row one.
+
+    `table.rows` yields one ``Cell`` per GRID column for every row,
+    including a REPEATED ``Cell`` object across a horizontally merged cell
+    (python-docx's own behaviour) -- so a merged cell's text repeats across
+    its span rather than leaving blank columns. This is a smaller, simpler
+    contract than `_extract_xlsx_text`'s ``[merged A1:D1]`` marker
+    (deliberately out of scope here -- tables are a small fraction of the
+    "numbered sections" documents #389 targets) but it never drops a column
+    or crashes on a merged cell either.
+
+    Returns ``""`` for a table with zero rows (an edge case OOXML allows but
+    Word's own UI cannot produce) so the caller's ``if table_markdown:``
+    check skips it cleanly rather than emitting an empty table shell.
+    """
+    rows = list(table.rows)
+    if not rows:
+        return ""
+
+    lines = []
+    header_cells = [_docx_escape_table_cell(cell.text) for cell in rows[0].cells]
+    lines.append("| " + " | ".join(header_cells) + " |")
+    lines.append("| " + " | ".join("---" for _ in header_cells) + " |")
+    for row in rows[1:]:
+        cells = [_docx_escape_table_cell(cell.text) for cell in row.cells]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def _docx_paragraph_line(paragraph: Any, numbering_scheme: Any) -> str | None:
+    """One paragraph's rendered output line: its outline-numbering marker
+    (if any) and markdown heading prefix (if any), both prepended to its
+    text (#389). Returns ``None`` for a paragraph that renders to nothing at
+    all (blank text and no numbering marker) -- e.g. a purely presentational
+    empty paragraph used for vertical spacing.
+
+    `numbering_scheme.marker_for` is called whenever this paragraph resolves
+    to a `(numId, ilvl)` binding REGARDLESS of whether its text is blank --
+    numbering counters are document-order state (see
+    ``docx_numbering.NumberingScheme``'s docstring): a blank numbered
+    paragraph still occupies a slot in its list and must still advance (and
+    reset) counters exactly as Word would, even though this function then
+    discards its own empty line.
+    """
+    from src.temporal.activities.docx_numbering import resolve_paragraph_num_id_ilvl
+
+    text = paragraph.text.strip()
+
+    marker: str | None = None
+    num_id_ilvl = resolve_paragraph_num_id_ilvl(paragraph)
+    if num_id_ilvl is not None:
+        marker = numbering_scheme.marker_for(*num_id_ilvl)
+
+    if not text and not marker:
+        return None
+
+    rendered = f"{marker} {text}".strip() if marker else text
+
+    return rendered or None
+
+
+def _docx_body_to_text(doc: Any) -> str:
+    """Walk `doc`'s body in DOCUMENT ORDER -- paragraphs and tables
+    interleaved exactly as authored, via ``doc.element.body`` -- rather than
+    all paragraphs followed by all tables (#389: the pre-#389
+    ``doc.paragraphs`` walk silently dropped every table's text entirely,
+    since ``.paragraphs`` only ever returns TOP-LEVEL paragraphs).
+
+    Only ``w:p`` (paragraph) and ``w:tbl`` (table) body children carry
+    extractable text; every other body child (``w:sectPr`` section
+    properties, bookmarks, ...) is silently skipped, same as the pre-#389
+    walk implicitly did for everything that wasn't a top-level paragraph.
+
+    Numbering is resolved via a single `NumberingScheme` built once here and
+    threaded through the whole walk (never per-paragraph) -- its counters
+    are document-order state that must accumulate across the entire body,
+    exactly once, in exactly this order (see that class's docstring).
+    Building it is wrapped in a bare ``except Exception`` -- deliberately
+    broader than this module's usual narrow catches -- because a malformed
+    ``numbering.xml`` is a rendering NICETY layered on top of body text, not
+    a reason to fail extraction outright; it degrades to "no markers" the
+    same way `_xlsx_merge_anchors` degrades to "no merge markers" for a
+    similarly non-essential XLSX annotation.
+    """
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    from src.temporal.activities.docx_numbering import NumberingScheme
+
+    try:
+        numbering_scheme = NumberingScheme.from_document(doc)
+    except MemoryError:
+        # Same load-dependent carve-out as everywhere else in this module
+        # (#215) -- a genuine OOM parsing numbering.xml must stay retryable,
+        # never silently swallowed into "no numbering" by the broad except
+        # below.
+        raise
+    except Exception:
+        logger.warning("DOCX numbering.xml could not be parsed; extracting without list markers")
+        numbering_scheme = NumberingScheme()
+
+    p_tag = qn("w:p")
+    tbl_tag = qn("w:tbl")
+
+    parts: list[str] = []
+    for child in doc.element.body:
+        if child.tag == p_tag:
+            line = _docx_paragraph_line(Paragraph(child, doc), numbering_scheme)
+            if line:
+                parts.append(line)
+        elif child.tag == tbl_tag:
+            table_markdown = _docx_table_to_markdown(Table(child, doc))
+            if table_markdown:
+                parts.append(table_markdown)
+
+    return "\n\n".join(parts)
+
+
 def _extract_docx_text(content: bytes, filename: str = "") -> str:
-    """Extract text from DOCX content.
+    """Extract text from DOCX content, preserving document structure (#389):
+
+    - Body walked in DOCUMENT ORDER (paragraphs and tables interleaved) via
+      `_docx_body_to_text`, not paragraphs-then-tables.
+    - Heading/Title styles kept as plain lines of their own (no markdown
+      ``#``; see the note above ``_docx_escape_table_cell``).
+    - Automatic list/outline numbering (``w:numPr``, direct or inherited via
+      style) resolved and rendered inline (e.g. ``1.1``, ``(a)``, ``-``) via
+      ``docx_numbering.NumberingScheme`` -- see that module for the format
+      support matrix and counter-reset rules.
+    - Tables rendered as GitHub-flavoured markdown tables
+      (`_docx_table_to_markdown`).
+
+    Before #389 this returned ``"\\n\\n".join(p.text for p in doc.paragraphs
+    if p.text.strip())`` -- table content, heading structure, and every
+    rendered list number were all silently absent from the extracted text.
 
     Wrapped (review follow-up on #118/#119) so a mismatched OOXML sibling --
     see inh_contracts.file_types's docx entry comment: the shared ZIP magic
@@ -483,6 +729,18 @@ def _extract_docx_text(content: bytes, filename: str = "") -> str:
     """
     try:
         from docx import Document
+
+        # Imported here (not module top-level) for the exact same reason as
+        # `Document` itself: this whole function must degrade to the
+        # `MissingExtractionDependency` ApplicationError below when
+        # python-docx isn't installed, never a bare `ModuleNotFoundError` at
+        # `extract.py` IMPORT time. `docx_numbering` itself only depends on
+        # `docx`, so it is safe to import in the same try -- if `docx` just
+        # imported successfully, so will this.
+        from src.temporal.activities.docx_numbering import (  # noqa: F401
+            NumberingScheme,
+            resolve_paragraph_num_id_ilvl,
+        )
     except ImportError:
         raise ApplicationError(
             "python-docx not available for DOCX extraction",
@@ -528,19 +786,18 @@ def _extract_docx_text(content: bytes, filename: str = "") -> str:
         ) from e
 
     # Scoped to ONLY `Document()` construction above (#215 review follow-up:
-    # a version of this fix that also wrapped the paragraph-iteration
-    # comprehension below would have turned a `MemoryError` from a large/
-    # pathological document into `non_retryable=True` -- permanently
-    # dead-lettering a load-dependent failure a retry, possibly on a
-    # less-contended worker, could plausibly resolve, instead of the
-    # transient failure it actually is). Mirrors `_extract_pdf_text`'s own
-    # page-iteration loop and `_extract_xlsx_text`'s row-iteration loop,
-    # neither of which is wrapped in a broad except either -- same accepted
-    # tradeoff: a corruption localized to one paragraph that python-docx only
-    # discovers lazily during iteration retries under the default policy
-    # rather than failing once.
-    paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-    return "\n\n".join(paragraphs)
+    # a version of this fix that also wrapped the body walk below would have
+    # turned a `MemoryError` from a large/pathological document into
+    # `non_retryable=True` -- permanently dead-lettering a load-dependent
+    # failure a retry, possibly on a less-contended worker, could plausibly
+    # resolve, instead of the transient failure it actually is). Mirrors
+    # `_extract_pdf_text`'s own page-iteration loop and `_extract_xlsx_text`'s
+    # row-iteration loop, neither of which is wrapped in a broad except
+    # either -- same accepted tradeoff: a corruption localized to one
+    # paragraph/table that python-docx only discovers lazily while
+    # `_docx_body_to_text` walks `doc.element.body` retries under the
+    # default policy rather than failing once.
+    return _docx_body_to_text(doc)
 
 
 # Cost guards for XLSX extraction (#118 issue requirement: "cap evaluated
@@ -895,17 +1152,57 @@ def _pptx_slide_title(slide: object) -> str | None:
     return text or None
 
 
+# Sentinel distinguishing "attribute absent" from "attribute is None/False".
+# Typed `Any` (not left to infer as `object`) so it doesn't narrow the
+# getattr() calls below away from their usual `Any` return -- `notes_slide`
+# and `text_frame` are themselves python-pptx objects with no usable stubs
+# (see the module-level getattr rationale on _pptx_slide_title), so chaining
+# a further `.text`/`.notes_text_frame` off of them must stay unchecked, same
+# as every other getattr in this module.
+_PPTX_ATTR_MISSING: Any = object()
+
+
 def _pptx_slide_notes(slide: object) -> str | None:
     """Speaker notes text for `slide`, or None if it has no notes slide, or
-    the notes slide has no non-whitespace text."""
-    # getattr rather than attribute access, matching _pptx_slide_title above:
-    # `slide` is typed `object` because python-pptx ships no usable stubs.
-    if not getattr(slide, "has_notes_slide", False):
+    the notes slide has no non-whitespace text.
+
+    getattr (rather than attribute access) throughout, matching
+    _pptx_slide_title above: `slide` is typed `object` because python-pptx
+    ships no usable stubs. That has a cost -- getattr-with-default makes a
+    genuine python-pptx object-model change (an attribute renamed/removed)
+    read identically to "this slide legitimately has no notes". We log (never
+    raise) when an expected attribute is unexpectedly missing, so that
+    degradation is observable -- extraction must not fail a whole document
+    over one slide's notes, but silence would let the object-model drift go
+    unnoticed indefinitely (#255).
+    """
+    has_notes = getattr(slide, "has_notes_slide", _PPTX_ATTR_MISSING)
+    if has_notes is _PPTX_ATTR_MISSING:
+        logger.warning(
+            "PPTX slide object missing expected has_notes_slide attribute -- "
+            "python-pptx object model may have changed; treating as no notes",
+        )
         return None
-    notes_slide = getattr(slide, "notes_slide", None)
-    if notes_slide is None:
+    if not has_notes:
+        return None  # legitimate "no notes" (has_notes_slide is False) -- stay silent
+
+    notes_slide = getattr(slide, "notes_slide", _PPTX_ATTR_MISSING)
+    if notes_slide is _PPTX_ATTR_MISSING or notes_slide is None:
+        logger.warning(
+            "PPTX slide has has_notes_slide=True but notes_slide is missing -- "
+            "python-pptx object model may have changed; skipping this slide's notes",
+        )
         return None
-    notes_text = (notes_slide.notes_text_frame.text or "").strip()
+
+    text_frame = getattr(notes_slide, "notes_text_frame", _PPTX_ATTR_MISSING)
+    if text_frame is _PPTX_ATTR_MISSING or text_frame is None:
+        logger.warning(
+            "PPTX slide's notes_slide is missing notes_text_frame -- "
+            "python-pptx object model may have changed; skipping this slide's notes",
+        )
+        return None
+
+    notes_text = (text_frame.text or "").strip()
     return notes_text or None
 
 
@@ -1048,30 +1345,162 @@ def _extract_pptx_text(content: bytes) -> str:
     return "\n\n".join(slide_parts)
 
 
-def _extract_image_text(content: bytes, original_filename: str) -> str:
-    """Extract text from a PNG image via Tesseract OCR with graceful fallback.
+# Soft cap on multi-page image OCR (#120). Pathological multi-page TIFFs
+# (scanner dumps, fax archives) can be thousands of pages; OCR is CPU-
+# expensive, so stop after this many frames. Single-frame images are
+# unaffected. Parallel to `_MAX_PPTX_SLIDES` / `_MAX_XLSX_CELLS`.
+_MAX_IMAGE_OCR_PAGES = 50
 
-    OCR is an optional capability (requires the ``ocr`` extra plus the
-    ``tesseract`` system binary). When OCR is unavailable -- the libraries
-    are not installed, the tesseract binary is missing, or the image simply
-    contains no readable text -- this returns a minimal placeholder instead
-    of raising. The placeholder keeps the document flowing through the
-    pipeline (0 useful chunks, but not a hard failure) so a missing OCR
-    install never crashes ingestion.
+
+class _OcrLimits(NamedTuple):
+    """Per-document OCR bounds (#432); see the OCR_* settings for meaning."""
+
+    page_timeout_seconds: int
+    document_timeout_seconds: int
+    max_image_pixels: int
+    max_concurrency: int
+
+
+def _ocr_limits() -> _OcrLimits:
+    """Read the OCR limits from settings (a function so tests can pin them)."""
+    from src.config.settings import get_settings
+
+    settings = get_settings()
+    return _OcrLimits(
+        page_timeout_seconds=settings.ocr_page_timeout_seconds,
+        document_timeout_seconds=settings.ocr_document_timeout_seconds,
+        max_image_pixels=settings.ocr_max_image_pixels,
+        max_concurrency=settings.ocr_max_concurrency,
+    )
+
+
+# Clock used for the per-document OCR budget; a module attribute so tests can
+# substitute a fake clock instead of sleeping.
+_ocr_clock = time.monotonic
+
+# Process-wide cap on pages being decoded + OCR'd at once (#432). Extract
+# activities run in parallel threads (up to TEMPORAL_MAX_CONCURRENT_ACTIVITIES),
+# so without this, peak memory and CPU scale with how many images arrive
+# together. Created lazily because the size comes from settings.
+_ocr_semaphore: threading.BoundedSemaphore | None = None
+_ocr_semaphore_size = 0
+_ocr_semaphore_lock = threading.Lock()
+
+
+def _get_ocr_semaphore(size: int) -> threading.BoundedSemaphore:
+    """Return the shared OCR semaphore, rebuilding it if the limit changed."""
+    global _ocr_semaphore, _ocr_semaphore_size
+    with _ocr_semaphore_lock:
+        if _ocr_semaphore is None or _ocr_semaphore_size != size:
+            _ocr_semaphore = threading.BoundedSemaphore(size)
+            _ocr_semaphore_size = size
+        return _ocr_semaphore
+
+
+class _OcrPageTimeoutError(Exception):
+    """Tesseract hit its per-page ``timeout=`` (#432)."""
+
+
+def _ocr_page(
+    pytesseract: Any,
+    image_ops: Any,
+    page: Any,
+    *,
+    timeout_seconds: int,
+    semaphore: threading.BoundedSemaphore,
+) -> tuple[str, float]:
+    """OCR one page under the concurrency limit and a tesseract timeout.
+
+    Decoding happens inside the semaphore too (``exif_transpose`` loads the
+    pixels), so the limit bounds decoded-image memory, not only CPU.
+
+    Returns:
+        The OCR text and the seconds spent OCR'ing (excluding the wait for a
+        semaphore slot, so queueing behind other documents does not eat this
+        document's OCR budget).
+
+    Raises:
+        _OcrPageTimeoutError: tesseract was killed after ``timeout_seconds``.
+            pytesseract signals this with a plain ``RuntimeError``; any other
+            error propagates unchanged.
+    """
+    with semaphore:
+        started = _ocr_clock()
+        try:
+            # Applies EXIF rotation; the copy also drops format "MPO", which
+            # pytesseract rejects.
+            text = pytesseract.image_to_string(
+                image_ops.exif_transpose(page), timeout=timeout_seconds
+            )
+        except RuntimeError as e:
+            if "timeout" in str(e).lower():
+                raise _OcrPageTimeoutError(str(e)) from e
+            raise
+        return text, _ocr_clock() - started
+
+
+def _pixel_count(image: Any) -> int:
+    """Width x height from the image header (Pillow reads it without decoding)."""
+    width, height = getattr(image, "size", (0, 0))
+    return int(width) * int(height)
+
+
+def _extract_image_text(content: bytes, original_filename: str) -> str:
+    """Extract text from an image via Tesseract OCR with graceful fallback (#61, #120).
+
+    Accepts any Pillow-decodable still image the registry routes to
+    ``image_ocr`` (PNG, JPEG, WebP, TIFF, BMP). OCR is an optional
+    capability (requires the ``ocr`` extra plus the ``tesseract`` system
+    binary). When OCR is not installed -- the libraries are missing or the
+    tesseract binary is missing -- or the image simply contains no readable
+    text, this returns a minimal placeholder instead of raising, so a
+    deployment without the OCR extra can still ingest images.
+
+    #428: when OCR IS installed but fails (corrupt/undecodable image,
+    tesseract error), this raises a non-retryable ``ApplicationError``
+    (``ImageOcrFailed``) so the document is marked ``failed`` with the cause,
+    instead of being indexed as ``processed`` with only the placeholder.
+    ``MemoryError`` propagates unchanged (#206).
+
+    Bounds (#432, settings ``OCR_*``): each page gets a tesseract timeout,
+    the document gets a total OCR time budget, an image/page larger than
+    ``OCR_MAX_IMAGE_PIXELS`` is never decoded, and at most
+    ``OCR_MAX_CONCURRENCY`` pages are OCR'd at once per process. In a
+    multi-page TIFF a page that times out or is too large is kept as
+    ``## Page N`` plus a ``[page N skipped: ...]`` marker and the other pages
+    are kept; once the budget is spent the remaining pages are dropped with a
+    ``[truncated: ...]`` notice. If that leaves no text at all -- or a
+    single-frame image times out or is too large -- the document fails
+    (``ImageOcrTimeout`` / ``ImageTooLarge``, non-retryable), per #428.
+
+    Multi-page TIFF (#120): only when Pillow reports ``format == "TIFF"``
+    and ``n_frames > 1``. Iterates frames via ``PIL.ImageSequence``, OCRs
+    each page up to ``_MAX_IMAGE_OCR_PAGES``, and joins non-empty results
+    with ``## Page N`` markers (same section-marker style as PPTX slides),
+    followed by a truncation notice when pages were dropped by the cap.
+    Animated non-TIFF formats (APNG, animated WebP) deliberately stay on
+    the single-frame path -- frame iteration is for document pages, not
+    animation frames. Single-frame images (PNG/JPEG/WebP/BMP, or a 1-page
+    TIFF) keep the original bare-text return shape so existing PNG
+    behavior is unchanged.
 
     Args:
-        content: Raw PNG bytes.
+        content: Raw image bytes.
         original_filename: Original filename, used in the fallback placeholder.
 
     Returns:
         OCR-extracted text, or a placeholder string when OCR yields nothing
-        or is unavailable.
+        or is not installed.
+
+    Raises:
+        ApplicationError: ``ImageOcrFailed`` (non-retryable) when OCR is
+            installed but the image cannot be decoded or OCR'd (#428).
     """
     placeholder = f"[image: {original_filename}, no text extracted]"
 
     try:
         import pytesseract
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         logger.warning(
             "OCR libraries not available (install the 'ocr' extra: pytesseract, pillow); "
@@ -1080,9 +1509,128 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
         )
         return placeholder
 
+    limits = _ocr_limits()
+    semaphore = _get_ocr_semaphore(limits.max_concurrency)
+
     try:
         image = Image.open(io.BytesIO(content))
-        text = pytesseract.image_to_string(image)
+        n_frames = getattr(image, "n_frames", 1)
+        # Gate multipage OCR to TIFF only. Pillow also sets n_frames > 1 for
+        # animated WebP/APNG; OCRing those frames would burn CPU and emit
+        # misleading ``## Page N`` markers for animation, not document pages.
+        # getattr: test fakes (and odd Pillow objects) may omit ``format``.
+        is_multipage_tiff = getattr(image, "format", None) == "TIFF" and n_frames > 1
+        if is_multipage_tiff:
+            from PIL import ImageSequence
+
+            page_parts: list[str] = []
+            any_text = False
+            # Pages that were skipped (timeout / too large), and whether any
+            # of them timed out -- decides the failure type if no text is left.
+            skipped_pages = 0
+            any_timeout = False
+            budget_used = 0.0
+            budget_notice = ""
+            last_page = min(n_frames, _MAX_IMAGE_OCR_PAGES)
+            for page_num, page in enumerate(ImageSequence.Iterator(image), start=1):
+                if page_num > _MAX_IMAGE_OCR_PAGES:
+                    logger.warning(
+                        "Image OCR page cap reached; stopping further pages",
+                        filename=original_filename,
+                        page_cap=_MAX_IMAGE_OCR_PAGES,
+                        total_frames=n_frames,
+                    )
+                    break
+                remaining = limits.document_timeout_seconds - budget_used
+                if remaining < 1:
+                    # #432: per-document budget spent; keep what we have.
+                    budget_notice = (
+                        f"\n\n[truncated: OCR time budget of "
+                        f"{limits.document_timeout_seconds}s reached; pages "
+                        f"{page_num}-{last_page} of {n_frames} were not OCR'd]"
+                    )
+                    logger.warning(
+                        "Image OCR time budget reached; stopping further pages",
+                        filename=original_filename,
+                        budget_seconds=limits.document_timeout_seconds,
+                        next_page=page_num,
+                    )
+                    break
+                pixels = _pixel_count(page)
+                if pixels > limits.max_image_pixels:
+                    # #432: never decode an oversized page; mark it and go on.
+                    skipped_pages += 1
+                    page_parts.append(
+                        f"## Page {page_num}\n[page {page_num} skipped: {pixels} pixels "
+                        f"exceeds OCR_MAX_IMAGE_PIXELS ({limits.max_image_pixels})]"
+                    )
+                    continue
+                # The last page(s) may only get what is left of the budget.
+                page_timeout = min(limits.page_timeout_seconds, math.ceil(remaining))
+                try:
+                    raw_text, elapsed = _ocr_page(
+                        pytesseract,
+                        ImageOps,
+                        page,
+                        timeout_seconds=page_timeout,
+                        semaphore=semaphore,
+                    )
+                except _OcrPageTimeoutError:
+                    # #432: keep earlier (and later) pages; mark this one.
+                    skipped_pages += 1
+                    any_timeout = True
+                    budget_used += page_timeout
+                    logger.warning(
+                        "Image OCR page timed out; skipping page",
+                        filename=original_filename,
+                        page=page_num,
+                        timeout_seconds=page_timeout,
+                    )
+                    page_parts.append(
+                        f"## Page {page_num}\n[page {page_num} skipped: "
+                        f"OCR timed out after {page_timeout}s]"
+                    )
+                    continue
+                budget_used += elapsed
+                page_text = raw_text.strip()
+                if page_text:
+                    any_text = True
+                    page_parts.append(f"## Page {page_num}\n{page_text}")
+                else:
+                    page_parts.append(f"## Page {page_num}")
+            notice = budget_notice
+            if n_frames > _MAX_IMAGE_OCR_PAGES:
+                notice += (
+                    f"\n\n[truncated: only the first {_MAX_IMAGE_OCR_PAGES} "
+                    f"of {n_frames} pages were OCR'd]"
+                )
+            if not any_text:
+                if skipped_pages or budget_notice:
+                    # #428 + #432: nothing was extracted AND some pages were
+                    # never read -- that is a failure, not a "no text" image.
+                    if any_timeout or budget_notice:
+                        raise _ocr_timeout_error(original_filename, limits)
+                    raise _image_too_large_error(original_filename, limits)
+                logger.warning(
+                    "OCR produced no text for multi-page image; returning placeholder",
+                    filename=original_filename,
+                )
+                return placeholder + notice
+            return "\n\n".join(page_parts) + notice
+
+        # Single frame: check the header size before anything is decoded.
+        if _pixel_count(image) > limits.max_image_pixels:
+            raise _image_too_large_error(original_filename, limits, _pixel_count(image))
+        try:
+            text, _elapsed = _ocr_page(
+                pytesseract,
+                ImageOps,
+                image,
+                timeout_seconds=min(limits.page_timeout_seconds, limits.document_timeout_seconds),
+                semaphore=semaphore,
+            )
+        except _OcrPageTimeoutError:
+            raise _ocr_timeout_error(original_filename, limits) from None
     except pytesseract.TesseractNotFoundError:
         logger.warning(
             "Tesseract binary not found; install the 'tesseract-ocr' system package. "
@@ -1090,13 +1638,27 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
             filename=original_filename,
         )
         return placeholder
+    except MemoryError:
+        # OOM must stay visible/retryable, never look like a bad file (#206).
+        raise
+    except ApplicationError:
+        # Already a deliberate, classified failure from the block above.
+        raise
     except Exception as e:
+        # #428: OCR is installed, so this is a real extraction failure (corrupt
+        # or undecodable image, tesseract crash). Fail the document instead of
+        # indexing the placeholder as if it were the image's content. Non-
+        # retryable: the same bytes fail the same way on every attempt.
         logger.warning(
-            "OCR failed for image; returning placeholder",
+            "OCR failed for image; failing document",
             filename=original_filename,
             error=str(e),
         )
-        return placeholder
+        raise ApplicationError(
+            f"Image OCR extraction failed for '{original_filename}': {e}",
+            type="ImageOcrFailed",
+            non_retryable=True,
+        ) from e
 
     if not text.strip():
         logger.warning(
@@ -1105,7 +1667,38 @@ def _extract_image_text(content: bytes, original_filename: str) -> str:
         )
         return placeholder
 
-    return text
+    return str(text)
+
+
+def _ocr_timeout_error(filename: str, limits: _OcrLimits) -> ApplicationError:
+    """#432: OCR ran out of time before extracting any text.
+
+    Non-retryable: a page that exceeds the limit once will exceed it again,
+    and retrying would burn the same CPU two more times.
+    """
+    return ApplicationError(
+        f"Image OCR extraction failed for '{filename}': OCR timed out before any "
+        f"text was extracted (per-page limit {limits.page_timeout_seconds}s, "
+        f"OCR_PAGE_TIMEOUT_SECONDS; per-document limit "
+        f"{limits.document_timeout_seconds}s, OCR_DOCUMENT_TIMEOUT_SECONDS). "
+        f"Split the file or raise the limits.",
+        type="ImageOcrTimeout",
+        non_retryable=True,
+    )
+
+
+def _image_too_large_error(
+    filename: str, limits: _OcrLimits, pixels: int | None = None
+) -> ApplicationError:
+    """#432: image (or every page with content) exceeds the pixel cap."""
+    size = f"{pixels} pixels " if pixels is not None else "pages "
+    return ApplicationError(
+        f"Image OCR extraction failed for '{filename}': {size}exceed "
+        f"OCR_MAX_IMAGE_PIXELS ({limits.max_image_pixels}). Downscale the image "
+        f"or raise OCR_MAX_IMAGE_PIXELS.",
+        type="ImageTooLarge",
+        non_retryable=True,
+    )
 
 
 def _extract_html_text(content: bytes) -> str:
@@ -1134,11 +1727,17 @@ def _extract_html_text(content: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _eml_attachment_label(part: email.message.EmailMessage) -> str:
+# Bounds on what one email can put in the document's metadata (#191).
+_MAX_ATTACHMENT_NAMES = 100
+_MAX_ATTACHMENT_NAME_CHARS = 255
+
+
+def _eml_attachment_label(part: email.message.MIMEPart) -> str:
     """A human-readable label for an EML attachment part, used only to name
-    what was elided -- never its content (#124: "silently including their
-    filenames as if they were content is not [defensible]" only applies to
-    dumping them into the body; a clearly labeled filename listing is fine).
+    what was elided -- never its content (#124).
+
+    The sender chooses this string, so it goes to metadata and never into the
+    searchable text (#191).
     """
     filename = part.get_filename()
     if filename:
@@ -1147,9 +1746,8 @@ def _eml_attachment_label(part: email.message.EmailMessage) -> str:
         # A forwarded/embedded email with no explicit filename -- label it
         # with its own Subject so it's still identifiable. Deliberately does
         # NOT look any deeper than this one header: #124 scopes nested
-        # message/rfc822 parts to "first level only", and `iter_attachments`
-        # below already only walks the OUTER message's immediate children,
-        # so this function never gets asked about a grandchild part.
+        # message/rfc822 parts to "first level only", and `_eml_attachments`
+        # never opens one, so this function is not asked about its parts.
         try:
             nested = part.get_payload(0)
             # get_payload(0) is typed to possibly return a raw `str` (the
@@ -1162,7 +1760,42 @@ def _eml_attachment_label(part: email.message.EmailMessage) -> str:
     return "(unnamed attachment)"
 
 
-def _extract_eml_text(content: bytes, filename: str) -> str:
+def _eml_attachments(
+    part: email.message.MIMEPart, body: Any, in_alternative: bool = False
+) -> Iterator[email.message.MIMEPart]:
+    """Every part whose content is left out of the text, at any MIME depth.
+
+    Mail clients nest attachments (Apple Mail puts them inside the HTML
+    alternative), which ``iter_attachments`` does not look into. Skipped: other
+    versions of the body, and images the HTML body shows inline. A forwarded
+    message counts as one attachment and is not opened.
+    """
+    in_related = part.get_content_subtype() == "related"
+    in_alternative = in_alternative or part.get_content_subtype() == "alternative"
+    for child in part.iter_parts():
+        # A multipart part can itself be the attachment, such as a saved message.
+        if child.get_content_maintype() == "multipart" and not child.is_attachment():
+            yield from _eml_attachments(child, body, in_alternative)
+        elif child is body:
+            continue
+        elif not child.is_attachment() and (
+            in_related or (in_alternative and child.get_content_maintype() == "text")
+        ):
+            continue
+        else:
+            yield child
+
+
+def _clean_attachment_name(name: str) -> str:
+    """Drop unprintable characters and bound the length.
+
+    NUL and lone surrogates, which a crafted header can contain, would make
+    PostgreSQL refuse the whole JSONB value and fail the document.
+    """
+    return "".join(c for c in name if c.isprintable())[:_MAX_ATTACHMENT_NAME_CHARS]
+
+
+def _extract_eml_text(content: bytes, filename: str) -> ExtractedDocument:
     """Extract text from an RFC 822 (.eml) email message (#124).
 
     An email is a tree, not a document -- three deliberate decisions:
@@ -1175,14 +1808,15 @@ def _extract_eml_text(content: bytes, filename: str) -> str:
        `email.policy.default`'s `EmailMessage.get_content()` already decodes
        quoted-printable/base64 Content-Transfer-Encoding and any declared
        charset for us -- no manual decode step needed here.
-    3. Attachments (v1): NOT extracted. Their filenames (and a count) are
-       recorded in a clearly labeled, separate section so an agent knows
-       content was elided -- this is explicitly NOT the same as silently
-       including filenames as if they were body content. Nested
-       message/rfc822 parts are inspected one level only: `iter_attachments`
-       walks the OUTER message's immediate children only, so an email
-       forwarded as an attachment is listed by name but never recursed into
-       for its own body/attachments.
+    3. Attachments (v1): NOT extracted. The text ends with their count, so an
+       agent knows content was elided; their names go to metadata as
+       ``{"attachments": {"count": N, "names": [...]}}``. A name is chosen by
+       the sender and can read like a statement, so in the text it could be
+       retrieved as something the email said (#191). The key is written even
+       for zero attachments, so re-ingesting replaces an older list. Nested
+       message/rfc822 parts are not opened: an email forwarded as an
+       attachment is listed by name but never recursed into for its own
+       body/attachments (see `_eml_attachments`).
 
     Raises nothing on its own for a missing body or missing headers -- an
     email with truly no headers, body, or attachments extracts to an empty
@@ -1212,7 +1846,7 @@ def _extract_eml_text(content: bytes, filename: str) -> str:
             body_text = raw_body
 
     attachments = (
-        [_eml_attachment_label(part) for part in msg.iter_attachments()]
+        [_eml_attachment_label(part) for part in _eml_attachments(msg, body_part)]
         if msg.is_multipart()
         else []
     )
@@ -1223,11 +1857,66 @@ def _extract_eml_text(content: bytes, filename: str) -> str:
     if body_text.strip():
         sections.append(body_text.strip())
     if attachments:
-        sections.append(
-            f"[{len(attachments)} attachment(s) not extracted: {', '.join(attachments)}]"
-        )
+        sections.append(f"[{len(attachments)} attachment(s) not extracted]")
 
-    return "\n\n".join(sections)
+    names = [_clean_attachment_name(name) for name in attachments[:_MAX_ATTACHMENT_NAMES]]
+    return ExtractedDocument(
+        text="\n\n".join(sections),
+        metadata={"attachments": {"count": len(attachments), "names": names}},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Reading markup out of an uploaded ZIP container (EPUB, ODT)
+# ---------------------------------------------------------------------------
+
+# The upload size cap covers the compressed file only. These two budgets cover
+# what comes out of it, summed over every markup member read from one document
+# (a chapter listed twice in an EPUB spine counts twice).
+#
+# Bytes: far above a real book, whose markup is a few MB.
+_MAX_ZIP_MARKUP_BYTES = 20_000_000
+# Tags: parsed markup costs memory per element, not per byte.
+_MAX_ZIP_MARKUP_TAGS = 1_000_000
+
+
+class _ZipMarkupReader:
+    """Reads markup members of one ZIP container within a shared budget.
+
+    Counts the bytes that really come out of the decompressor, never the size
+    the archive declares, which the uploader controls. Over budget is a
+    non-retryable failure: the same bytes fail the same way every time.
+    """
+
+    def __init__(self, zf: zipfile.ZipFile, kind: str, filename: str) -> None:
+        self._zf = zf
+        self._kind = kind
+        self._filename = filename
+        self._bytes_left = _MAX_ZIP_MARKUP_BYTES
+        self._tags_left = _MAX_ZIP_MARKUP_TAGS
+
+    def read(self, name: str) -> bytes:
+        """Return the member's bytes. Raises KeyError if it does not exist."""
+        info = self._zf.getinfo(name)
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            # EPUB and ODF allow only these two, and `ZipExtFile.read(n)`
+            # bounds the output of only these two.
+            raise self._error("uses an unsupported compression method", "UnsupportedCompression")
+
+        with self._zf.open(info) as member:
+            data = member.read(self._bytes_left + 1)
+        self._bytes_left -= len(data)
+        self._tags_left -= data.count(b"<")
+        if self._bytes_left < 0 or self._tags_left < 0:
+            raise self._error("expands to more content than can be extracted", "ExpandedTooLarge")
+        return data
+
+    def _error(self, reason: str, error_type: str) -> ApplicationError:
+        return ApplicationError(
+            f"{self._kind.upper()} extraction failed: '{self._filename}' {reason}",
+            type=f"{self._kind}{error_type}",
+            non_retryable=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1262,8 +1951,9 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
       META-INF/encryption.xml manifest -- its mere presence means the
       referenced resources cannot be read as plain XHTML, so this is
       checked and rejected BEFORE attempting to parse any chapter.
+    - Markup that expands past the `_ZipMarkupReader` budget.
 
-    All ten failure sites below raise a non-retryable ``ApplicationError``
+    All of these failure sites below raise a non-retryable ``ApplicationError``
     rather than a bare exception (#206, same reasoning already applied to
     PDF/JSON/XLSX/PPTX/DOCX in this module -- see `_extract_pdf_text`):
     every one is a pure function of `content`'s bytes, so it fails
@@ -1307,8 +1997,9 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
             non_retryable=True,
         )
 
+    reader = _ZipMarkupReader(zf, "Epub", filename)
     try:
-        container_xml = zf.read("META-INF/container.xml")
+        container_xml = reader.read("META-INF/container.xml")
     except KeyError as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' is not a valid EPUB: "
@@ -1318,8 +2009,8 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        container_root = ET.fromstring(container_xml)  # nosec B314 -- see import note
-    except ET.ParseError as e:
+        container_root = defusedxml.ElementTree.fromstring(container_xml)
+    except (defusedxml.ElementTree.ParseError, DefusedXmlException) as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' has an unparseable META-INF/container.xml: {e}",
             type="EpubUnparseableContainerXml",
@@ -1336,7 +2027,7 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
     opf_path = rootfile.attrib["full-path"]
 
     try:
-        opf_xml = zf.read(opf_path)
+        opf_xml = reader.read(opf_path)
     except KeyError as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' is not a valid EPUB: "
@@ -1346,8 +2037,8 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        opf_root = ET.fromstring(opf_xml)  # nosec B314 -- see import note
-    except ET.ParseError as e:
+        opf_root = defusedxml.ElementTree.fromstring(opf_xml)
+    except (defusedxml.ElementTree.ParseError, DefusedXmlException) as e:
         raise ApplicationError(
             f"EPUB extraction failed: '{filename}' has an unparseable content.opf: {e}",
             type="EpubUnparseableContentOpf",
@@ -1403,11 +2094,11 @@ def _extract_epub_text(content: bytes, filename: str) -> str:
         # Manifest hrefs are URL references (EPUB OPF spec): spaces and
         # non-ASCII characters are percent-encoded (e.g. "chapter%201.xhtml"
         # for a zip member literally named "chapter 1.xhtml"). Without
-        # unquoting, zf.read() misses the real member and this chapter is
+        # unquoting, reader.read() misses the real member and this chapter is
         # silently dropped (#125 review blocker 1).
         href = unquote(item.get("href", ""))
         try:
-            chapter_bytes = zf.read(opf_dir + href)
+            chapter_bytes = reader.read(opf_dir + href)
         except KeyError:
             logger.warning(
                 "EPUB manifest references a zip member that does not exist -- "
@@ -1585,9 +2276,11 @@ _ODF_PARAGRAPH_TAGS = frozenset({f"{{{_ODF_TEXT_NS}}}p", f"{{{_ODF_TEXT_NS}}}h"}
 # defect: "Word with spacing" indexed as three lines).
 _ODF_SPACE_TAG = f"{{{_ODF_TEXT_NS}}}s"
 _ODF_TAB_TAG = f"{{{_ODF_TEXT_NS}}}tab"
+# Longer runs of spaces are cut to this; the width carries no meaning in text.
+_MAX_ODF_SPACE_RUN = 100
 
 
-def _odf_extract_text(element: ET.Element) -> list[str]:
+def _odf_extract_text(element: Any) -> list[str]:
     """Recursively collect real body text fragments from an ODF element
     tree, in document order -- excluding `_ODF_EXCLUDED_TAGS` subtrees
     entirely and translating whitespace elements to literal whitespace
@@ -1601,7 +2294,7 @@ def _odf_extract_text(element: ET.Element) -> list[str]:
         # text:c (the repeat count) is itself namespaced -- prefixed XML
         # attributes carry their prefix's namespace, unlike unprefixed ones.
         count = int(element.get(f"{{{_ODF_TEXT_NS}}}c", "1") or "1")
-        return [" " * count]
+        return [" " * min(count, _MAX_ODF_SPACE_RUN)]
     if element.tag == _ODF_TAB_TAG:
         return ["\t"]
 
@@ -1636,7 +2329,8 @@ def _extract_odt_text(content: bytes, filename: str) -> str:
             (also the exact signal for a DOCX payload mislabeled as ODT --
             DOCX has `word/document.xml`, not `content.xml`, at its root),
             `content.xml` is unparseable XML, no `office:body/office:text`
-            element exists, or the walk yields no text at all. All six are
+            element exists, `content.xml` expands past the
+            `_ZipMarkupReader` budget, or the walk yields no text at all. All are
             deterministic given fixed `content` bytes (#206, same fix shape
             as PDF/JSON/XLSX/PPTX/DOCX/EPUB above) -- a bare `RuntimeError`
             here was retried 3x by Temporal's default RetryPolicy for an
@@ -1661,7 +2355,7 @@ def _extract_odt_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        content_xml = zf.read("content.xml")
+        content_xml = _ZipMarkupReader(zf, "Odt", filename).read("content.xml")
     except KeyError as e:
         # Also the exact signal for "extension says .odt but the zip is
         # actually a different OOXML/ZIP payload (e.g. DOCX)": a real ODT
@@ -1683,8 +2377,8 @@ def _extract_odt_text(content: bytes, filename: str) -> str:
         ) from e
 
     try:
-        root = ET.fromstring(content_xml)  # nosec B314 -- see import note
-    except ET.ParseError as e:
+        root = defusedxml.ElementTree.fromstring(content_xml)
+    except (defusedxml.ElementTree.ParseError, DefusedXmlException) as e:
         raise ApplicationError(
             f"ODT extraction failed: '{filename}' has an unparseable content.xml: {e}",
             type="OdtUnparseableContentXml",
@@ -1880,3 +2574,375 @@ def _extract_subtitle_text(content: bytes, filename: str) -> str:
             parts.append(_timestamp_to_marker(start_timestamp))
         parts.append(cue_text)
     return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# #128: audio ASR behind optional `asr` extra (faster-whisper)
+# ---------------------------------------------------------------------------
+
+# Process-level singleton so every audio file does not re-download / re-load
+# the Whisper weights (Sprint 0: warm load ~2s vs cold ~30s + download).
+# Cleared in tests via `extract_module._asr_model = None`.
+_asr_model = None
+_asr_model_key: tuple[str, str, str] | None = None
+_asr_model_lock = threading.Lock()
+
+# One transcription at a time: each already uses several CPU threads, and a
+# dedicated pool keeps queued audio from occupying the default to_thread pool.
+# #429: the workflow schedules audio on its own task queue whose worker takes
+# one activity at a time (src/temporal/task_queues.py), so audio normally
+# waits on the Temporal server, not here. This pool still serialises any
+# audio that reaches the main queue (histories from before #429).
+_asr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
+
+# #429: how often extract_text heartbeats while audio is queued or
+# transcribing. The workflow sets heartbeat_timeout to 2 minutes for audio;
+# Temporal's SDK also throttles sends, so this only needs to be well under it.
+_ASR_HEARTBEAT_INTERVAL_SECONDS: float = 15.0
+
+
+class _AsrProgress:
+    """Transcription progress, written by the ASR thread, read by heartbeats.
+
+    Plain attribute writes of immutable values; the heartbeat loop only
+    needs a recent snapshot, not a consistent one.
+    """
+
+    def __init__(self) -> None:
+        self.phase = "queued"
+        self.segments = 0
+        self.audio_seconds = 0.0
+        # Set from the event loop on cancellation; polled by the ASR thread
+        # between Whisper segments so a RUNNING transcription stops early.
+        self.cancel_event = threading.Event()
+
+    def start_transcribing(self) -> None:
+        self.phase = "transcribing"
+
+    def record_segment(self, end_seconds: float) -> None:
+        """Called once per Whisper segment with the segment's end time."""
+        self.segments += 1
+        self.audio_seconds = float(end_seconds)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "phase": self.phase,
+            "segments": self.segments,
+            "audio_seconds": self.audio_seconds,
+        }
+
+
+# Hands the current file's progress object to `_extract_audio_text` without
+# changing the EXTRACTORS (content, filename) signature: the context is
+# copied into the ASR thread by `_run_asr_with_heartbeat`.
+_asr_progress_var: contextvars.ContextVar[_AsrProgress | None] = contextvars.ContextVar(
+    "asr_progress", default=None
+)
+
+
+def _heartbeat(details: dict[str, Any]) -> None:
+    """Send a Temporal heartbeat; a no-op outside an activity (tests, scripts)."""
+    if activity.in_activity():
+        activity.heartbeat(details)
+
+
+def _is_audio_asr(input: ExtractTextInput) -> bool:
+    """True when this file takes the ASR path (same resolution as the workflow)."""
+    try:
+        extractor = _resolve_extractor(input.content_type.lower(), input.original_filename)
+    except Exception:  # noqa: BLE001 - unsupported types fail later with the real error
+        return False
+    return extractor is EXTRACTORS["audio_asr"]
+
+
+async def _run_blocking_with_heartbeat(func: Callable[..., Any], *args: Any) -> Any:
+    """Run a blocking call on a thread, heartbeating until it finishes (#429)."""
+    _heartbeat(_AsrProgress().snapshot())
+    task = asyncio.ensure_future(asyncio.to_thread(func, *args))
+    while True:
+        done, _pending = await asyncio.wait({task}, timeout=_ASR_HEARTBEAT_INTERVAL_SECONDS)
+        if done:
+            return await task
+        _heartbeat(_AsrProgress().snapshot())
+
+
+async def _run_asr_with_heartbeat(
+    extractor: Callable[[bytes, str], str | ExtractedDocument], content: bytes, filename: str
+) -> str | ExtractedDocument:
+    """Run the ASR extractor on its thread and heartbeat until it finishes (#429).
+
+    Heartbeats start before the ASR thread picks the file up, so a file
+    queued behind another transcription is still reported alive, and carry
+    the per-segment progress the extractor records. They are sent from the
+    event loop, so they prove the worker process is alive (a crashed worker
+    is detected within heartbeat_timeout instead of the 60-minute
+    StartToClose); a transcription stuck inside Whisper is still bounded by
+    StartToClose and ASR_MAX_DURATION_SECONDS.
+    """
+    progress = _AsrProgress()
+    token = _asr_progress_var.set(progress)
+    try:
+        ctx = contextvars.copy_context()
+    finally:
+        _asr_progress_var.reset(token)
+    # First heartbeat before the file is handed to the ASR thread, so the
+    # activity is reported alive (phase "queued") from the very start.
+    _heartbeat(progress.snapshot())
+    future = asyncio.get_running_loop().run_in_executor(
+        _asr_executor, ctx.run, extractor, content, filename
+    )
+    try:
+        while True:
+            done, _pending = await asyncio.wait({future}, timeout=_ASR_HEARTBEAT_INTERVAL_SECONDS)
+            if done:
+                return await future
+            _heartbeat(progress.snapshot())
+    except asyncio.CancelledError:
+        # Cancelling this coroutine alone leaves the queued executor job alive,
+        # so cancelled audio would be transcribed later. Cancel removes it if
+        # it has not started; a running Whisper call cannot be interrupted.
+        progress.cancel_event.set()
+        future.cancel()
+        raise
+
+
+# Coarse citation markers every N seconds of audio (time-based, not every
+# Whisper segment — segment count varies wildly with speaking rate, while
+# wall-clock buckets stay citable the same way #127's [t=MM:SS] markers are).
+_ASR_MARKER_EVERY_SECONDS = 30
+
+
+def _seconds_to_asr_marker(seconds: float) -> str:
+    """Format a Whisper segment start (seconds) as ``[t=MM:SS]`` (#128).
+
+    Matches #127's MM:SS shape: hours fold into minutes (90 min → ``90:00``).
+    """
+    total = max(0, int(seconds))
+    minutes = total // 60
+    secs = total % 60
+    return f"[t={minutes:02d}:{secs:02d}]"
+
+
+def _format_asr_transcript(
+    segments,
+    on_segment: Callable[[float], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> str:
+    """Join segment texts with a ``[t=MM:SS]`` marker every ~30s of audio.
+
+    ``segments`` is faster-whisper's lazy generator: each item is decoded as
+    it is pulled, so ``on_segment(end_seconds)`` fires as transcription
+    progresses (#429 heartbeat details).
+    """
+    parts: list[str] = []
+    last_bucket = -1
+    for seg in segments:
+        if should_stop is not None and should_stop():
+            # Cancelled (#429): the caller discards this partial result.
+            break
+        if on_segment is not None:
+            on_segment(float(getattr(seg, "end", 0.0) or 0.0))
+        text = (getattr(seg, "text", None) or "").strip()
+        if not text:
+            continue
+        start = float(getattr(seg, "start", 0.0) or 0.0)
+        bucket = int(start // _ASR_MARKER_EVERY_SECONDS)
+        if bucket != last_bucket:
+            parts.append(_seconds_to_asr_marker(start))
+            last_bucket = bucket
+        parts.append(text)
+    return " ".join(parts)
+
+
+def _probe_audio_duration_seconds(path: str) -> float | None:
+    """Best-effort duration via PyAV before Whisper runs (early cost guard).
+
+    Returns None when duration cannot be read — caller falls back to
+    ``TranscriptionInfo.duration`` after ``transcribe`` returns.
+    """
+    try:
+        import av
+    except ImportError:
+        return None
+    try:
+        with av.open(path) as container:
+            if container.duration is None:
+                return None
+            # container.duration is in av.time_base units (microseconds).
+            # av.time_base is the int 1_000_000, so divide (not multiply).
+            return float(container.duration) / float(av.time_base)
+    except MemoryError:
+        # OOM must stay visible/retryable, never look like "unknown duration" (#206).
+        raise
+    except Exception:
+        return None
+
+
+def _get_asr_model():
+    """Lazy-load ``faster_whisper.WhisperModel`` once per process.
+
+    Reloads if ``ASR_MODEL_SIZE`` / device / compute_type change (rare).
+    """
+    global _asr_model, _asr_model_key
+    from src.config.settings import get_settings
+
+    settings = get_settings()
+    key = (settings.asr_model_size, settings.asr_device, settings.asr_compute_type)
+    with _asr_model_lock:
+        if _asr_model is not None and _asr_model_key == key:
+            return _asr_model
+
+        from faster_whisper import WhisperModel
+
+        _asr_model = WhisperModel(
+            settings.asr_model_size,
+            device=settings.asr_device,
+            compute_type=settings.asr_compute_type,
+        )
+        _asr_model_key = key
+        return _asr_model
+
+
+def _extract_audio_text(content: bytes, filename: str) -> str:
+    """Extract text from audio via optional ASR, or return a placeholder (#128).
+
+    Mirrors ``_extract_image_text`` (OCR): the ``asr`` extra
+    (``faster-whisper``) is optional. When the library is missing, or
+    transcription yields no text (e.g. silence), return
+    ``[audio: <name>, transcription unavailable]`` so the document still
+    flows through the pipeline instead of hard-failing.
+
+    #428: when the extra IS installed but fails, raise instead of returning
+    the placeholder, so the document is marked ``failed`` rather than
+    ``processed``:
+
+    - model load failure -> ``AsrModelLoadFailed``, retryable (a weights
+      download or cache problem may clear on the next attempt);
+    - transcription/decode failure (corrupt file) -> ``AudioTranscriptionFailed``,
+      non-retryable (the same bytes fail the same way every time).
+
+    Duration over ``ASR_MAX_DURATION_SECONDS`` raises a non-retryable
+    ``ApplicationError`` (document fails with an actionable message) — never
+    accept-then-garble a multi-hour recording. The cap is a compute guard, so
+    it applies only when the ``asr`` extra is installed: without it nothing is
+    decoded (PyAV ships with faster-whisper), and any length gets the
+    placeholder.
+
+    ``MemoryError`` is deliberately NOT caught -- an OOM must stay retryable
+    / visible rather than look like a successful empty transcript (#206).
+
+    Successful transcripts include coarse ``[t=MM:SS]`` markers every
+    ``_ASR_MARKER_EVERY_SECONDS`` of audio.
+    """
+    placeholder = f"[audio: {filename}, transcription unavailable]"
+
+    try:
+        from faster_whisper import WhisperModel  # noqa: F401 — presence check
+    except ImportError:
+        logger.warning(
+            "ASR libraries not available (install the 'asr' extra: faster-whisper); "
+            "returning placeholder for audio",
+            filename=filename,
+        )
+        return placeholder
+
+    try:
+        model = _get_asr_model()
+    except MemoryError:
+        raise
+    except Exception as e:
+        # #428: the extra is installed, so a load failure is a real failure,
+        # not "ASR unavailable". Retryable on purpose: a failed weights
+        # download or a transient cache/filesystem error can succeed next time.
+        logger.warning(
+            "ASR model load failed; failing extraction attempt",
+            filename=filename,
+            error=str(e),
+        )
+        raise ApplicationError(
+            f"Audio extraction failed for '{filename}': ASR model could not be loaded: {e}",
+            type="AsrModelLoadFailed",
+            non_retryable=False,
+        ) from e
+
+    from src.config.settings import get_settings
+
+    max_duration = get_settings().asr_max_duration_seconds
+
+    # faster-whisper wants a filesystem path (or ndarray). Write a temp file
+    # so we never require callers to stage audio themselves.
+    import tempfile
+    from pathlib import Path
+
+    suffix = Path(filename).suffix.lower() or ".bin"
+    tmp_path: str | None = None
+    parts: list[str] = []
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+
+        probed = _probe_audio_duration_seconds(tmp_path)
+        if probed is not None and probed > max_duration:
+            raise ApplicationError(
+                f"Audio duration ({probed:.0f}s) exceeds the "
+                f"{max_duration}s limit for '{filename}'. "
+                f"Trim the recording or raise ASR_MAX_DURATION_SECONDS.",
+                type="AudioDurationExceeded",
+                non_retryable=True,
+            )
+
+        try:
+            # #429: report progress to the heartbeat loop, when there is one.
+            progress = _asr_progress_var.get()
+            if progress is not None:
+                progress.start_transcribing()
+            segments, info = model.transcribe(tmp_path, beam_size=1)
+            duration = getattr(info, "duration", None)
+            if duration is not None and float(duration) > max_duration:
+                raise ApplicationError(
+                    f"Audio duration ({float(duration):.0f}s) exceeds the "
+                    f"{max_duration}s limit for '{filename}'. "
+                    f"Trim the recording or raise ASR_MAX_DURATION_SECONDS.",
+                    type="AudioDurationExceeded",
+                    non_retryable=True,
+                )
+            transcript = _format_asr_transcript(
+                segments,
+                on_segment=progress.record_segment if progress is not None else None,
+                should_stop=progress.cancel_event.is_set if progress is not None else None,
+            )
+            if transcript:
+                parts = [transcript]
+        except ApplicationError:
+            raise
+        except MemoryError:
+            raise
+        except Exception as e:
+            # #428: corrupt or undecodable audio. Fail the document with the
+            # cause instead of indexing the placeholder as its content.
+            logger.warning(
+                "ASR transcription failed; failing document",
+                filename=filename,
+                error=str(e),
+            )
+            raise ApplicationError(
+                f"Audio extraction failed for '{filename}': transcription error: {e}",
+                type="AudioTranscriptionFailed",
+                non_retryable=True,
+            ) from e
+    finally:
+        if tmp_path is not None:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Failed to remove ASR temp file", path=tmp_path)
+
+    if not parts:
+        logger.warning(
+            "ASR produced no text for audio; returning placeholder",
+            filename=filename,
+        )
+        return placeholder
+
+    return parts[0]

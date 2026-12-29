@@ -23,17 +23,25 @@ from temporalio.exceptions import ApplicationError
 # Import directly from submodules (not through __init__.py) to avoid
 # sandbox import issues where nested package imports may fail silently.
 with workflow.unsafe.imports_passed_through():
+    from inh_contracts.file_types import get_spec_for_upload
+
     from src.temporal.activities.chunk import chunk_text
     from src.temporal.activities.cleanup import cleanup_staging
     from src.temporal.activities.completion import publish_completion
-    from src.temporal.activities.dead_letter import record_dead_letter, resolve_dead_letter_jobs
+    from src.temporal.activities.dead_letter import (
+        check_dead_letter_replay,
+        record_dead_letter,
+        resolve_dead_letter_jobs,
+    )
     from src.temporal.activities.extract import extract_text
     from src.temporal.activities.fetch import fetch_document
     from src.temporal.activities.status import create_pending_document, set_document_status
     from src.temporal.activities.store import store_in_postgresql, store_in_weaviate
+    from src.temporal.activities.tagging import tag_chunks
     from src.temporal.activities.tenant import ensure_tenant_ready, update_workspace_stats
     from src.temporal.document_failure import DOCUMENT_INGESTION_FAILED_TYPE
     from src.temporal.models import (
+        PUBLISH_COMPLETION_MAX_ATTEMPTS,
         ChunkTextInput,
         CleanupStagingInput,
         CreatePendingDocumentInput,
@@ -46,10 +54,15 @@ with workflow.unsafe.imports_passed_through():
         ResolveDeadLetterJobsInput,
         SetDocumentStatusInput,
         StoreDocumentInput,
+        TagChunksInput,
         UpdateStatsInput,
         WorkflowResult,
     )
-    from src.temporal.weaviate_store_budget import weaviate_store_timeout
+    from src.temporal.task_queues import asr_task_queue, ocr_task_queue
+    from src.temporal.weaviate_store_budget import (
+        weaviate_store_heartbeat_timeout,
+        weaviate_store_timeout,
+    )
 
 
 def _document_failure(message: str) -> ApplicationError:
@@ -59,6 +72,69 @@ def _document_failure(message: str) -> ApplicationError:
         type=DOCUMENT_INGESTION_FAILED_TYPE,
         non_retryable=True,
     )
+
+
+def _is_audio_content_type(content_type: str, filename: str = "") -> bool:
+    """True for audio uploads (parameters such as ``; charset=`` ignored).
+
+    ``audio/*`` content types, plus a generic content type (e.g.
+    ``application/octet-stream``) whose ``filename`` extension resolves to the
+    ASR extractor -- the same ``get_spec_for_upload`` resolution extract_text
+    uses, so queue routing and timeout cannot disagree with extraction. Pure
+    and deterministic (no I/O), so safe inside the workflow.
+    """
+    if content_type.split(";", 1)[0].strip().lower().startswith("audio/"):
+        return True
+    spec = get_spec_for_upload(content_type, filename) if filename else None
+    return spec is not None and spec.extractor == "audio_asr"
+
+
+def _is_ocr_image(content_type: str, filename: str = "") -> bool:
+    """True for uploads that extract_text sends to image OCR (#446).
+
+    Uses the same lookup as extract_text, so routing and extraction agree.
+    """
+    spec = get_spec_for_upload(content_type, filename)
+    return spec is not None and spec.extractor == "image_ocr"
+
+
+def _extract_timeout_for_content_type(content_type: str, filename: str = "") -> timedelta:
+    """Activity start_to_close timeout for extract_text (#128).
+
+    Audio ASR on CPU can run far longer than the 5-minute default (Sprint 0
+    timings). Pure function of workflow input so Temporal determinism is
+    preserved — no settings reads inside the workflow sandbox.
+    """
+    if _is_audio_content_type(content_type, filename):
+        return timedelta(minutes=60)
+    return timedelta(minutes=5)
+
+
+# fetch_document can miss right after upload on S3-compatible stores with
+# read-after-write lag (#415). Backoff 2+4+8+16+30s gives a ~60s window, so a
+# transient miss succeeds on retry; dead-letter and the failed completion are
+# only produced after the FINAL attempt fails.
+FETCH_RETRY_POLICY = RetryPolicy(
+    maximum_attempts=6,
+    initial_interval=timedelta(seconds=2),
+    maximum_interval=timedelta(seconds=30),
+    backoff_coefficient=2.0,
+)
+
+# #429: marker recorded in the history of runs that schedule audio
+# extract_text on the ASR task queue. Runs started before this change replay
+# without it and keep their original activity options (deterministic replay).
+_ASR_TASK_QUEUE_PATCH_ID = "asr-task-queue-429"
+
+# #370: a dead-letter replay checks its job before it touches the document.
+_REPLAY_CHECK_PATCH_ID = "dead-letter-replay-check-370"
+# #446: same, for image extract_text on the OCR task queue.
+_OCR_TASK_QUEUE_PATCH_ID = "ocr-task-queue-446"
+
+# #429: extract_text heartbeats every ~15s while audio is queued or
+# transcribing; a worker that dies mid-transcription is noticed after this
+# instead of after the 60-minute StartToClose.
+_AUDIO_EXTRACT_HEARTBEAT_TIMEOUT = timedelta(minutes=2)
 
 
 @workflow.defn
@@ -175,6 +251,14 @@ class DocumentIngestionWorkflow:
             "storage_bucket": input.storage_bucket,
             "storage_url": input.storage_url,
             "timestamp": input.timestamp,
+            # A retry must keep the per-document chunking override (#198) and
+            # the producer trace id (#411), or it silently changes behaviour.
+            "chunking_strategy": input.chunking_strategy,
+            "correlation_id": input.correlation_id,
+            # Same for the uploader and the source link: without them a retried
+            # document lost both (#370).
+            "uploaded_by": input.uploaded_by,
+            "source_url": input.source_url,
         }
 
     async def _record_dead_letter_best_effort(
@@ -302,10 +386,13 @@ class DocumentIngestionWorkflow:
                     chunks_created=chunks_created,
                     error=error,
                     processing_time_ms=processing_time_ms,
+                    # Echo the upload request's trace id (#411). Activity
+                    # input only, so this is replay-safe.
+                    correlation_id=input.correlation_id,
                 ),
                 start_to_close_timeout=timedelta(seconds=15),
                 retry_policy=RetryPolicy(
-                    maximum_attempts=3,
+                    maximum_attempts=PUBLISH_COMPLETION_MAX_ATTEMPTS,
                     initial_interval=timedelta(seconds=1),
                     maximum_interval=timedelta(seconds=10),
                     backoff_coefficient=2.0,
@@ -337,6 +424,27 @@ class DocumentIngestionWorkflow:
         # raise so Temporal close status is Failed (not Completed with a
         # success=False payload that monitoring never looks at).
         terminal_failure: ApplicationError | None = None
+
+        # Must come before the claim below, which overwrites who owned the
+        # document. Deliberately outside the try: an outdated replay changes
+        # nothing, and a new dead-letter row here would make the old payload look
+        # current. If the check itself cannot run, the workflow fails and the job
+        # stays 'retrying', so it can be retried again.
+        if input.dead_letter_job_id is not None and workflow.patched(_REPLAY_CHECK_PATCH_ID):
+            stop_reason = await workflow.execute_activity(
+                check_dead_letter_replay,
+                input.dead_letter_job_id,
+                start_to_close_timeout=timedelta(seconds=15),
+                schedule_to_close_timeout=timedelta(minutes=10),
+                retry_policy=RetryPolicy(maximum_interval=timedelta(seconds=30)),
+            )
+            if stop_reason:
+                workflow.logger.info(f"Dead-letter replay stopped: {stop_reason}")
+                return WorkflowResult(
+                    document_id=input.document_id,
+                    success=False,
+                    error=f"Replay stopped: {stop_reason}",
+                )
 
         try:
             # Create a minimal 'processing' row up front so the document is
@@ -381,6 +489,7 @@ class DocumentIngestionWorkflow:
                         workflow_start_time=workflow_start_time,
                         storage_bucket=input.storage_bucket,
                         storage_url=input.storage_url,
+                        uploaded_by=input.uploaded_by,
                     ),
                     start_to_close_timeout=timedelta(seconds=15),
                     retry_policy=RetryPolicy(
@@ -441,18 +550,31 @@ class DocumentIngestionWorkflow:
                     workspace_id=input.workspace_id,
                 ),
                 start_to_close_timeout=timedelta(minutes=2),
-                retry_policy=RetryPolicy(
-                    maximum_attempts=3,
-                    initial_interval=timedelta(seconds=2),
-                    maximum_interval=timedelta(seconds=30),
-                    backoff_coefficient=2.0,
-                ),
+                retry_policy=FETCH_RETRY_POLICY,
             )
 
             self._progress_percent = 30
 
             # Step 3: Extract text from document (50%)
             self._current_step = "extracting_text"
+
+            # #429: audio goes to the dedicated ASR task queue (see
+            # src/temporal/task_queues.py) with a heartbeat_timeout. #446:
+            # images go to the OCR one. Each patch marker is consulted only
+            # for its own file type, so other histories are unchanged.
+            # None = Temporal's default (the workflow's own task queue, no
+            # heartbeat timeout), i.e. exactly the pre-#429 options.
+            extract_task_queue: str | None = None
+            extract_heartbeat_timeout: timedelta | None = None
+            if _is_audio_content_type(
+                input.content_type, input.original_filename
+            ) and workflow.patched(_ASR_TASK_QUEUE_PATCH_ID):
+                extract_task_queue = asr_task_queue(workflow.info().task_queue)
+                extract_heartbeat_timeout = _AUDIO_EXTRACT_HEARTBEAT_TIMEOUT
+            elif _is_ocr_image(input.content_type, input.original_filename) and workflow.patched(
+                _OCR_TASK_QUEUE_PATCH_ID
+            ):
+                extract_task_queue = ocr_task_queue(workflow.info().task_queue)
 
             extract_output = await workflow.execute_activity(
                 extract_text,
@@ -467,13 +589,17 @@ class DocumentIngestionWorkflow:
                     document_id=input.document_id,
                     workspace_id=input.workspace_id,
                 ),
-                start_to_close_timeout=timedelta(minutes=5),
+                start_to_close_timeout=_extract_timeout_for_content_type(
+                    input.content_type, input.original_filename
+                ),
                 retry_policy=RetryPolicy(
                     maximum_attempts=3,
                     initial_interval=timedelta(seconds=2),
                     maximum_interval=timedelta(seconds=30),
                     backoff_coefficient=2.0,
                 ),
+                task_queue=extract_task_queue,
+                heartbeat_timeout=extract_heartbeat_timeout,
             )
 
             self._progress_percent = 50
@@ -497,6 +623,9 @@ class DocumentIngestionWorkflow:
                     # the registry chunking_hint when no explicit per-document
                     # strategy override was given.
                     content_type=input.content_type,
+                    # Vertical pack (inherent#390): None for every workspace
+                    # that hasn't opted into one -- unchanged dispatch.
+                    vertical_pack=input.vertical_pack,
                 ),
                 start_to_close_timeout=timedelta(minutes=2),
                 retry_policy=RetryPolicy(
@@ -509,6 +638,30 @@ class DocumentIngestionWorkflow:
 
             self._chunks_created = chunk_output.chunk_count
             self._progress_percent = 60
+
+            # Step 4b: Tag chunks (inherent#390 item 4) -- runs AFTER chunking,
+            # only for a pack-bound workspace (vertical_pack is None for every
+            # other document, in which case tag_chunks is a documented no-op).
+            # Best-effort: a tagging failure must never fail the whole
+            # document, since the untagged chunks are still perfectly usable.
+            if input.vertical_pack:
+                try:
+                    await workflow.execute_activity(
+                        tag_chunks,
+                        TagChunksInput(
+                            workflow_run_id=workflow_run_id,
+                            document_id=input.document_id,
+                            vertical_pack=input.vertical_pack,
+                            document_metadata={"title": input.original_filename},
+                        ),
+                        start_to_close_timeout=timedelta(minutes=2),
+                        retry_policy=RetryPolicy(maximum_attempts=2),
+                    )
+                except Exception as tag_err:  # noqa: BLE001 - best-effort, see above
+                    workflow.logger.warning(
+                        "tag_chunks failed; continuing without tags",
+                        error=str(tag_err),
+                    )
 
             # Calculate processing time up to this point
             processing_time_ms = int((workflow.now() - start_time).total_seconds() * 1000)
@@ -530,6 +683,12 @@ class DocumentIngestionWorkflow:
                 text_length=extract_output.text_length,
                 processing_time_ms=processing_time_ms,
                 tenant_id=self._tenant_id,
+                uploaded_by=input.uploaded_by,
+                # Source link (inherent#391): carried through to the store
+                # activities unchanged.
+                source_url=input.source_url,
+                # None for a run whose extract_text result predates this field.
+                metadata=extract_output.metadata,
             )
 
             # Execute PostgreSQL and Weaviate storage in parallel
@@ -548,10 +707,18 @@ class DocumentIngestionWorkflow:
             # #228: budget scales with chunk count (embedding is O(batches)).
             # #229: longer initial interval spreads thundering-herd retries when
             # the TEI sidecar is saturated (Temporal also applies ~20% jitter).
+            # #298: heartbeat_timeout pairs with per-batch heartbeating inside
+            # the activity (weaviate.store_chunks_with_tenant) so a worker that
+            # stops making progress is caught in roughly one batch's worst-case
+            # retry window, independent of how large start_to_close_timeout is
+            # for this document. That is what makes it safe to budget
+            # start_to_close_timeout for large documents actually finishing
+            # (STORE_MAX_TIMEOUT_SECONDS) rather than for bounding a hang.
             wv_task = workflow.execute_activity(
                 store_in_weaviate,
                 store_input,
                 start_to_close_timeout=weaviate_store_timeout(chunk_output.chunk_count),
+                heartbeat_timeout=weaviate_store_heartbeat_timeout(),
                 retry_policy=RetryPolicy(
                     maximum_attempts=5,
                     initial_interval=timedelta(seconds=5),

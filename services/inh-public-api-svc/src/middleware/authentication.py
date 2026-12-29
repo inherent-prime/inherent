@@ -17,7 +17,7 @@ from src.utils import get_logger
 logger = get_logger(__name__)
 
 # Paths that don't need auth resolution
-EXEMPT_PATHS = {"/health", "/health/ready", "/health/live", "/metrics"}
+EXEMPT_PATHS = {"/health", "/health/ready", "/health/live"}
 
 
 async def get_auth_service():
@@ -44,7 +44,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         request.state.api_key_info = None
         request.state.auth_error = False
 
-        # Skip exempt paths (health, metrics)
+        # Skip exempt paths (health)
         if request.url.path in EXEMPT_PATHS:
             return await call_next(request)
 

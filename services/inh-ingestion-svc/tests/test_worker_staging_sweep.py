@@ -50,14 +50,16 @@ class TestPeriodicStagingCleanup:
         settings = MagicMock()
         calls = 0
 
-        async def fake_cleanup(_settings):
+        async def fake_cleanup(_settings, _client):
             nonlocal calls
             calls += 1
 
         # A tiny interval so the test runs fast; real production uses
         # _STAGING_SWEEP_INTERVAL_SECONDS (15 minutes).
         with patch("src.temporal.worker._cleanup_stale_staging", side_effect=fake_cleanup):
-            task = asyncio.create_task(_periodic_staging_cleanup(settings, interval_seconds=0.01))
+            task = asyncio.create_task(
+                _periodic_staging_cleanup(settings, MagicMock(), interval_seconds=0.01)
+            )
             # Give the loop enough wall-clock time for several sweeps.
             await asyncio.sleep(0.06)
             task.cancel()
@@ -79,12 +81,14 @@ class TestPeriodicStagingCleanup:
         settings = MagicMock()
         calls = 0
 
-        async def fake_cleanup(_settings):
+        async def fake_cleanup(_settings, _client):
             nonlocal calls
             calls += 1
 
         with patch("src.temporal.worker._cleanup_stale_staging", side_effect=fake_cleanup):
-            task = asyncio.create_task(_periodic_staging_cleanup(settings, interval_seconds=10))
+            task = asyncio.create_task(
+                _periodic_staging_cleanup(settings, MagicMock(), interval_seconds=10)
+            )
             await asyncio.sleep(0)  # let the task start and hit its first sleep
             assert calls == 0
             task.cancel()
@@ -128,6 +132,7 @@ class TestTemporalWorkerManagerStagingSweepLifecycle:
 
         with (
             patch("src.temporal.shared_services.initialize", new=MagicMock()),
+            patch("src.temporal.shared_services.get_weaviate_service", new=MagicMock()),
             patch("src.temporal.shared_services.shutdown", new=MagicMock()),
             patch("src.temporal.worker._cleanup_stale_staging", new=AsyncMock()),
             patch("src.temporal.worker.create_temporal_client", new=AsyncMock()),
@@ -138,6 +143,9 @@ class TestTemporalWorkerManagerStagingSweepLifecycle:
 
             assert manager._staging_sweep_task is not None
             assert not manager._staging_sweep_task.done()
+            # #370: the dead-letter backlog gauge is refreshed the same way.
+            assert manager._dead_letter_task is not None
+            assert not manager._dead_letter_task.done()
 
             await manager.stop()
 
@@ -147,6 +155,7 @@ class TestTemporalWorkerManagerStagingSweepLifecycle:
 
         with (
             patch("src.temporal.shared_services.initialize", new=MagicMock()),
+            patch("src.temporal.shared_services.get_weaviate_service", new=MagicMock()),
             patch("src.temporal.shared_services.shutdown", new=MagicMock()),
             patch("src.temporal.worker._cleanup_stale_staging", new=AsyncMock()),
             patch("src.temporal.worker.create_temporal_client", new=AsyncMock()),
@@ -155,60 +164,64 @@ class TestTemporalWorkerManagerStagingSweepLifecycle:
         ):
             await manager.start()
             sweep_task = manager._staging_sweep_task
+            dead_letter_task = manager._dead_letter_task
             assert sweep_task is not None
 
             await manager.stop()
 
             assert sweep_task.done()
             assert manager._staging_sweep_task is None
+            assert dead_letter_task.cancelled()
+            assert manager._dead_letter_task is None
 
 
-# ---------------------------------------------------------------------------
-# run_worker: the audit-worker-setup failure path must also await the
-# cancellation, not just request it (#110 follow-up review item 7)
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("failing", ["create_audit_temporal_client", "_create_media_workers"])
+@pytest.mark.parametrize("entry", ["run_worker", "manager"])
+async def test_failed_start_leaves_no_maintenance_running(entry, failing):
+    """A retried start would otherwise run the clean-ups twice."""
+    settings = TestTemporalWorkerManagerStagingSweepLifecycle()._settings()
+    before = asyncio.all_tasks()
+
+    with (
+        patch("src.temporal.shared_services.initialize", new=MagicMock()),
+        patch("src.temporal.shared_services.get_weaviate_service", new=MagicMock()),
+        patch("src.temporal.shared_services.shutdown", new=MagicMock()),
+        patch("src.temporal.worker._cleanup_stale_staging", new=AsyncMock()),
+        patch("src.temporal.worker.create_temporal_client", new=AsyncMock()),
+        patch("src.temporal.worker.create_audit_temporal_client", new=AsyncMock()),
+        patch("src.temporal.worker._create_media_workers", new=MagicMock(return_value=[])),
+        patch("src.temporal.worker.Worker", new=MagicMock()),
+        patch(f"src.temporal.worker.{failing}", side_effect=RuntimeError("cannot start")),
+        pytest.raises(RuntimeError, match="cannot start"),
+    ):
+        if entry == "run_worker":
+            await run_worker(settings)
+        else:
+            await TemporalWorkerManager(settings).start()
+
+    assert asyncio.all_tasks() == before
 
 
-class TestRunWorkerAuditSetupFailureAwaitsSweepCancellation:
-    """If audit worker construction fails, run_worker cleans up and
-    re-raises. All THREE places this file cancels the sweep task must await
-    the cancellation the same way -- this one previously didn't."""
+async def test_stop_after_a_worker_crash_leaves_no_maintenance_running():
+    lifecycle = TestTemporalWorkerManagerStagingSweepLifecycle()
+    manager = TemporalWorkerManager(lifecycle._settings())
+    before = asyncio.all_tasks()
+    worker_class = lifecycle._mock_worker_class()
+    worker_class.return_value.__aenter__.side_effect = RuntimeError("worker crashed")
+    shutdown = MagicMock()
 
-    @pytest.mark.asyncio
-    async def test_sweep_task_is_done_after_audit_setup_failure(self):
-        settings = MagicMock()
-        settings.temporal_task_queue = "document-ingestion"
-        settings.temporal_audit_task_queue = "audit"
-        settings.temporal_max_concurrent_activities = 10
-        settings.temporal_max_concurrent_workflow_tasks = 10
+    with (
+        patch("src.temporal.shared_services.initialize", new=MagicMock()),
+        patch("src.temporal.shared_services.get_weaviate_service", new=MagicMock()),
+        patch("src.temporal.shared_services.shutdown", new=shutdown),
+        patch("src.temporal.worker._cleanup_stale_staging", new=AsyncMock()),
+        patch("src.temporal.worker.create_temporal_client", new=AsyncMock()),
+        patch("src.temporal.worker.create_audit_temporal_client", new=AsyncMock()),
+        patch("src.temporal.worker.Worker", new=worker_class),
+    ):
+        await manager.start()
+        with pytest.raises(RuntimeError, match="worker crashed"):
+            await manager.stop()
 
-        captured: dict[str, asyncio.Task] = {}
-        real_create_task = asyncio.create_task
-
-        def _capturing_create_task(coro, *a, **kw):
-            task = real_create_task(coro, *a, **kw)
-            captured["sweep_task"] = task
-            return task
-
-        with (
-            patch("src.temporal.shared_services.initialize", new=MagicMock()),
-            patch("src.temporal.shared_services.shutdown", new=MagicMock()),
-            patch("src.temporal.worker._cleanup_stale_staging", new=AsyncMock()),
-            patch("src.temporal.worker.create_temporal_client", new=AsyncMock()),
-            # Audit client construction fails -> the except branch this test
-            # targets.
-            patch(
-                "src.temporal.worker.create_audit_temporal_client",
-                new=AsyncMock(side_effect=RuntimeError("audit connect failed")),
-            ),
-            patch("src.temporal.worker.Worker", new=MagicMock()),
-            patch("asyncio.create_task", side_effect=_capturing_create_task),
-        ):
-            with pytest.raises(RuntimeError, match="audit connect failed"):
-                await run_worker(settings)
-
-        sweep_task = captured["sweep_task"]
-        # Awaited (not just cancel()-requested): by the time run_worker has
-        # re-raised, the task must already be fully done, not merely
-        # scheduled for cancellation.
-        assert sweep_task.done()
+    assert asyncio.all_tasks() == before
+    shutdown.assert_called_once()

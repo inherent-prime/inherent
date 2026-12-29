@@ -30,6 +30,9 @@ KNOWN_CATEGORIES = {
     "paraphrase",
     "abstention",
     "multi_doc_crowding",
+    "tabular",
+    "email",
+    "slides",
 }
 
 
@@ -77,9 +80,48 @@ def test_corpus_covers_oracle_style_categories(golden_corpus):
     """
     category = golden_corpus["category"]
     represented = set(category.values())
-    required = {"exact_id", "stale_version", "paraphrase", "abstention"}
+    required = {
+        "exact_id",
+        "stale_version",
+        "paraphrase",
+        "abstention",
+        "tabular",
+        "email",
+        "slides",
+    }
     missing = required - represented
     assert not missing, f"golden corpus is missing query categories: {missing}"
+
+
+def test_format_queries_name_the_answer_text(golden_corpus):
+    """Tabular/email/slides queries must say which text answers them (#199).
+
+    Each of these documents has its own topic, so finding the right document is
+    easy. Without the answer text, a chunking change that returns the wrong rows
+    of the right spreadsheet would not move any gated metric.
+    """
+    for qid, category in golden_corpus["category"].items():
+        if category in {"tabular", "email", "slides"}:
+            assert golden_corpus["answer"].get(qid), f"{qid} has no answer text"
+        if category == "abstention":
+            assert qid not in golden_corpus["answer"], f"{qid} cannot have an answer"
+
+
+def test_answer_text_is_not_in_the_query(golden_corpus):
+    """Text the query already names is found in chunks that do not answer it (#199).
+
+    "what is the status of expense EXP-2057" needs the status, not the id.
+    """
+    for qid, texts in golden_corpus["answer"].items():
+        query = golden_corpus["queries"][qid].lower()
+        for text in texts:
+            assert text.lower() not in query, f"{qid} answer {text!r} only repeats the query"
+
+
+def test_off_topic_queries_are_abstention_queries(golden_corpus):
+    assert golden_corpus["off_topic"], "corpus has no off-topic queries"
+    for qid in golden_corpus["off_topic"]:
+        assert golden_corpus["category"][qid] == "abstention"
 
 
 def test_metric_harness_perfect_ranking(golden_corpus):

@@ -114,6 +114,7 @@ def _run(
     import os
 
     env = dict(os.environ)
+    env.pop("SUITE_MAX_SKIP_PCT", None)  # set when this suite runs under release-check
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["STUB_EXIT_CODE"] = str(stub_exit_code)
     if junit_content is not None:

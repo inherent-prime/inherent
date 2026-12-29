@@ -33,43 +33,14 @@ import asyncio
 import sys
 from pathlib import Path
 
+from _operator_env import load_operator_env
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INGESTION_SVC = REPO_ROOT / "services" / "inh-ingestion-svc"
 
 
-def _load_repo_env() -> None:
-    """Load ``REPO_ROOT/.env`` into ``os.environ`` before constructing Settings.
-
-    Mirrors ``scripts/validate_env.py`` / ``scripts/check_index_consistency.py``
-    — same python-dotenv-first, minimal-parser-fallback approach, kept
-    consistent across all three operator scripts.
-    """
-    import os
-
-    env_path = REPO_ROOT / ".env"
-    if not env_path.exists():
-        return
-    try:
-        from dotenv import dotenv_values  # type: ignore[import-not-found]
-
-        for key, value in dotenv_values(env_path).items():
-            if value is not None and key not in os.environ:
-                os.environ[key] = value
-    except ImportError:
-        for raw in env_path.read_text().splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key, value = key.strip(), value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            if key and key not in os.environ:
-                os.environ[key] = value
-
-
 async def _main(args: argparse.Namespace) -> int:
-    _load_repo_env()
+    load_operator_env()
     sys.path.insert(0, str(INGESTION_SVC))
 
     from src.config.settings import get_settings

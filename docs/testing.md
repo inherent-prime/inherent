@@ -37,14 +37,30 @@ are normalized across all three services — see
 ## Postgres and what a local run actually covers
 
 `ci.yml` runs `service-checks` with a live Postgres service container. Locally,
-without Postgres up, both services' suites **skip** (not fail) every test
+without Postgres up, the ingestion suite **skips** (not fails) every test
 that needs a database connection, with reason `PostgreSQL not available` — a
 local `make test`/`make check` green does **not** mean the full offline suite
 ran. Measured on a laptop with no Postgres: `inh-ingestion-svc` alone shows
 **382 passed, 365 skipped** (357 of those skips are `PostgreSQL not
-available`). To run the full suite locally (matching CI), start Postgres
-first, e.g. `docker compose up -d postgres` or `make dev`, then re-run
-`uv run pytest` (or `make test`) against that database.
+available`). To run the full suite locally (matching CI), give the tests their
+own database on the Compose PostgreSQL. **Never point them at
+`knowledge_base`:** the ingestion tests delete `test_*` workspaces and their
+API keys and audit records.
+
+```bash
+docker compose up -d --wait postgres
+make test-db        # (re)creates the database inherent_test, applies all migrations
+export TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:15432/inherent_test
+export DATABASE_URL=$TEST_DATABASE_URL   # read by the public-api tests, which fail without it
+make test
+```
+
+`make test` prints how many tests ran and skipped per suite, and fails when a
+suite runs fewer than its floor. `make release-check` is strict: it runs
+`make test-db` itself and always uses that database, fails without PostgreSQL,
+and fails when a service or CLI suite skips more than 5% of its tests (#375).
+Root `tests/` may skip up to 30%: its skips are parametrized cases that do not
+apply to a given workflow job.
 
 ## Expected runtime
 
@@ -151,7 +167,7 @@ Each of these:
    a non-zero exit and an actionable message** ("Run `make dev` first")
    *before* pytest ever starts.
 2. Even once the stack passes that check, wraps the pytest invocation via
-   `scripts/dev/run-compose-suite.sh`, which reads pytest's own JUnit report
+   `scripts/dev/run-compose-suite.sh` (built on `run-suite.sh`), which reads pytest's own JUnit report
    and fails the target if it executed **zero** tests — i.e. every selected
    test skipped for some other reason (a partially-up stack, a marker
    expression that matched nothing, a fixture skip unrelated to
@@ -171,6 +187,33 @@ dispatch — not on pull requests, since it runs the full Compose suite plus
 the retrieval-eval hard gate and both services' benchmarks. See the
 [retrieval-eval gate](#retrieval-eval-gate-baseline-ratchet-and-trend-history-139)
 section below.
+
+**Real OCR and ASR lanes (#433):** a skipped test is a green check, so these
+lanes fail on any skip (they grep pytest's `-rs` report for `SKIPPED`).
+
+| Lane | Where | Installs | Runs |
+| --- | --- | --- | --- |
+| Real OCR | `ci.yml`, ingestion row (every PR) | `ocr` extra + `tesseract-ocr` (~20-30 s) | `tests/test_image_ocr.py` |
+| Real ASR | `integration.yml` `asr-integration` (main, nightly, dispatch) | `asr` extra, Whisper `tiny` (cached), stack with `docker-compose.asr.yml` | `TestRealWhisperTranscription`, then `test_compose_audio.py` with `INTEGRATION_EXPECT_ASR=1` |
+
+Locally: `uv sync --extra dev --extra ocr --extra asr --group dev` in
+`services/inh-ingestion-svc`, then
+`uv run pytest tests/test_image_ocr.py tests/test_audio_asr.py --no-cov -rs`.
+
+**Live rate-limit lane (#264):** the Compose lanes run with
+`RATE_LIMIT_ENABLED=false`, because their benchmarks exceed the limit. `ci.yml`
+(public-api row, every PR that changes more than docs) therefore runs
+`tests/integration/test_rate_limit_live.py`: it starts the real API process with
+tiny limits against real Valkey and PostgreSQL. It also fails on any skip.
+Locally, from `services/inh-public-api-svc`; it creates and drops its own
+database:
+
+```bash
+docker run -d --rm --name rate-limit-valkey -p 127.0.0.1:6399:6379 valkey/valkey:8-alpine
+RATE_LIMIT_E2E_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres \
+RATE_LIMIT_E2E_REDIS_URL=redis://localhost:6399 \
+  uv run pytest tests/integration/test_rate_limit_live.py --no-cov -rs
+```
 
 **PR-blocking smoke lane:** `.github/workflows/e2e-smoke.yml` — the `E2E
 smoke` required check, and the only live end-to-end signal a PR gets before
@@ -192,49 +235,20 @@ the slower live E2E suites (tenancy, lifecycle, event-durability) remains
 running in the post-merge lane; dead-letter recovery is the one suite that
 is entirely post-merge, none of it in `smoke`.
 
-**Laptop Hetzner VM (manual):** [getting-started/local-vm-test.md](getting-started/local-vm-test.md)
-— Terraform apply from your machine with Object Storage remote state, smoke
-`/health`, optional bootstrap and `pytest -m compose`. Destroy when done.
+**Published images:** the lanes above build from source. The pushed GHCR images
+and `docker-compose.release.yml` are smoke-tested together by the
+`verify-published` job in `publish.yml`, on every release and candidate, before
+the GitHub Release goes public. Not covered anywhere: the arm64 images, the
+`-asr` image and real-VM behaviour (see
+[releasing](maintainers/releasing.md#cutting-an-image-release)).
 
-**Hetzner production-path e2e: REMOVED.** `.github/workflows/hetzner-e2e.yml`
-is gone; end-to-end coverage now lives entirely in GitHub Actions via
-`integration.yml` (above), which runs the full Compose stack on the runner.
-
-Why it was removed rather than fixed: the lane had not produced a genuine pass
-since 2026-07-13, and its skip path reported **success** with every meaningful
-step skipped — so a green check meant either "fully verified" or "did nothing",
-indistinguishable without opening the run. v0.6.0 shipped believing it had e2e
-coverage it never had. A signal that can be silently absent is worse than no
-signal, because releasing.md pointed maintainers at it.
-
-Two real gaps it surfaced are worth remembering if the lane ever returns:
-
-- The **stdio** MCP test builds the server in-process on the runner and needs
-  direct datastore access (`localhost:15432` / `:27018` / `:18080`).
-  `docker-compose.release.yml` publishes no datastore ports and binds them to
-  `127.0.0.1` on the VM, so that test cannot work against release compose
-  without undoing that hardening. It is covered by `integration.yml`, which
-  runs dev compose on the runner itself.
-- `scripts/dev/bootstrap.sh` seeds the second tenancy principal only when
-  `SEED_PRINCIPAL_B=1` or `API_KEY` is the local dev default. Any lane using a
-  per-run key must set that flag or the cross-workspace isolation tests 401
-  instead of verifying anything.
-
-What GitHub Actions e2e does **not** cover, and is now untested in CI: the
-published GHCR images, `docker-compose.release.yml` itself (localhost-bound
-datastores, Weaviate API-key auth, required-secret guards), and any real-VM
-behaviour. Verify those manually before a release —
-[getting-started/local-vm-test.md](getting-started/local-vm-test.md) still
-provides a laptop Terraform path, and the published-image smoke check in
-[releasing](maintainers/releasing.md) still applies.
-
-- **Recover orphans:** `.github/workflows/hetzner-e2e-recover.yml` is retained
-  as a manual-dispatch cleanup tool for any leftover CI Terraform state.
-- **Local `act`:** see infra README § Local simulation and
-  [audit/act-hetzner-e2e-weaviate-401.md](audit/act-hetzner-e2e-weaviate-401.md).
-
-See [infra/README.md](https://github.com/inherent-prime/inherent/blob/main/infra/README.md#ci-e2e) and
-[releasing](maintainers/releasing.md#cutting-an-image-release).
+The stdio MCP test builds the server in-process and needs direct datastore
+access (`localhost:15432` / `:27018` / `:18080`), so it runs against dev
+compose only; release compose keeps datastores on `127.0.0.1` of the host.
+`scripts/dev/bootstrap.sh` seeds the second tenancy principal only when
+`SEED_PRINCIPAL_B=1` or `API_KEY` is the local dev default, so any lane using a
+per-run key must set that flag or the cross-workspace isolation tests 401
+instead of verifying anything.
 
 ## Markers
 
@@ -294,7 +308,7 @@ cd services/<svc> && uv run pytest -m 'compose and benchmark'
 ## Retrieval-eval gate, baseline ratchet, and trend history (#139)
 
 `test_compose_retrieval_regression.py` (`retrieval_eval` + `compose`) hard-gates
-on regression, not just reporting: any per-mode metric (recall@5/MRR/nDCG@5)
+on regression, not just reporting: any per-mode metric (recall@5/MRR/nDCG@5/answer@5)
 that drops more than its **effective tolerance** below the committed
 `corpus/retrieval_baseline.json` fails the build, via
 `tests/evals/eval_gate.py`. An absolute-floor backstop
@@ -333,6 +347,7 @@ query's rank change can produce in that metric's pooled average:
 | `mrr` | rank 1 → rank 2 | `0.5 / n` |
 | `recall@k` | gaining/losing one relevant doc | `1 / n` |
 | `ndcg@k` | top-2 positions swap | `(1 - 1/log2(3)) / n` |
+| `answer@k` | answer text gained or lost for one query | `1 / n_answer` (only the queries that name an `answer`) |
 
 **Why:** a fixed absolute tolerance can be finer than what a small corpus can
 actually resolve. With `n = 13` gated queries (the corpus size as of
@@ -361,6 +376,46 @@ doubling `n` to 26 halves every metric's derived tolerance. This is a
 standing incentive to keep expanding `corpus/qrels.jsonl`, not a one-time
 trade to forget about.
 
+### Blind-spot size after the 2026-08-19 corpus growth (#265)
+
+The corpus grew from **13 to 50 gated queries** — the prior 13 (q1–q12,
+q14) plus 37 new gated ones among `qrels.jsonl` q15–q53 (that range spans 39
+ids, of which q25/q26 are `abstention` and so do not count toward `n`) —
+which closes the window described above:
+
+| | `n = 13` (2026-08-12) | `n = 50` (2026-08-19) |
+|---|---|---|
+| `recall@5` tolerance | `1/13 ≈ 0.0769` | **`0.0200`** (floor) |
+| `mrr` tolerance | `0.5/13 ≈ 0.0385` | **`0.0200`** (floor) |
+| `ndcg@5` tolerance | `(1-1/log2(3))/13 ≈ 0.0284` | **`0.0200`** (floor) |
+| binding term | `1/n` on all three | `EVAL_GATE_TOLERANCE` on all three |
+| silent-pass window | ~7.7 percentage points | **~2 percentage points** |
+
+**`n = 50` is where growth stops paying.** At 50 gated queries every metric's
+derived `min_detectable_delta` has dropped to or below the `0.02`
+`EVAL_GATE_TOLERANCE` floor, so the floor — not corpus resolution — is what
+sets the tolerance. Adding a 51st query still costs labeling effort but buys
+**zero** additional gate sensitivity; the next lever is lowering
+`EVAL_GATE_TOLERANCE` itself, which is only safe once the corpus is large
+enough to resolve the finer value (`recall@5` needs `n > 1/tolerance`, so a
+`0.01` floor would require `n > 100`).
+
+Because pooled metrics are means over the query set, the `n = 50` baseline
+numbers are **not comparable** to the `n = 13` ones they replace — they
+average a different, larger set of queries. The re-seed is documented in
+`corpus/retrieval_baseline.json`'s `_comment`; two of nine metrics moved
+down on composition alone (`keyword.recall@5` `0.8846 → 0.8600` and
+`semantic.recall@5` `0.8846 → 0.8800` — the other seven rose), which the
+automated ratchet cannot do by construction, so it landed as a reviewed
+baseline edit.
+
+Corpus composition at `n = 50` (abstention excluded from `n`): `general` 30,
+`exact_id` 8, `paraphrase` 6, `stale_version` 3, `multi_doc_crowding` 3,
+`abstention` 3 (ungated). The growth also widened the document set the corpus
+exercises from 9 to 20 fixtures, pulling in the tabular (`.xlsx`, `.csv`),
+binary-document (`.pdf`, `.docx`), subtitle (`.srt`, `.vtt`) and config
+(`.yaml`, `.toml`) extraction paths that the 13-query corpus never touched.
+
 `min_detectable_delta` and `effective_tolerance` live in `tests/evals/eval_gate.py`
 and are unit-tested (hand-computed values) in `tests/evals/test_eval_gate.py`.
 The compose test derives `n` from the same in-memory query/category mapping it
@@ -385,7 +440,10 @@ On a green gate on `main`, `.github/workflows/integration.yml`'s
 `eval-baseline-ratchet` job ratchets the baseline up to
 `max(current, baseline)` per mode/metric (never down), appends a line to
 `corpus/retrieval_history.jsonl` — a durable, checked-in trend log of every
-main-branch run's scores — regenerates the baseline table published in
+main-branch run's scores, each line written as `{sha, date, n, metrics}`
+since #265 (lines appended before that carry no `n`; see
+[below](#n-on-a-history-line-and-why-two-lines-may-not-be-comparable-265)) —
+regenerates the baseline table published in
 `README.md` and `docs/_generated/retrieval-baseline.md` (see
 [below](#publishing-the-baseline)), and opens (or updates) a pull request
 carrying those changes, rather than pushing to `main` directly: branch
@@ -417,7 +475,8 @@ this workflow.
 The golden corpus (`corpus/qrels.jsonl`) tags each judgment with an optional
 `category`: `general`, `exact_id`, `stale_version`, `paraphrase`, `abstention`
 (a query with no relevant document — the correct signal is zero recall/MRR/
-nDCG, not a fabricated match), or `multi_doc_crowding` (a query with 2+
+nDCG, not a fabricated match), `tabular` / `email` / `slides`
+([below](#tabular-email-and-slide-fixtures-199)), or `multi_doc_crowding` (a query with 2+
 genuinely relevant documents where one has many more chunks than the other —
 `q14`, `rate-limiting-deep-dive.txt` (5 chunks) vs.
 `rate-limit-quick-reference.txt` (1 chunk) — exercising the scenario
@@ -429,6 +488,36 @@ from that pool since they can never contribute a positive score by
 construction. Permission/tenancy boundaries are deliberately not a category
 here — that's owned by the `security` marker suite, not this ranking-quality
 corpus.
+
+### Tabular, email and slide fixtures (#199)
+
+The corpus holds multi-chunk CSV, XLSX, EML and PPTX fixtures with 22 judged
+queries. Each of those queries also names an `answer`: text that a returned
+chunk must contain (a list means any one of them). It must be the fact asked for,
+not words the query already has. `answer@5` is the share of them whose answer text is in the
+top five chunks, and it is gated like the other metrics.
+
+`answer@5` exists because document-level metrics cannot see a tabular chunking
+regression. Re-ingesting the CSV and XLSX fixtures with
+`chunking_strategy=sentences` instead of row-based chunking left semantic
+recall@5, MRR and nDCG@5 unchanged, while semantic `answer@5` dropped by two
+queries.
+
+This took the corpus from 50 to 72 gated queries, so the baseline was re-seeded:
+
+| Mode | Metric | Old baseline (n = 50) | Same 50 queries, 2026-12-24 | New baseline (n = 72) |
+|---|---|---|---|---|
+| semantic | recall@5 / MRR / nDCG@5 | 0.880 / 0.798 / 0.768 | 0.900 / 0.856 / 0.803 | 0.931 / 0.900 / 0.862 |
+| hybrid | recall@5 / MRR / nDCG@5 | 0.910 / 0.885 / 0.844 | 0.920 / 0.915 / 0.854 | 0.944 / 0.936 / 0.894 |
+| keyword | recall@5 / MRR / nDCG@5 | 0.860 / 0.841 / 0.796 | 0.860 / 0.854 / 0.798 | 0.903 / 0.889 / 0.855 |
+
+The step from the third to the fourth column is not better retrieval. The new
+documents each have their own topic, so all 22 new queries find the right
+document first and lift the average.
+
+Queries marked `"off_topic": true` ask about something the corpus does not cover
+at all. The other `abstention` queries ask for a missing fact about a subject it
+does cover.
 
 ### Publishing the baseline
 
@@ -461,6 +550,28 @@ an unchanged baseline is a no-op — the `eval-baseline-ratchet` job relies on
 that to keep `README.md` and the docs snippet out of its commit unless the
 numbers actually moved.
 
+### `n` on a history line, and why two lines may not be comparable (#265)
+
+Every history line carries `n`, the gated golden-query count that produced
+it, read from `qrels.jsonl` by the same `load_qrels_query_count` helper the
+gate derives its tolerance from — so the recorded `n` can never disagree with
+the one the gate actually used.
+
+It is there because **a history line is a pooled mean over the corpus, so two
+lines are only comparable when `n` matches.** The 2026-08-19 growth from 13 to
+50 gated queries moved every metric for reasons that have nothing to do with
+retrieval quality — a larger, differently-composed question set, not better or
+worse search. Without `n` on the line, that discontinuity is invisible and the
+log reads as one continuous trend spanning two different corpora, which is how
+a composition change gets misread as a quality regression (or a quality
+regression gets excused as a composition change).
+
+Lines written before the field existed have **no** `n` key. They are not
+assumed to be any particular size: the corpus also grew during #139, so
+backfilling a single value across the pre-#265 log would have invented
+precision the log never had. Treat a missing `n` as unknown, and do not
+compare such a line against one that has it.
+
 It renders the **baseline**, not `retrieval_history.jsonl`, deliberately: a
 history line is appended on every main-branch run (each with a fresh
 timestamp, so never a no-op), so rendering history would rewrite `README.md`
@@ -489,6 +600,12 @@ for retrieval:
   merges rather than overwrites, since both tests share one file within a run;
   the standalone CLI (`run_search_benchmark.py`) writes the same shape under a
   `cli_search` key via its own `--report` flag.
+- **public-api MCP round-trip benchmark** (`test_mcp_round_trip.py`, #396)
+  writes the same p50/p95/p99/min/max shape under `mcp_search_documents_latency`,
+  `mcp_tool_profile_latency` (when a pack is bound, see below), and
+  `mcp_search_documents_latency_oauth` (when a real bearer token is supplied)
+  to the SAME `search-benchmark-report.json` — see
+  [MCP retrieval latency](#mcp-retrieval-latency-396) below.
 - **ingestion throughput benchmark** (`test_ingestion_throughput.py`) writes
   `ingestion-benchmark-report.json` with an `ingestion_throughput` key
   (`docs_per_sec`, `elapsed_s`, `batch_size`, commit SHA), via the sibling
@@ -503,6 +620,138 @@ retrievable. Override the output path locally with the `BENCHMARK_REPORT` env
 var. These are visibility only — no CI gate reads them back; the loose
 SLO assertions already in the tests are what fails the build on a gross
 regression.
+
+## MCP retrieval latency (#396)
+
+#396 sets a p95 < 3000ms target for end-to-end retrieval **via MCP**
+specifically (as opposed to REST's `/v1/search`, already covered by
+[the benchmarks above](#benchmark-json-report-artifacts-req-evl-3)). Two
+tests, at two different layers:
+
+- **Live round trip** (`tests/benchmark/test_mcp_round_trip.py`, `compose` +
+  `benchmark`): opens a real Streamable-HTTP MCP session against a booted
+  stack and sends real `tools/call` JSON-RPC requests for `search_documents`
+  and (when the benchmark workspace has one bound) a vertical-pack tool-profile
+  tool (#392) -- network, auth, the real search backend, everything. Asserts
+  p95 < `MCP_P95_LATENCY_SLO_MS` (default 3000, #396's own target; raise it
+  for a demonstrably slower CI runner, same escape hatch the REST benchmark
+  uses). Run it with:
+
+  ```bash
+  make dev
+  cd services/inh-public-api-svc
+  uv run pytest tests/benchmark/test_mcp_round_trip.py -m 'benchmark and compose' -v --no-cov
+  ```
+
+  The tool-profile case skips (doesn't fail) unless the stack's benchmark
+  workspace (`INTEGRATION_WORKSPACE_ID`, default `ws_local_001`) has a
+  vertical pack bound via `WORKSPACE_VERTICAL_PACKS` / `VERTICAL_PACKS_DIR`
+  (see `src/services/workspace_pack.py`) -- neither `make dev`'s default
+  compose config nor `integration.yml`'s CI job sets either today. The OAuth
+  case skips unless `INTEGRATION_OAUTH_TOKEN` (a bearer token from a real
+  authorization server pointed at the stack) is set -- the compose stack has
+  no IdP to mint one against, the same limit
+  `test_compose_mcp_oauth.py` documents for the discovery handshake.
+
+- **Offline dispatch-overhead micro-benchmark**
+  (`tests/benchmark/test_mcp_dispatch_overhead.py`, no marker -- runs in the
+  default suite, including in an environment with no Compose stack at all):
+  the search **backend is mocked** (`SearchService.search` returns instantly),
+  isolating OUR OWN per-call cost -- API-key/permission checks, tool-profile
+  resolution (workspace-pack lookup + caching, #392), audit-event construction
+  (#393), and JSON-serializing the structured response -- from network/DB/
+  vector-store latency. Runs both the built-in `search_documents` (stdio) and
+  a tool-profile tool (`search_sections`, over the real Streamable HTTP
+  dispatcher) through a warm-up pass, then 200 measured calls each, and
+  asserts p95 < `MCP_DISPATCH_P95_MS` (default 50ms -- ~1/60th of #396's
+  budget, loose on purpose so it never flakes; see the file's own docstring).
+
+  Measured on this sandbox (mocked DB/search, no Compose stack, 200 calls after
+  20 warm-up):
+
+  | path                                   | p50     | p95     | max     |
+  |-----------------------------------------|---------|---------|---------|
+  | `search_documents` (stdio)              | 3.65ms  | 5.44ms  | 8.73ms  |
+  | `search_sections` tool profile (HTTP)   | 1.70ms  | 2.57ms  | 5.57ms  |
+
+  Both are far inside the 50ms ceiling and negligible against the 3000ms
+  end-to-end budget. Profiling (`cProfile` over 500 warm calls) found that
+  ~90% of `search_documents`'s dispatch time is the `mcp` SDK's own
+  `jsonschema.validate(instance, schema)` call in
+  `mcp.server.lowlevel.server.Server.call_tool`'s wrapper -- `validate()` is
+  the convenience function that re-runs `Validator.check_schema(schema)` (full
+  meta-schema validation of the STATIC tool schema) on every single call, a
+  cost `jsonschema`'s own docs call out ("if you intend to validate multiple
+  instances with the same schema, you likely would prefer using the
+  `Validator.validate` method directly on a specific validator"). This lives
+  inside the pinned third-party `mcp` dependency, not this codebase, and even
+  at ~4-8ms/call it is nowhere near #396's 3000ms budget (network + DB +
+  vector-search latency dominates any real deployment by orders of magnitude),
+  so it was left as a documented finding rather than papered over with a
+  monkeypatch of vendored SDK internals -- see the tracked follow-up.
+
+  Every other hotspot #396 named was already handled as of this issue's HEAD
+  (`bce690b`), confirmed here by the same profiling pass rather than assumed:
+  - `resolve_workspace_pack` / `discover_all_packs` (`src/services/workspace_pack.py`):
+    `lru_cache`d by `packs_dir` (#390) -- a pack's YAML is parsed once per
+    worker process, not per call.
+  - JWKS fetch (`src/services/auth.py::_get_jwks_client`): a process-wide
+    cached `PyJWKClient` with `lifespan=settings.oauth_jwks_cache_seconds`,
+    not refetched per call (#295).
+  - `list_tools` rebuilding tool-profile `ToolDef`s per call
+    (`tool_profiles.resolve_profile_tools`): necessarily per-call (a caller's
+    bound pack can change between calls, and workspace authorization must be
+    re-checked every time -- #180's "re-validate on every call" posture), but
+    the pack lookup it calls into is the same cached `resolve_workspace_pack`
+    above, so this profiled at ~1-2ms of the ~2.6ms p95 measured for the
+    tool-profile path.
+  - Per-call DB lookups (`validate_api_key`, `get_authorized_workspace_ids`):
+    deliberately NOT cached -- re-checked on every call so key revocation and
+    workspace-membership changes take effect immediately (see #180's and
+    #138's comments in `src/services/auth.py`); caching these would trade a
+    few milliseconds for a real security regression, so they were left alone.
+  - The MCP SDK re-calling `list_tools` on a `call_tool` cache MISS
+    (`mcp.server.lowlevel.server.Server._get_cached_tool_definition`): the
+    SDK caches by tool name for the `Server` instance's whole process
+    lifetime (`src/main.py` builds it once, not per request), so this cost is
+    paid once per unique tool name for the life of the process, not per call.
+
+## Pilot-flow E2E (vertical pack, #390-#395)
+
+`services/inh-public-api-svc/tests/integration/test_compose_pilot_flow.py`
+(`compose`) proves the whole pilot path against a booted stack, one ordered step
+each: (a) a synthetic `.docx` (numbered sections, `1` / `1.1` / `(a)` outline
+numbering, a table) is ingested with a `source_url`; (b) chunks split at the
+numbered sections with the parent heading and the pack's rule tags; (c) over MCP
+Streamable HTTP `tools/list` shows the pack's profile tool and a filtered call
+returns text, tags, section heading and `source_url`; (d) that call is in Mongo
+`audit_logs` with principal, surface, tool name and returned chunk ids; (e) a
+second document repeating a section bumps the older chunk's `reuse_count`; (f) a
+`viewer` member can search the owner's documents but not upload, and loses access
+when removed; (g) `POST /admin/workspaces/{id}/purge` verifies zero residue.
+
+It reads the pack from `E2E_VERTICAL_PACK_DIR` (any directory with a top-level
+`vertical.yaml`) and derives tool, filter and tag triggers from the pack's own
+files, so it holds no domain terms; it skips when the variable is unset. The
+stack must be booted with that pack mounted and the workspace bound, which
+`docker-compose.pilot-e2e.yml` does (default pack: the generic
+`tests/fixtures/handbook_pack`):
+
+```bash
+export E2E_VERTICAL_PACK_DIR=$PWD/services/inh-public-api-svc/tests/fixtures/handbook_pack
+docker compose -f docker-compose.yml -f docker-compose.pilot-e2e.yml up -d --build --wait
+make bootstrap
+cd services/inh-public-api-svc
+uv run pytest tests/integration/test_compose_pilot_flow.py -m compose --no-cov
+```
+
+For another pack also export `E2E_VERTICAL_PACK_NAME=<name in its vertical.yaml>`
+before `docker compose up`. A purge is terminal for a workspace id (the engine
+then refuses new ingest), so the test lifts that marker on start and purges
+again at the end -- always run it against a throwaway stack, never a workspace
+you care about. Binding the same override to the benchmark workspace
+(`E2E_PILOT_WORKSPACE_ID=ws_local_001`) also enables the tool-profile case of
+the [MCP round-trip benchmark](#mcp-retrieval-latency-396).
 
 ## Coverage
 

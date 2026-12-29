@@ -3,13 +3,32 @@
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
+from inh_contracts.events import ChunkingStrategy
 
 from src.config import settings
 from src.config.constants import MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
+from src.mcp_server.quotas import check_quota, quota_denial_to_rate_limit_error
+from src.middleware.request_context import current_correlation_id
 from src.models.document import Document, DocumentListResponse, DocumentUploadResponse
-from src.services.auth import ResolvedAuth, resolve_workspace_read, resolve_workspace_write
+from src.services.auth import (
+    Principal,
+    ResolvedAuth,
+    get_authorized_workspace_ids,
+    resolve_workspace_read,
+    resolve_workspace_write,
+)
 from src.services.compensation import mark_document_failed_with_retry
 from src.services.database import DatabaseService, get_database
 from src.services.deletion import delete_document_everywhere
@@ -28,6 +47,16 @@ async def upload_document(
     file: UploadFile = File(...),
     auth: Annotated[ResolvedAuth, Depends(resolve_workspace_write)] = ...,  # type: ignore[assignment]
     database: Annotated[DatabaseService, Depends(get_database)] = ...,  # type: ignore[assignment]
+    # Optional per-document chunking override (#198). FastAPI validates the
+    # value against the shared contract Literal, so an unknown strategy is a
+    # 422 before anything is stored or published.
+    chunking_strategy: Annotated[
+        ChunkingStrategy | None,
+        Form(
+            description="Optional: force one chunking strategy for this document "
+            "(tokens, sentences or paragraphs) instead of the format's default.",
+        ),
+    ] = None,
 ) -> DocumentUploadResponse:
     """
     Upload a document for ingestion.
@@ -45,6 +74,49 @@ async def upload_document(
         raise BadRequestError(
             detail="Workspace ID required. Provide X-Workspace-Id header.",
         )
+
+    # Per-identity entitlement/quota enforcement (#365): before #365 this
+    # route went straight from resolve_workspace_write to intake_document,
+    # so a principal with max_documents/writes_per_day configured was
+    # enforced over MCP (http_transport.py's call_tool) but NOT here -- the
+    # exact gap #365 closes. Reuses the SAME Principal + check_quota seam
+    # MCP already uses ("upload_document" -- not a REST-specific tool name --
+    # so this route participates in quotas.py's _DOCUMENT_INCREASING_TOOLS
+    # set without a second entry: uploading via REST or via the MCP tool is
+    # the same conceptual action, just a different transport). See
+    # quotas.py's module docstring for the fail-open/fail-closed split this
+    # inherits unchanged, and why this is a no-op for every deployment today
+    # (NullEntitlementsProvider -> unlimited -> check_quota returns
+    # immediately without touching the rate limiter or the database).
+    principal = Principal.from_api_key(auth.key_info)
+    denial = await check_quota(
+        principal,
+        "upload_document",
+        "write",
+        # max_documents is documented as a cap on "documents a principal may
+        # hold" (Entitlements.max_documents) -- PRINCIPAL-wide, not
+        # workspace-wide. MCP's own call site (http_transport.py's
+        # _workspace_ids_for_quota) therefore counts across every workspace
+        # the identity is authorised to write to, not just whichever
+        # workspace one particular tool call names -- because a caller could
+        # otherwise dodge the cap by spreading uploads across workspaces it
+        # can reach. The same is true here: a user-scoped REST key selects
+        # its target workspace per-request via X-Workspace-Id, so counting
+        # only THIS request's resolved workspace (resolve_workspace_write's
+        # single target) would make REST's enforcement weaker than MCP's for
+        # the identical principal and the identical limit -- exactly the
+        # kind of surface-inconsistent gap #365 exists to close. Passing the
+        # full authorised set (same helper MCP and resolve_workspace_write
+        # itself already use) keeps both surfaces counting the same thing
+        # for the same identity. For a workspace-scoped key (the common
+        # case) this set is exactly [workspace_id] anyway, so this changes
+        # nothing there.
+        workspace_ids_for_max_documents=lambda: get_authorized_workspace_ids(
+            auth.key_info, database
+        ),
+    )
+    if denial is not None:
+        raise quota_denial_to_rate_limit_error(denial)
 
     content_type = file.content_type or "application/octet-stream"
 
@@ -90,6 +162,7 @@ async def upload_document(
         content_bytes=file_content,
         filename=filename,
         content_type=content_type,
+        chunking_strategy=chunking_strategy,
     )
 
 
@@ -181,8 +254,8 @@ async def delete_document(
     can't see returns ``404`` — existence never leaks across workspaces.
 
     Returns ``204`` on success. Repeating the delete returns ``404`` (the
-    document is already gone). A vector-store outage returns ``503`` and
-    leaves the document intact — safe to retry.
+    document is already gone). If vector cleanup fails or stalls, the API
+    returns ``503`` and retains metadata so you can retry the delete.
 
     Requires an API key with **write** permission.
     Workspace can be specified via ``X-Workspace-Id`` header.
@@ -197,10 +270,9 @@ async def delete_document(
     try:
         outcome = await delete_document_everywhere(database, document_id, workspace_id)
     except Exception as exc:
-        # Vectors (or the row) survived — nothing user-visible was half-deleted,
-        # so surface a retryable failure instead of a silent partial delete.
+        # Earlier batches may already be gone. Retrying targets the remaining vectors.
         logger.error(
-            "Document deletion failed; document left intact",
+            "Document deletion failed",
             document_id=document_id,
             workspace_id=workspace_id,
             error=str(exc),
@@ -312,6 +384,7 @@ async def refresh_document(
             document_id=fields["document_id"],
             workspace_id=fields["workspace_id"],
             user_id=fields["user_id"],
+            uploaded_by=fields.get("uploaded_by"),  # preserved on refresh
             filename=fields["filename"],
             original_filename=fields["original_filename"],
             content_type=fields["content_type"],
@@ -320,6 +393,8 @@ async def refresh_document(
             storage_path=fields["storage_path"],
             storage_bucket=fields.get("storage_bucket"),
             storage_url=fields.get("storage_url"),
+            chunking_strategy=fields.get("chunking_strategy"),  # keep #198 override
+            keep_metadata=True,
         )
     except Exception as exc:
         logger.error(
@@ -338,6 +413,7 @@ async def refresh_document(
         "document_id": fields["document_id"],
         "workspace_id": fields["workspace_id"],
         "user_id": fields["user_id"],
+        "uploaded_by": fields.get("uploaded_by"),
         "filename": fields["filename"],
         "original_filename": fields["original_filename"],
         "content_type": fields["content_type"],
@@ -346,8 +422,11 @@ async def refresh_document(
         "storage_path": fields["storage_path"],
         "storage_bucket": fields.get("storage_bucket"),
         "storage_url": fields.get("storage_url"),
+        "chunking_strategy": fields.get("chunking_strategy"),
         "timestamp": now_iso,
         "contract_version": "1.0.0",
+        # Trace id of THIS refresh request (#411), not the original upload's.
+        "correlation_id": current_correlation_id(),
     }
 
     try:

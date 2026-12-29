@@ -4,8 +4,9 @@
 Answers the two data questions issue #221 asks for directly from its output:
 
 1. Which documents report ``status: processed`` with real Postgres chunks but
-   have ZERO objects in their workspace's Weaviate collection/tenant (invisible
-   to every search mode despite looking "ready").
+   have fewer objects than chunks in their workspace's Weaviate
+   collection/tenant: none (invisible to every search mode despite looking
+   "ready") or only some (#223).
 2. How many of those share a suspicious backfill signature: a fixed
    ``ingested_at`` timestamp with a NULL ``content_hash`` (the two things the
    real ingestion pipeline can never leave null/duplicated — see
@@ -14,8 +15,7 @@ Answers the two data questions issue #221 asks for directly from its output:
 Scans one or more workspaces (``--workspace-id``, repeatable) or every
 workspace that has at least one processed_documents row (``--all-workspaces``).
 
-Run from the repository root (resolves ``REPO_ROOT/.env`` the same way
-``scripts/validate_env.py`` does):
+Run from the repository root (reads ``REPO_ROOT/.env``; see ``_operator_env.py``):
 
     uv --project services/inh-public-api-svc run python \\
         scripts/check_index_consistency.py --workspace-id ws_abc123
@@ -36,42 +36,10 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from _operator_env import load_operator_env
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PUBLIC_API_SVC = REPO_ROOT / "services" / "inh-public-api-svc"
-
-
-def _load_repo_env() -> None:
-    """Load ``REPO_ROOT/.env`` into ``os.environ`` before any service import.
-
-    ``src.config.settings`` instantiates its ``Settings`` singleton at IMPORT
-    time (``settings = get_settings()``), so env vars must already be in
-    ``os.environ`` before that import happens. Mirrors
-    ``scripts/validate_env.py::_load_dotenv`` (same python-dotenv-first,
-    minimal-parser-fallback approach) so both operator scripts behave
-    identically when python-dotenv isn't installed in a given service venv.
-    """
-    import os
-
-    env_path = REPO_ROOT / ".env"
-    if not env_path.exists():
-        return
-    try:
-        from dotenv import dotenv_values  # type: ignore[import-not-found]
-
-        for key, value in dotenv_values(env_path).items():
-            if value is not None and key not in os.environ:
-                os.environ[key] = value
-    except ImportError:
-        for raw in env_path.read_text().splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key, value = key.strip(), value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            if key and key not in os.environ:
-                os.environ[key] = value
 
 
 async def _all_workspace_ids(database) -> list[str]:
@@ -100,13 +68,14 @@ def _print_report(report) -> None:
         f"\nWorkspace {report.workspace_id}: {report.documents_checked} document(s) checked"
     )
     if not report.orphaned:
-        print("  OK: no processed document is missing from the vector index.")
+        print("  OK: every processed document has all its vectors.")
         return
     print(f"  FOUND {report.orphaned_count} orphaned document(s):")
     for doc in report.orphaned:
         print(
             f"    - document_id={doc.document_id!r} name={doc.name!r} "
-            f"chunk_count={doc.chunk_count} ingested_at={doc.ingested_at!r} "
+            f"chunk_count={doc.chunk_count} vector_count={doc.vector_count} "
+            f"ingested_at={doc.ingested_at!r} "
             f"content_hash={doc.content_hash!r}"
         )
 
@@ -145,7 +114,7 @@ def _print_backfill_signature_summary(all_orphaned: list) -> None:
 
 
 async def _main(args: argparse.Namespace) -> int:
-    _load_repo_env()
+    load_operator_env()
     sys.path.insert(0, str(PUBLIC_API_SVC))
 
     from src.services.database import close_database, get_database

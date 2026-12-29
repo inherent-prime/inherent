@@ -74,3 +74,20 @@ async def test_reclaim_uses_min_idle_threshold(service):
 
     # Only messages idle >= the configured threshold are eligible.
     assert redis.xautoclaim.await_args.kwargs["min_idle_time"] == service._reclaim_min_idle_ms
+
+
+@pytest.mark.asyncio
+async def test_poison_drop_increments_labelled_counter(service):
+    """#182: a max-deliveries drop must be observable, not just a log line."""
+    from src.services.metrics import MQ_MESSAGES_DROPPED_TOTAL
+
+    redis = AsyncMock()
+    service._redis = redis
+    service._max_deliveries = 3
+    redis.xautoclaim.return_value = ("0-0", [("1-0", {"payload": json.dumps({"k": "v"})})], [])
+    redis.xpending_range.return_value = [{"times_delivered": 4}]
+    before = MQ_MESSAGES_DROPPED_TOTAL.labels(stream="s182")._value.get()
+
+    await service._reclaim_pending("s182", "group", "consumer", AsyncMock())
+
+    assert MQ_MESSAGES_DROPPED_TOTAL.labels(stream="s182")._value.get() == before + 1

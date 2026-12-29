@@ -41,7 +41,8 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Iterator
+import uuid
+from collections.abc import AsyncIterator, Generator
 from contextlib import asynccontextmanager
 
 import httpx
@@ -84,15 +85,20 @@ REST_HEADERS = {"X-API-Key": API_KEY, "X-Workspace-Id": WORKSPACE_ID}
 # would make this test tautological: it would assert that the registry equals
 # itself and would keep passing while a tool is silently added, renamed, or
 # flipped on/off for HTTP. The whole value here is that registry drift BREAKS
-# a live test and forces a human to re-confirm the published surface -- 14
-# tools on stdio, 10 of them exposed on HTTP (#220's "10, not 13", plus
-# report_feedback which arrived after that issue was filed). If a diff to
-# these lists is intentional, update them in the same commit as the registry
-# change.
+# a live test and forces a human to re-confirm the published surface -- 22
+# tools on stdio, 18 of them exposed on HTTP (#220's "10, not 13" base, plus
+# report_feedback, plus whoami from #278 and list_workspaces from #297, plus create_workspace, plus
+# chunk CRUD create/edit/delete from #133). If a diff to these lists is
+# intentional, update them in the same commit as the registry change.
 # ---------------------------------------------------------------------------
 EXPECTED_STDIO_TOOLS = sorted(
     [
+        "append_conversation_turns",
+        "create_chunk",
+        "create_workspace",
+        "delete_chunk",
         "delete_document",
+        "edit_chunk",
         "explain_lineage",
         "get_citations",
         "get_document",
@@ -100,27 +106,38 @@ EXPECTED_STDIO_TOOLS = sorted(
         "get_retrieval_health",
         "list_chunks",
         "list_documents",
+        "list_workspaces",
         "refresh_stale_source",
+        "remember",
         "report_feedback",
         "search_documents",
         "search_memory",
         "upload_document",
         "verify_claim",
+        "whoami",
     ]
 )
 
 EXPECTED_HTTP_TOOLS = sorted(
     [
+        "append_conversation_turns",
+        "create_chunk",
+        "create_workspace",
+        "delete_chunk",
         "delete_document",
+        "edit_chunk",
         "explain_lineage",
         "get_document",
         "get_document_context",
         "get_retrieval_health",
         "list_chunks",
         "list_documents",
+        "list_workspaces",
         "refresh_stale_source",
+        "remember",
         "search_documents",
         "upload_document",
+        "whoami",
     ]
 )
 
@@ -176,7 +193,53 @@ def client() -> httpx.Client:
 
 
 @pytest.fixture
-def live_backend_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+async def _live_service_handles() -> AsyncIterator[None]:
+    """Close the live ``DatabaseService``/``SearchService`` handles a stdio test builds.
+
+    The mirror of ``_drop_embedder_client`` below, for the other two live
+    handles a stdio test's tool calls construct. ``get_database()`` /
+    ``get_search_service()`` (imported into ``src/mcp_server/server.py``)
+    lazily build and cache a ``DatabaseService`` (an asyncpg engine + pool)
+    and a ``SearchService`` (an ``httpx.AsyncClient`` to Weaviate) the first
+    time a handler calls them, in the module globals ``_database`` /
+    ``_search_service`` on ``src.services.database`` / ``src.services.search``.
+
+    Nothing used to close them. ``tests/conftest.py``'s autouse
+    ``_reset_service_singletons`` only NULLS those globals before and after
+    every test -- by design, so a later test does not inherit a connection
+    bound to a dead event loop -- it never calls ``.close()``. That left
+    whatever this fixture built leaking its engine/pool and HTTP client for
+    the rest of the test session: bounded (one per session, not per request),
+    but every new live-backend stdio test added here adds another (#259).
+
+    ``close_database()`` / ``close_search_service()`` are the existing
+    module-level helpers used for exactly this at real app shutdown (see the
+    bottom of ``src/services/database.py`` / ``src/services/search.py``) --
+    not something invented for this test -- and both are documented "safe to
+    call even if [the singleton] was never initialized", so awaiting them
+    unconditionally here is correct whether or not the test actually
+    exercised a handler that built one. ``try/finally`` around the ``yield``,
+    not a bare one, so the close still runs when the test body itself fails.
+
+    Depended on by ``live_backend_settings`` below rather than requested
+    directly by tests, so every stdio test that already takes
+    ``live_backend_settings`` for its backend env-patching gets this cleanup
+    for free too.
+    """
+    from src.services.database import close_database
+    from src.services.search import close_search_service
+
+    try:
+        yield
+    finally:
+        await close_database()
+        await close_search_service()
+
+
+@pytest.fixture
+def live_backend_settings(
+    monkeypatch: pytest.MonkeyPatch, _live_service_handles: None
+) -> Generator[None, None, None]:
     """Point the process-wide ``settings`` singleton at the compose backends.
 
     Mutates the singleton OBJECT rather than ``os.environ`` on purpose:
@@ -192,28 +255,37 @@ def live_backend_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     ``src/services/embedder.py`` is the one component that does NOT read
     ``Settings``: it reads ``os.environ["EMBEDDING_SERVICE_URL"]`` directly
-    and memoizes an ``httpx.Client`` in a module global. So it needs BOTH an
-    env var and an explicit reset of that global -- patching the settings
-    object alone leaves it pointed at the in-network ``text-embeddings-
-    inference`` hostname, which does not resolve from the test runner's host
-    (found the hard way: ``Error: [Errno 8] nodename nor servname provided``).
+    and memoizes an ``EmbeddingProvider`` (holding its own ``httpx.Client``)
+    in a module global (``_PROVIDER`` -- #311 renamed this from ``_CLIENT``
+    when the HTTP client moved behind the shared ``inh_contracts.embedding``
+    provider abstraction). So it needs BOTH an env var and an explicit reset
+    of that global -- patching the settings object alone leaves it pointed
+    at the in-network ``text-embeddings-inference`` hostname, which does not
+    resolve from the test runner's host (found the hard way: ``Error:
+    [Errno 8] nodename nor servname provided``).
 
     Only the stdio test needs this: the HTTP tests talk to the containerized
     app, which is already configured with the in-network hostnames.
+
+    This fixture only owns the embedder's client -- the ``DatabaseService`` /
+    ``SearchService`` singletons a stdio test's handlers build against these
+    same backends are closed by the ``_live_service_handles`` fixture above,
+    which this one depends on (see its docstring for why: they need an
+    ``async`` teardown these ``yield``-based ``monkeypatch`` semantics do not).
     """
     import src.services.embedder as embedder
 
     def _drop_embedder_client() -> None:
-        """Close, then null, the memoized client.
+        """Close, then null, the memoized provider's client.
 
         Nulling alone would leak the previous ``httpx.Client``'s connection
         pool (sockets stay open until GC finalizes them), and the one on the
         way OUT points at a host port this fixture only made valid for the
         duration of the test.
         """
-        if embedder._CLIENT is not None:
-            embedder._CLIENT.close()
-        embedder._CLIENT = None
+        if embedder._PROVIDER is not None:
+            embedder._PROVIDER._get_client().close()
+        embedder._PROVIDER = None
 
     for field, value in _LIVE_BACKENDS.items():
         monkeypatch.setattr(app_settings, field, value)
@@ -455,7 +527,7 @@ async def test_stdio_surface_and_search(live_backend_settings: None, seeded_docu
     in-memory streams; the server object is the real ``create_mcp_server()``
     and its handlers hit the same Postgres / Mongo / Weaviate / TEI the HTTP
     tests do (see ``live_backend_settings``). stdio keeps its own contract:
-    all 14 tools (``http_exposed`` is ignored here) and ``api_key`` as a tool
+    all 17 tools (``http_exposed`` is ignored here) and ``api_key`` as a tool
     ARGUMENT rather than a header.
     """
     server = create_mcp_server()
@@ -497,32 +569,18 @@ async def test_stdio_surface_and_search(live_backend_settings: None, seeded_docu
 class MissingMcpEventIdError(Exception):
     """Raised at exactly ONE line: the ``event_id`` check below (#241).
 
-    Exists so the xfail on ``test_http_report_feedback_closes_loop`` can be
-    SCOPED to the known bug via ``raises=``. A bare ``xfail(strict=True)``
-    swallows every call-phase exception, so an MCP search regression (a
-    tool returning ``isError=True``), a transport-framing break, or a 500
-    from the feedback endpoint would all be reported as a green "xfailed" --
-    the known-broken test would silently absorb NEW breakage in the very
-    path it exercises. With ``raises`` set, only this one exception counts
-    as the expected failure; anything else is a real, loud FAILURE.
+    #241 previously left this test a strict ``xfail`` scoped to this
+    exception via ``raises=`` (a bare ``xfail(strict=True)`` would have
+    swallowed every call-phase exception -- an MCP search regression, a
+    transport-framing break, or a 500 from the feedback endpoint -- and
+    reported them all as a green "xfailed" instead of a loud failure). Now
+    that capture runs on the shared search path (#241 fixed), the xfail is
+    gone and this test asserts for real; the exception stays as the
+    precise, readable failure this one precondition raises if a future
+    regression drops ``event_id`` from the MCP search payload again.
     """
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=MissingMcpEventIdError,
-    reason=(
-        "#241 (filed, then auto-closed IN ERROR by the #240 fix commit 48cbe72 -- "
-        "PR #242's body said 'Closes #240' but the merge commit also closed #241): "
-        "no MCP search ever mints an event_id. ``record_query_event`` is called "
-        "only from src/api/v1/search.py, so _handle_search's structured payload "
-        "carries {query, results, workspaces_searched} and nothing else -- while "
-        "report_feedback's schema tells the agent to 'pass the event_id from the "
-        "search response'. An MCP-only agent cannot close the evals loop. Remove "
-        "this xfail (strict, so it fails loudly) when capture moves into the "
-        "shared search path."
-    ),
-)
 async def test_http_report_feedback_closes_loop(client: httpx.Client, seeded_document: str) -> None:
     """An event_id obtained over MCP must be durable enough for REST feedback.
 
@@ -561,3 +619,76 @@ async def test_http_report_feedback_closes_loop(client: httpx.Client, seeded_doc
         json={"event_id": event_id, "verdict": "answered"},
     )
     assert resp.status_code == 200, f"feedback failed: {resp.status_code} {resp.text}"
+
+
+async def test_http_remember_tags_filter_search_and_can_be_replaced(client: httpx.Client) -> None:
+    """remember(tags) -> ingestion -> user_tags filter, then other tags and none (#449)."""
+    run = uuid.uuid4().hex
+    conversation_id = f"e2e-tags-{run}"
+    conversation_url = f"{API_URL}/v1/conversations/{conversation_id}"
+    # Short: redaction drops a tag with a long random id, as a likely credential.
+    old_tag, new_tag = f"Old {run[:8]}", f"New {run[:8]}"
+    # Over CONVERSATION_FLUSH_CHAR_THRESHOLD (4000), so it is stored right away.
+    text = f"{run} " + "The quarterly review moved to Friday. " * 120
+
+    def tagged(tag: str) -> list[dict]:
+        response = client.post(
+            f"{API_URL}/v1/search",
+            headers=REST_HEADERS,
+            json={"query": "quarterly review", "search_mode": "keyword", "user_tags": [tag]},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["results"]
+
+    def stats() -> tuple[int, int]:
+        response = client.get(conversation_url, headers=REST_HEADERS)
+        assert response.status_code == 200, response.text
+        return response.json()["turn_count"], response.json()["chunk_count"]
+
+    async def wait_until(condition, what: str) -> None:
+        deadline = time.monotonic() + TIMEOUT
+        while not condition():
+            assert time.monotonic() < deadline, f"{what} within {TIMEOUT}s"
+            await asyncio.sleep(1)
+
+    try:
+        async with mcp_http_session() as session:
+
+            async def remember(tags: list[str]) -> None:
+                arguments = {
+                    "text": text,
+                    "conversation_id": conversation_id,
+                    "workspace_id": WORKSPACE_ID,
+                    "tags": tags,
+                }
+                result = await session.call_tool("remember", arguments)
+                assert not result.isError, _text(result)
+
+            await remember([old_tag])
+            await wait_until(lambda: tagged(old_tag), "first tag not searchable")
+            assert all("user_tags" not in r["metadata"] for r in tagged(old_tag))
+            stored = stats()
+            assert stored[0] == 1
+
+            await remember([new_tag])
+            await wait_until(
+                lambda: tagged(new_tag) and not tagged(old_tag), "tags were not replaced"
+            )
+            arguments = {
+                "query": "quarterly review",
+                "search_mode": "keyword",
+                "workspace_id": WORKSPACE_ID,
+                "user_tags": [new_tag],
+            }
+            found = _structured_payload(await session.call_tool("search_documents", arguments))
+            assert found["results"]
+            assert all(r["user_tags"] == [new_tag.lower()] for r in found["results"])
+
+            await remember([])
+            await wait_until(
+                lambda: not tagged(new_tag) and not tagged(old_tag), "tags were not removed"
+            )
+        # Still the one memory, not stored again.
+        assert stats() == stored
+    finally:
+        client.delete(conversation_url, headers=REST_HEADERS)

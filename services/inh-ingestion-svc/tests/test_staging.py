@@ -1,8 +1,8 @@
 """Unit tests for StagingService.
 
 Tests mock the DatabaseService / session layer so no real PostgreSQL is needed.
-All 8 tests cover: write_text, read_text, write_chunks, read_chunks, cleanup,
-and cleanup_stale.
+Covers write_text, read_text, write_chunks, read_chunks and cleanup. The sweep of
+old rows is covered by test_staging_sweep_open_runs.py.
 """
 
 import json
@@ -184,33 +184,3 @@ class TestCleanup:
         assert params["wf_id"] == "wf-003"
 
         mock_session.commit.assert_called_once()
-
-
-class TestCleanupStale:
-    """cleanup_stale should DELETE old rows and return the deleted count."""
-
-    def test_cleanup_stale_returns_count_of_deleted_rows(self):
-        service, mock_db, mock_session = _make_service_with_mock_db()
-
-        # result.rowcount = 5 means 5 rows were deleted
-        mock_result = MagicMock()
-        mock_result.rowcount = 5
-        mock_session.execute.return_value = mock_result
-
-        deleted = service.cleanup_stale(max_age_hours=1)
-
-        assert deleted == 5
-        mock_db.get_session.assert_called_once()
-        mock_session.execute.assert_called_once()
-        mock_session.commit.assert_called_once()
-
-    def test_cleanup_stale_returns_zero_when_rowcount_none(self):
-        service, mock_db, mock_session = _make_service_with_mock_db()
-
-        mock_result = MagicMock()
-        mock_result.rowcount = None
-        mock_session.execute.return_value = mock_result
-
-        deleted = service.cleanup_stale()
-
-        assert deleted == 0

@@ -114,11 +114,14 @@ def client() -> Iterator[httpx.Client]:
         yield c
 
 
-def _search(client: httpx.Client, query: str) -> dict:
+def _search(client: httpx.Client, query: str, *, document_id: str | None = None) -> dict:
+    payload: dict[str, str | int | list[str]] = {"query": query, "limit": 20}
+    if document_id is not None:
+        payload["document_ids"] = [document_id]
     resp = client.post(
         f"{API_URL}/v1/search",
         headers={**HEADERS, "Content-Type": "application/json"},
-        json={"query": query, "limit": 20},
+        json=payload,
     )
     assert resp.status_code == 200, f"search failed: {resp.status_code} {resp.text}"
     return resp.json()
@@ -153,13 +156,22 @@ def _upload_bytes(client: httpx.Client, content: bytes, filename: str, content_t
     return document_id
 
 
-def _await_searchable(client: httpx.Client, document_id: str, query: str, label: str) -> dict:
-    """Poll ``/v1/search`` until ``document_id`` is returned; return the last body."""
+def _await_searchable(
+    client: httpx.Client,
+    document_id: str,
+    query: str,
+    label: str,
+    *,
+    min_chunks: int = 1,
+    scope_to_document: bool = False,
+) -> dict:
+    """Wait for distinct chunks of this document to appear in search."""
     deadline = time.monotonic() + TIMEOUT
     last: dict = {}
     while time.monotonic() < deadline:
-        last = _search(client, query)
-        if document_id in {r["document_id"] for r in last["results"]}:
+        last = _search(client, query, document_id=document_id if scope_to_document else None)
+        hits = {r["chunk_id"] for r in last["results"] if r["document_id"] == document_id}
+        if len(hits) >= min_chunks:
             return last
         time.sleep(3)
     pytest.fail(
@@ -194,7 +206,10 @@ def _delete(client: httpx.Client, document_id: str) -> None:
     ), f"DELETE of {document_id} returned {resp.status_code}, expected 204: {resp.text}"
 
 
-def test_upload_delete_gone_from_search_and_404(client: httpx.Client) -> None:
+@pytest.mark.parametrize(("records", "min_chunks"), [(1, 1), (40, 2)])
+def test_upload_delete_gone_from_search_and_404(
+    client: httpx.Client, records: int, min_chunks: int
+) -> None:
     """A deleted document disappears from BOTH the metadata store and search.
 
     The two assertions are not redundant -- they interrogate two different
@@ -214,16 +229,21 @@ def test_upload_delete_gone_from_search_and_404(client: httpx.Client) -> None:
     query = f"delete lifecycle probe {sentinel}"
     document_id = _upload_bytes(
         client,
-        (
-            f"# Delete lifecycle probe {sentinel}\n\n"
-            f"This document exists to be deleted. Sentinel: {sentinel}.\n"
+        # Repeat the sentinel across chunks so any surviving batch is searchable (#413).
+        "".join(
+            f"Delete lifecycle probe {sentinel}. Record {i} must disappear after deletion.\n\n"
+            for i in range(records)
         ).encode("utf-8"),
         f"delete-probe-{sentinel}.md",
         "text/markdown",
     )
 
     # Positive control: it has to be findable before "it is gone" means anything.
-    before = _await_searchable(client, document_id, query, "delete probe")
+    # Scope the probe so search diversification cannot fill the page with other documents.
+    _await_status(client, document_id, "processed", "delete probe")
+    before = _await_searchable(
+        client, document_id, query, "delete probe", min_chunks=min_chunks, scope_to_document=True
+    )
     assert any(
         sentinel in (r.get("content") or "") for r in before["results"]
     ), f"probe indexed but its sentinel is absent from the retrieved content: {before}"
@@ -239,13 +259,12 @@ def test_upload_delete_gone_from_search_and_404(client: httpx.Client) -> None:
         f"(the document row survived its own deletion): {resp.text}"
     )
 
-    # Vector store: polled, because eviction is only as synchronous as
-    # Weaviate's own indexing. Exceeding TIMEOUT here is a real finding
-    # (deleted content still being served), not a flaky test.
+    # Keep the same document filter. It matches the ID on indexed chunks, so
+    # any surviving chunk is still eligible even after the metadata row is gone.
     deadline = time.monotonic() + TIMEOUT
     last: dict = {}
     while time.monotonic() < deadline:
-        last = _search(client, query)
+        last = _search(client, query, document_id=document_id)
         hits = [
             r
             for r in last["results"]
@@ -301,6 +320,59 @@ def test_docx_becomes_searchable(client: httpx.Client) -> None:
     assert DOCX_SENTINEL in contents, (
         f"DOCX {document_id} is retrievable but its extracted text is not -- the sentinel "
         f"{DOCX_SENTINEL} is absent from every returned chunk: {body}"
+    )
+
+
+# Smoke: #120 extended the OCR path from PNG to four more image formats, and
+# the offline lanes cannot prove the registry's image entries work against a
+# running stack -- CI's fast lane installs neither the `ocr` extra nor the
+# tesseract binary, so every offline image test either mocks Pillow away or
+# skips outright. This lane's Compose image is the only place in CI that
+# carries a real OCR stack.
+#
+# Deliberately scoped to INTAKE (201 + the persisted mime_type), not to OCR
+# output: these payloads are valid file *signatures* rather than decodable
+# images, so asserting on extracted text would make a merge gate depend on
+# Tesseract's behavior for synthetic input. Extracted-text proof stays with
+# test_pdf_becomes_searchable and the offline OCR suites.
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("content", "filename", "content_type"),
+    [
+        (b"\xff\xd8\xff" + b"e2e-intake-jpeg", "e2e-intake.jpg", "image/jpeg"),
+        (b"RIFF\x00\x00\x00\x00WEBP" + b"e2e-intake-webp", "e2e-intake.webp", "image/webp"),
+        (b"BM" + b"e2e-intake-bmp", "e2e-intake.bmp", "image/bmp"),
+        (b"II*\x00" + b"e2e-intake-tiff-classic-le", "e2e-intake.tiff", "image/tiff"),
+        (b"MM\x00*" + b"e2e-intake-tiff-classic-be", "e2e-intake.tiff", "image/tiff"),
+        (b"II+\x00" + b"e2e-intake-bigtiff-le", "e2e-intake.tiff", "image/tiff"),
+        (b"MM\x00+" + b"e2e-intake-bigtiff-be", "e2e-intake.tiff", "image/tiff"),
+    ],
+    ids=["jpeg", "webp", "bmp", "tiff-classic-le", "tiff-classic-be", "bigtiff-le", "bigtiff-be"],
+)
+def test_image_formats_accepted_at_intake(
+    client: httpx.Client, content: bytes, filename: str, content_type: str
+) -> None:
+    """#120: every OCR image format is accepted by the LIVE intake path.
+
+    Exercises the whole intake chain against a running stack -- MIME
+    allow-list, magic-byte sniff, filename/extension cross-check, the object
+    write and the MQ publish -- for each format the registry claims to
+    accept, including both classic TIFF byte orders (version 42) and both
+    BigTIFF byte orders (version 43). A registry entry whose signature set is
+    wrong returns 400 here, which is exactly how BigTIFF's absence surfaced:
+    valid `II+\\x00` / `MM\\x00+` uploads were rejected at intake.
+
+    Asserts the persisted `mime_type` and not just the 201, so a type that is
+    accepted but stored as something else (and therefore routed to the wrong
+    extractor) still fails.
+    """
+    document_id = _upload_bytes(client, content, filename, content_type)
+    resp = client.get(f"{API_URL}/v1/documents/{document_id}", headers=HEADERS)
+    assert resp.status_code == 200, f"{filename} GET failed: {resp.status_code} {resp.text}"
+    persisted = resp.json()["mime_type"]
+    assert persisted == content_type, (
+        f"{filename} was accepted at intake but persisted as {persisted!r} "
+        f"instead of {content_type!r}"
     )
 
 
@@ -380,9 +452,25 @@ def test_xlsx_chunks_stay_within_bounds(client: httpx.Client) -> None:
     §6.2 was written, and ``.xlsx`` now resolves to ``chunking_hint="tabular"``
     → ``_chunk_by_rows``, which never splits a row and slices oversized ones.
     Measured on THIS fixture with the compose defaults: ``_chunk_by_sentences``
-    → 2 chunks, largest 28,344 chars (the defect); ``_chunk_by_rows`` → 22
-    chunks, largest 1,537. The overview text is stale, not wrong-in-principle
-    -- see the report for that finding.
+    → 2 chunks, largest 28,344 chars -- that IS the defect, and the number
+    that matters here: it is what "the whole sheet lands as one chunk" means
+    concretely for this fixture, independent of how tabular chunking happens
+    to be tuned. The overview text is stale, not wrong-in-principle -- see the
+    report for that finding.
+
+    ``_chunk_by_rows``'s own chunk count and largest-chunk size are
+    deliberately NOT pinned as literals here: they drift with tuning (row
+    batching, ``_token_budget_char_cap``, ``EMBEDDING_MAX_TOKENS``, ...), and a
+    docstring number nothing asserts has no way to notice it has gone stale --
+    this paragraph's own previous figure ("22 chunks, largest 1,537") already
+    had, silently, until #262. As of 2026-09-14, with the compose defaults,
+    ``_chunk_by_rows`` produces 51 chunks on this fixture, largest 786 chars
+    (well inside ``MAX_CHUNK_CHARS`` below) -- an "as of" observation to
+    sanity-check against, not a bound this test enforces. To re-measure: run
+    this test against a live stack (see the module docstring above) and read
+    ``sizes`` / ``len(chunks)`` at the ``assert not oversized`` line below, or
+    fetch ``GET /v1/chunks/{document_id}`` for the uploaded ``XLSX_FIXTURE``
+    by hand.
 
     So this stands as the live regression guard for the fix: if tabular
     chunking is ever reverted, mis-wired, or the registry hint stops resolving,

@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from inh_contracts.file_types import (
+    AUDIO_MAX_SIZE_BYTES,
     EXPLICITLY_UNSUPPORTED,
     FILE_TYPE_REGISTRY,
     ContentTypeMismatchError,
@@ -26,9 +27,12 @@ from inh_contracts.file_types import (
     get_spec_for_extension,
     get_spec_for_mime,
     get_spec_for_upload,
+    junk_file_message,
+    legacy_format_hint_for_mime,
     mcp_mime_types,
     mime_type_for_extension,
     render_markdown_table,
+    resolve_upload_spec,
     sniff_content_type,
 )
 
@@ -72,7 +76,7 @@ class TestRegistryShape:
                 )
 
     def test_current_registered_formats_are_exactly_these(self):
-        """Pins the full registered format set (20 as of #121/#122/#127).
+        """Pins the full registered format set (28 as of #123).
 
         The eight pre-#117 formats migrated with no
         loss (acceptance criterion: 'All 8 current formats migrate to
@@ -89,6 +93,10 @@ class TestRegistryShape:
             "xlsx",
             "pptx",
             "png",
+            "jpeg",
+            "webp",
+            "tiff",
+            "bmp",
             "eml",
             "epub",
             "rtf",
@@ -99,6 +107,10 @@ class TestRegistryShape:
             "code",
             "srt",
             "vtt",
+            "mp3",
+            "wav",
+            "m4a",
+            "ipynb",
         }
 
     def test_longtail_formats_present(self):
@@ -227,6 +239,81 @@ class TestLookups:
         assert get_spec_by_key("png").mime_types == ("image/png",)
         assert get_spec_by_key("does-not-exist") is None
 
+    def test_image_ocr_siblings_registered_rest_only(self):
+        """#120: JPEG/WebP/TIFF/BMP share png's extractor/extra/degradation
+        and stay REST-only (binary bytes cannot cross MCP upload_document)."""
+        expected = {
+            "jpeg": (("image/jpeg",), (".jpg", ".jpeg"), b"\xff\xd8\xff"),
+            "webp": (("image/webp",), (".webp",), b"WEBP"),
+            "tiff": (("image/tiff",), (".tif", ".tiff"), b"II*\x00"),
+            "bmp": (("image/bmp",), (".bmp",), b"BM"),
+        }
+        for key, (mimes, exts, magic) in expected.items():
+            spec = get_spec_by_key(key)
+            assert spec is not None, key
+            assert spec.mime_types == mimes
+            assert spec.extensions == exts
+            assert spec.magic == magic
+            assert spec.surfaces == frozenset({"rest"})
+            assert spec.extractor == "image_ocr"
+            assert spec.chunking_hint == "media"
+            assert spec.optional_extra == "ocr"
+            assert spec.degradation == "placeholder"
+
+    def test_tiff_accepts_both_endian_magics(self):
+        """#120: TIFF LE (II) is primary; BE (MM) is an alternate so sniffing
+        does not reject a legitimately big-endian TIFF declared image/tiff."""
+        spec = get_spec_by_key("tiff")
+        assert spec.magic == b"II*\x00"
+        # Classic BE plus both BigTIFF byte orders; order pins the tuple, not
+        # just membership, so a reordering that changes sniff precedence is
+        # visible here.
+        assert spec.magic_alternates == (b"MM\x00*", b"II+\x00", b"MM\x00+")
+        # Both endiannesses must sniff-accept under image/tiff.
+        assert sniff_content_type(b"II*\x00" + b"le-tiff", "image/tiff").key == "tiff"
+        assert sniff_content_type(b"MM\x00*" + b"be-tiff", "image/tiff").key == "tiff"
+
+    @pytest.mark.parametrize(
+        ("header", "label"),
+        [
+            (b"II*\x00", "classic little-endian (version 42)"),
+            (b"MM\x00*", "classic big-endian (version 42)"),
+            (b"II+\x00", "BigTIFF little-endian (version 43)"),
+            (b"MM\x00+", "BigTIFF big-endian (version 43)"),
+        ],
+        ids=["classic-le", "classic-be", "bigtiff-le", "bigtiff-be"],
+    )
+    def test_tiff_accepts_every_legal_header(self, header, label):
+        """All four legal TIFF headers sniff-accept under image/tiff.
+
+        A TIFF header is a 2-byte order mark ("II"/"MM") plus a 2-byte
+        version -- 42 for classic, 43 for BigTIFF. Sniffing only the classic
+        pair rejected valid BigTIFF uploads at intake with
+        ContentTypeMismatchError; all four are real files a client can
+        legitimately declare as image/tiff.
+        """
+        content = header + b"\x08\x00\x00\x00rest of the header"
+        assert sniff_content_type(content, "image/tiff").key == "tiff", label
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            b"II\x00\x00",  # order mark present, version 0 -- not a TIFF
+            b"II*\x01",  # version 298, neither 42 nor 43
+            b"XX*\x00",  # valid version, bogus byte-order mark
+            b"I*\x00I",  # right bytes, wrong order
+        ],
+        ids=["version-zero", "unknown-version", "bad-order-mark", "transposed"],
+    )
+    def test_tiff_rejects_non_tiff_headers(self, header):
+        """Widening to BigTIFF must not widen to arbitrary 4-byte prefixes.
+
+        Guards the obvious over-correction: accepting any "II"/"MM" prefix, or
+        any version byte, instead of exactly the four legal combinations.
+        """
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(header + b"padding bytes", "image/tiff")
+
     def test_all_mime_types_exact_set_and_order(self):
         """Pins the FULL registered MIME list, set AND order.
 
@@ -255,6 +342,11 @@ class TestLookups:
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             "image/png",
+            # #120: image OCR siblings (JPEG/WebP/TIFF/BMP)
+            "image/jpeg",
+            "image/webp",
+            "image/tiff",
+            "image/bmp",
             # #124/#125/#126: long-tail formats
             "message/rfc822",
             "application/epub+zip",
@@ -294,6 +386,15 @@ class TestLookups:
             # #127: subtitle transcripts
             "application/x-subrip",
             "text/vtt",
+            # #128: audio (ASR behind optional asr extra)
+            "audio/mpeg",
+            "audio/mp3",
+            "audio/wav",
+            "audio/x-wav",
+            "audio/mp4",
+            "audio/x-m4a",
+            # #123: Jupyter notebooks
+            "application/x-ipynb+json",
         ]
 
     def test_longtail_mime_types_present(self):
@@ -325,6 +426,7 @@ class TestLookups:
             "application/sql",
             "application/toml",
             "application/typescript",
+            "application/x-ipynb+json",
             "application/x-sh",
             "application/x-subrip",
             "application/xml",
@@ -355,6 +457,29 @@ class TestLookups:
             "text/xml",
             "text/yaml",
         )
+
+    def test_ipynb_extension_beats_a_plain_json_label(self):
+        """#123: a notebook is JSON, so clients label it application/json."""
+        for declared in ("application/json", "Application/JSON; charset=utf-8"):
+            resolution = resolve_upload_spec(declared, "Analysis.IPYNB")
+            assert resolution is not None
+            assert resolution.spec.key == "ipynb"
+            # Tells intake to store the notebook type instead of plain JSON.
+            assert resolution.via_generic_fallback
+
+    def test_eml_extension_beats_a_plain_text_label(self):
+        """#191: read as text, the raw MIME source would be indexed."""
+        resolution = resolve_upload_spec("text/plain; charset=utf-8", "mail.eml")
+        assert resolution is not None
+        assert resolution.spec.key == "eml"
+        assert resolution.via_generic_fallback
+        assert resolve_upload_spec("text/plain", "notes.txt").spec.key == "txt"
+
+    def test_narrowing_leaves_other_labels_and_files_alone(self):
+        assert resolve_upload_spec("application/json", "data.json").spec.key == "json"
+        assert resolve_upload_spec("application/json", "main.py").spec.key == "json"
+        assert resolve_upload_spec("application/json", "no-extension").spec.key == "json"
+        assert resolve_upload_spec("text/plain", "a.ipynb").spec.key == "txt"
 
     def test_json_is_rest_only(self):
         """JSON is textual but was never MCP-exposed pre-#117 -- the
@@ -732,6 +857,79 @@ class TestSniffContentType:
         with pytest.raises(ContentTypeMismatchError) as exc_info:
             sniff_content_type(png_magic, "text/plain")
         assert "png" in str(exc_info.value)
+
+    def test_jpeg_bytes_declared_as_text_plain_are_rejected(self):
+        """#120: images are the canonical mislabeled-binary case -- JPEG
+        magic under a text declaration must fail sniff the same way PNG does."""
+        jpeg_magic = b"\xff\xd8\xff" + b"rest of a fake jpeg"
+        with pytest.raises(ContentTypeMismatchError) as exc_info:
+            sniff_content_type(jpeg_magic, "text/plain")
+        assert "jpeg" in str(exc_info.value)
+
+    def test_webp_bytes_accept_when_webp_at_offset_8(self):
+        """#120: WebP signature lives at byte 8 inside a RIFF container."""
+        webp = b"RIFF\x00\x00\x00\x00WEBP" + b"fake"
+        assert sniff_content_type(webp, "image/webp").key == "webp"
+
+    def test_webp_declared_bytes_without_riff_are_rejected(self):
+        """#120: the RIFF container header is mandatory, not just the marker."""
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(b"NOPE\x00\x00\x00\x00WEBPfake", "image/webp")
+
+    def test_webp_marker_outside_offset_8_is_rejected(self):
+        """#120: 'WEBP' only counts at bytes 8-11, not anywhere in the window."""
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(b"RIFFWEBP\x00\x00\x00\x00fake", "image/webp")
+
+    def test_text_plain_starting_with_webp_is_not_mislabeled(self):
+        """#120: prose opening with 'WEBP' stays text/plain -- no RIFF header."""
+        prose = b"WEBP is a format name in this sentence."
+        assert sniff_content_type(prose, "text/plain").key == "txt"
+
+    def test_webp_rule_lives_in_spec_data_not_in_a_key_special_case(self):
+        """WebP's RIFF+WEBP rule is declared in the registry, not hardcoded.
+
+        Guards the SHAPE of a past defect, not only its symptom. The rule was
+        briefly implemented as `if spec.key == "webp"` inside the matcher,
+        which left `spec.magic` describing bytes the sniff no longer accepted.
+        Every caller that builds content from registry data then went stale
+        without any test in this package failing -- the break surfaced as an
+        unrelated-looking 400 on upload in another service.
+
+        So this asserts the property those callers actually depend on: a
+        minimal file assembled purely FROM the spec's declared data is
+        accepted by the sniff that reads the same data.
+        """
+        spec = get_spec_by_key("webp")
+        assert spec is not None
+        assert spec.magic == b"WEBP"
+        assert spec.magic_segments == ((0, b"RIFF"), (8, b"WEBP"))
+
+        header = bytearray(max(at + len(sig) for at, sig in spec.magic_segments))
+        for at, sig in spec.magic_segments:
+            header[at : at + len(sig)] = sig
+        assert sniff_content_type(bytes(header) + b"body", "image/webp").key == "webp"
+
+    def test_magic_segments_specs_declare_offsets_in_order(self):
+        """Segmented specs keep their pairs sorted, as the field documents.
+
+        Consumers that synthesize a minimal file write the segments in
+        sequence, so an out-of-order pair would have them seeking backwards.
+        """
+        for spec in FILE_TYPE_REGISTRY:
+            if not spec.magic_segments:
+                continue
+            offsets = [at for at, _ in spec.magic_segments]
+            assert offsets == sorted(offsets), spec.key
+
+    def test_bmp_prose_mention_does_not_false_positive(self):
+        """#120: BMP's 'BM' magic is anchored to the first 2 bytes so a
+        prose sentence containing 'BM' later in a text/plain upload is not
+        rejected as a BMP (same RTF lesson as #126 review item 5)."""
+        prose = b"Hello world. The BM marker appears mid-sentence."
+        # text/plain has no own magic; check 2 must NOT claim these bytes
+        # are BMP just because 'BM' appears past offset 0.
+        assert sniff_content_type(prose, "text/plain").key == "txt"
 
     def test_png_bytes_declared_as_pdf_are_rejected(self):
         png_magic = b"\x89PNG\r\n\x1a\n" + b"rest of a fake png"
@@ -1120,6 +1318,95 @@ class TestExplicitlyUnsupported:
         assert explicitly_unsupported_message_for_extension("no-extension-at-all") is None
 
 
+# ---------------------------------------------------------------------------
+# Legacy-format hint table (#192) -- MESSAGE TEXT ONLY, never dispatch. A
+# separate, smaller table than EXPLICITLY_UNSUPPORTED above: that table's
+# message REPLACES the generic allow-list (doc/msg have no supported
+# transitional overlap); #192's ask is ADDITIVE -- the generic list stays,
+# plus one bespoke sentence -- so it can't reuse EXPLICITLY_UNSUPPORTED's
+# wording without changing that established doc/msg behavior. Legacy
+# `.xls`/`.ppt` still have NO `FILE_TYPE_REGISTRY` entry and still hard-fail
+# exactly like any other unregistered type -- this table only changes the
+# reason string.
+# ---------------------------------------------------------------------------
+
+
+class TestLegacyFormatHint:
+    def test_xls_hint_names_xlsx_and_the_legacy_format(self):
+        hint = legacy_format_hint_for_mime("application/vnd.ms-excel")
+        assert hint is not None
+        assert ".xls" in hint
+        assert ".xlsx" in hint
+        # The replacement MIME is derived from the real xlsx registry entry
+        # (`get_spec_by_key`/`mime_type_for_extension`), not a second
+        # hardcoded copy of the long MIME string -- assert the derived value
+        # rather than retyping it, so this test would fail if the two drift.
+        xlsx_spec = get_spec_by_key("xlsx")
+        assert xlsx_spec is not None
+        assert xlsx_spec.mime_types[0] in hint
+
+    def test_ppt_hint_names_pptx_and_the_legacy_format(self):
+        hint = legacy_format_hint_for_mime("application/vnd.ms-powerpoint")
+        assert hint is not None
+        assert ".ppt" in hint
+        assert ".pptx" in hint
+        pptx_spec = get_spec_by_key("pptx")
+        assert pptx_spec is not None
+        assert pptx_spec.mime_types[0] in hint
+
+    def test_genuinely_unknown_type_gets_no_hint(self):
+        """A type with no legacy relationship at all (never registered, no
+        modern replacement) gets nothing extra -- only the generic message
+        applies for it, not a bespoke sentence."""
+        assert legacy_format_hint_for_mime("application/x-tar") is None
+
+    def test_registered_type_gets_no_hint(self):
+        assert legacy_format_hint_for_mime("application/pdf") is None
+
+    def test_hint_strips_content_type_parameters(self):
+        hint = legacy_format_hint_for_mime("application/vnd.ms-excel; charset=binary")
+        assert hint is not None
+        assert ".xlsx" in hint
+
+    def test_hint_is_case_and_whitespace_tolerant(self):
+        hint = legacy_format_hint_for_mime("  APPLICATION/VND.MS-EXCEL  ")
+        assert hint is not None
+
+    def test_legacy_mimes_still_have_no_registry_entry(self):
+        """Dispatch is unchanged by #192 -- the hint table is message-only.
+        This mirrors the xlsx/pptx FileTypeSpec comments' claim in code."""
+        registered_mimes = set(all_mime_types())
+        assert "application/vnd.ms-excel" not in registered_mimes
+        assert "application/vnd.ms-powerpoint" not in registered_mimes
+        assert get_spec_for_mime("application/vnd.ms-excel") is None
+        assert get_spec_for_mime("application/vnd.ms-powerpoint") is None
+
+    def test_unknown_content_type_error_includes_the_hint_for_xls(self):
+        """#192 requirement 1: the error itself carries the bespoke sentence
+        -- additive to (not instead of) the existing generic allow-list."""
+        error = UnknownContentTypeError("application/vnd.ms-excel")
+        message = str(error)
+        assert "Supported types:" in message  # generic list still present
+        assert "legacy .xls format" in message
+        assert ".xlsx" in message
+
+    def test_unknown_content_type_error_includes_the_hint_for_ppt(self):
+        error = UnknownContentTypeError("application/vnd.ms-powerpoint")
+        message = str(error)
+        assert "Supported types:" in message
+        assert "legacy .ppt format" in message
+        assert ".pptx" in message
+
+    def test_unknown_content_type_error_has_no_hint_for_a_genuinely_unknown_type(self):
+        """A real unknown type (never registered, no legacy relationship)
+        keeps ONLY the generic message -- no bespoke sentence appended."""
+        error = UnknownContentTypeError("application/x-tar")
+        message = str(error)
+        assert "Supported types:" in message
+        assert "legacy" not in message
+        assert "convert to" not in message
+
+
 class TestOOXMLSiblingsFromBatch3:
     """XLSX/PPTX registry and shared-magic tests carried over from the
     #118/#119 branch during the batch-3 merge (#118, #119)."""
@@ -1155,6 +1442,170 @@ class TestOOXMLSiblingsFromBatch3:
         assert spec.surfaces == frozenset({"rest"})
         assert spec.chunking_hint == "tabular"
         assert spec.extractor == "xlsx"
+
+
+class TestAudioAsrRegistry:
+    """#128: mp3 / wav / m4a — REST-only, optional asr extra, placeholder
+    degradation, shared audio_asr extractor, inherit global upload size."""
+
+    @pytest.mark.parametrize(
+        "key,mime,extension,magic",
+        [
+            ("mp3", "audio/mpeg", ".mp3", None),
+            ("wav", "audio/wav", ".wav", b"WAVE"),
+            ("m4a", "audio/mp4", ".m4a", b"ftyp"),
+        ],
+    )
+    def test_audio_specs_registered(self, key, mime, extension, magic):
+        spec = get_spec_for_mime(mime)
+        assert spec is not None
+        assert spec.key == key
+        assert extension in spec.extensions
+        assert spec.surfaces == frozenset({"rest"})
+        assert spec.optional_extra == "asr"
+        assert spec.degradation == "placeholder"
+        assert spec.chunking_hint == "prose"
+        assert spec.extractor == "audio_asr"
+        # #431: an explicit per-format cap, not the inherited global default.
+        assert spec.max_size_bytes == AUDIO_MAX_SIZE_BYTES
+        assert spec.magic == magic
+
+    def test_audio_size_cap_is_pinned_at_50_mib(self):
+        """#431: audio gets its OWN cap so raising the global upload cap for
+        documents can never silently admit longer recordings. 50 MiB matches
+        today's global cap: the request body is buffered in memory, so the
+        audio cap must not exceed it."""
+        assert AUDIO_MAX_SIZE_BYTES == 50 * 1024 * 1024
+        audio = [s for s in FILE_TYPE_REGISTRY if s.extractor == "audio_asr"]
+        assert {s.key for s in audio} == {"mp3", "wav", "m4a"}
+        assert all(s.max_size_bytes == AUDIO_MAX_SIZE_BYTES for s in audio)
+
+    def test_m4a_accepts_both_mime_aliases(self):
+        canonical = get_spec_for_mime("audio/mp4")
+        alias = get_spec_for_mime("audio/x-m4a")
+        assert canonical is not None and alias is not None
+        assert canonical.key == alias.key == "m4a"
+
+    @pytest.mark.parametrize("alias,key", [("audio/mp3", "mp3"), ("audio/x-wav", "wav")])
+    def test_common_audio_aliases_resolve(self, alias, key):
+        assert get_spec_for_mime(alias).key == key
+
+    def test_audio_types_are_absent_from_mcp_allow_list(self):
+        mcp = set(mcp_mime_types())
+        assert "audio/mpeg" not in mcp
+        assert "audio/wav" not in mcp
+        assert "audio/mp4" not in mcp
+        assert "audio/x-m4a" not in mcp
+
+    def test_wav_magic_rejects_plain_text_declared_as_wav(self):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(b"this is not a wav file at all", "audio/wav")
+
+    def test_real_wav_header_sniffs_clean(self):
+        # Minimal RIFF....WAVE header shape (size fields can be junk for sniff).
+        content = b"RIFF" + b"\x00\x00\x00\x00" + b"WAVE" + b"\x00" * 16
+        spec = sniff_content_type(content, "audio/wav")
+        assert spec.key == "wav"
+
+    # -- RIFF siblings (#120 x #128): WAV and WebP share the "RIFF" prefix, so
+    # each must be identified by its form type at byte 8, never by "RIFF".
+    _WAV = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 16
+    _WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+
+    def test_webp_is_not_rejected_as_wav(self):
+        """A bare RIFF magic on wav would reject every WebP at check 2."""
+        assert sniff_content_type(self._WEBP, "image/webp").key == "webp"
+
+    def test_wav_is_not_rejected_as_webp(self):
+        assert sniff_content_type(self._WAV, "audio/wav").key == "wav"
+
+    def test_wav_bytes_declared_as_webp_are_rejected(self):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(self._WAV, "image/webp")
+
+    def test_webp_bytes_declared_as_wav_are_rejected(self):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(self._WEBP, "audio/wav")
+
+    def test_wav_bytes_declared_as_text_name_wav(self):
+        with pytest.raises(ContentTypeMismatchError) as exc_info:
+            sniff_content_type(self._WAV, "text/plain")
+        assert "wav" in str(exc_info.value)
+
+    def test_avi_riff_declared_as_wav_is_rejected(self):
+        """Another RIFF form type (AVI) must not pass as WAV."""
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(b"RIFF\x24\x00\x00\x00AVI LIST" + b"\x00" * 16, "audio/wav")
+
+    def test_m4a_ftyp_sniffs_clean(self):
+        # ISO BMFF: size(4) + 'ftyp' at offset 4.
+        content = b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 8
+        spec = sniff_content_type(content, "audio/mp4")
+        assert spec.key == "m4a"
+
+    def test_mp3_without_magic_still_resolves_when_not_another_binary(self):
+        """mp3 has no reliable always-present magic (ID3 is optional;
+        frame-sync bytes false-positive easily). Declared audio/mpeg with
+        non-matching-other-binary bytes must still resolve."""
+        spec = sniff_content_type(b"\xff\xfb\x90\x00 fake mpeg frame sync", "audio/mpeg")
+        assert spec.key == "mp3"
+
+    @staticmethod
+    def _id3v2_prefix(tag_body: bytes) -> bytes:
+        """Minimal ID3v2.3 header + body (synchsafe size = len(tag_body))."""
+        n = len(tag_body)
+        synchsafe = bytes(
+            [
+                (n >> 21) & 0x7F,
+                (n >> 14) & 0x7F,
+                (n >> 7) & 0x7F,
+                n & 0x7F,
+            ]
+        )
+        # "ID3" + version 2.3.0 + flags + 4-byte synchsafe size
+        return b"ID3\x03\x00\x00" + synchsafe + tag_body
+
+    def test_mp3_id3_with_embedded_png_apic_is_accepted(self):
+        """Regression: ID3 APIC album art embeds a real PNG signature inside
+        the tag. Check 2 must not treat that as "this file is a PNG" -- only
+        the post-ID3 payload is cross-scanned (#128 E2E / YouTube exports)."""
+        png = b"\x89PNG\r\n\x1a\n" + b"fake-ihdr"
+        # Place PNG well inside the first 1024 bytes of the *whole* file so
+        # a naive whole-prefix scan would false-positive (byte ~556 in the
+        # production failure). Tag body is large enough to own that region.
+        tag_body = b"APIC\x00" + (b"\x00" * 540) + png + b"\x00" * 32
+        mpeg = b"\xff\xfb\x90\x00" + b"\x00" * 64
+        content = self._id3v2_prefix(tag_body) + mpeg
+        assert content[:3] == b"ID3"
+        assert b"\x89PNG\r\n\x1a\n" in content[:1024]
+        spec = sniff_content_type(content, "audio/mpeg")
+        assert spec.key == "mp3"
+
+    def test_mp3_id3_without_album_art_is_accepted(self):
+        tag_body = b"TIT2\x00\x00\x00\x05\x00\x00\x00title"
+        mpeg = b"\xff\xfb\x90\x00" + b"\x00" * 32
+        spec = sniff_content_type(self._id3v2_prefix(tag_body) + mpeg, "audio/mpeg")
+        assert spec.key == "mp3"
+
+    def test_raw_png_declared_as_audio_mpeg_is_rejected(self):
+        """Conflicting magic at the start of the file (no ID3) still fails."""
+        with pytest.raises(ContentTypeMismatchError) as exc_info:
+            sniff_content_type(b"\x89PNG\r\n\x1a\n fake png bytes", "audio/mpeg")
+        assert "png" in str(exc_info.value).lower()
+
+    def test_png_in_post_id3_payload_declared_as_audio_mpeg_is_rejected(self):
+        """ID3 skip must not hide a PNG that lives in the *audio payload*
+        after the tag -- that is still evidence of a mislabeled binary."""
+        # Empty ID3 body (header only) then a PNG payload.
+        content = self._id3v2_prefix(b"") + b"\x89PNG\r\n\x1a\n fake png bytes"
+        with pytest.raises(ContentTypeMismatchError) as exc_info:
+            sniff_content_type(content, "audio/mpeg")
+        assert "png" in str(exc_info.value).lower()
+
+
+class TestOOXMLSiblingsSharedMagicFollowups:
+    """Shared-ZIP-magic follow-ups that belong with #118/#119 OOXML siblings
+    (kept after TestAudioAsrRegistry so #128 inserts do not nest them)."""
 
     def test_xlsx_bytes_declared_as_docx_pass_the_byte_sniff(self):
         """The reachable case this guarantee implies: a byte sniff CANNOT
@@ -1233,3 +1684,108 @@ class TestOOXMLSiblingsFromBatch3:
             check_extension_consistency("workbook.xlsx", docx_spec)
         assert "xlsx" in str(exc_info.value)
         assert "docx" in str(exc_info.value)
+
+
+class TestTextContentCheck:
+    """#194: text-family uploads must look like text (bounded prefix)."""
+
+    @pytest.mark.parametrize("mime", ["text/plain", "application/json", "text/x-python"])
+    def test_nul_bytes_rejected(self, mime):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(b"MZ\x90\x00\x03\x00\x00\x00 not text", mime)
+
+    def test_high_control_ratio_rejected(self):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(bytes(range(1, 9)) * 100, "text/plain")
+
+    def test_nul_beyond_prefix_not_inspected(self):
+        assert sniff_content_type(b"a" * 9000 + b"\x00", "text/plain").key == "txt"
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            "héllo wörld\n\ttab".encode(),
+            b"\xef\xbb\xbfutf8 bom text",
+            "hello".encode("utf-16"),  # BOM + NULs
+            "hello".encode("utf-32"),
+            "caf\xe9 latin-1".encode("latin-1"),
+            b"",
+        ],
+    )
+    def test_legitimate_text_accepted(self, data):
+        assert sniff_content_type(data, "text/plain").key == "txt"
+
+
+class TestTextContentCheckWide:
+    """#194 follow-ups: decode-based UTF-16/32 check and EML containers."""
+
+    @pytest.mark.parametrize("enc", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    def test_bomless_wide_json_accepted(self, enc):
+        assert sniff_content_type('{"id":12}'.encode(enc) * 3, "application/json")
+
+    def test_wide_text_cut_at_prefix_boundary_accepted(self):
+        data = ("hello world " * 2000).encode("utf-16")
+        assert sniff_content_type(data, "text/plain").key == "txt"
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            b"\xff\xfe\x00\x00" + b"\xff" * 24,
+            b"\xff\xfe" + b"\x01\x00" * 40,
+            b"\xfe\xff" + b"\x00\x01" * 40,
+        ],
+    )
+    def test_wide_bom_does_not_exempt_binary(self, data):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(data, "text/plain")
+
+    def test_eml_with_binary_attachment_accepted(self):
+        eml = (
+            b"From: a@example.org\r\nTo: b@example.org\r\nSubject: hi\r\n"
+            b"Content-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\n"
+            b"Content-Type: text/plain\r\n\r\nbody\r\n--XX\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            b"Content-Transfer-Encoding: binary\r\n\r\n" + b"\x00\x01\x02" * 200 + b"\r\n--XX--\r\n"
+        )
+        assert sniff_content_type(eml, "message/rfc822").key == "eml"
+
+
+class TestTextContentCheckRound2:
+    @pytest.mark.parametrize("data", [b"\xff\xfeA\x00B", b"\xff\xfe\x00\x00\xff"])
+    def test_truncated_wide_whole_content_rejected(self, data):
+        with pytest.raises(ContentTypeMismatchError):
+            sniff_content_type(data, "text/plain")
+
+    @pytest.mark.parametrize("enc", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    @pytest.mark.parametrize("text", ["0", '{"k":"日本語"}', '"日本語テキスト"'])
+    def test_bomless_wide_json_short_or_cjk_accepted(self, text, enc):
+        assert sniff_content_type(text.encode(enc), "application/json").key == "json"
+
+
+class TestJunkFileMessage:
+    """#162: files an OS or Office creates on its own are refused by name."""
+
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            ".DS_Store",
+            "Thumbs.db",
+            "THUMBS.DB",
+            "Desktop.ini",
+            "._report.pdf",
+            "~$report.docx",
+            "folder/.DS_Store",
+            "C:\\docs\\~$report.docx",
+        ],
+    )
+    def test_junk_names_get_a_reason(self, filename):
+        message = junk_file_message(filename)
+        assert message is not None
+        assert "not a document" in message
+
+    @pytest.mark.parametrize(
+        "filename",
+        ["report.docx", ".gitignore", "_notes.md", "~draft.md", "my.DS_Store.md", "._dir/a.md", ""],
+    )
+    def test_ordinary_names_pass(self, filename):
+        assert junk_file_message(filename) is None

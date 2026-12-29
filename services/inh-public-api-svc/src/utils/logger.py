@@ -15,13 +15,13 @@ import structlog
 
 
 def _add_logger_name(logger: Any, method_name: str, event_dict: dict[str, Any]) -> dict[str, Any]:
-    """Add logger name to event dict for PrintLogger."""
-    if "logger" not in event_dict:
-        if hasattr(logger, "_context") and isinstance(logger._context, dict):
-            if "logger" in logger._context:
-                event_dict["logger"] = logger._context["logger"]
-        elif hasattr(logger, "name"):
-            event_dict["logger"] = logger.name
+    """Log the module name from `get_logger` as ``logger``.
+
+    `structlog.get_logger` reserves the keyword ``logger``, so the name
+    travels as ``logger_name``.
+    """
+    if "logger_name" in event_dict:
+        event_dict["logger"] = event_dict.pop("logger_name")
     return event_dict
 
 
@@ -55,6 +55,25 @@ def _format_for_gcp(logger: Any, method_name: str, event_dict: dict[str, Any]) -
     return event_dict
 
 
+def _json_formatter() -> logging.Formatter:
+    """Give log lines of libraries (uvicorn, httpx) the same JSON shape as ours."""
+    return structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=[
+            structlog.contextvars.merge_contextvars,
+            structlog.stdlib.add_log_level,
+            structlog.stdlib.add_logger_name,
+            structlog.processors.TimeStamper(fmt="iso"),
+        ],
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.format_exc_info,
+            _add_service_context,
+            _format_for_gcp,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+
+
 def configure_logging(log_level: str = "INFO", json_format: bool = False) -> None:
     """Configure structlog with appropriate processors.
 
@@ -68,6 +87,10 @@ def configure_logging(log_level: str = "INFO", json_format: bool = False) -> Non
         stream=sys.stdout,
         level=getattr(logging, log_level.upper()),
     )
+
+    if json_format:
+        for handler in logging.getLogger().handlers:
+            handler.setFormatter(_json_formatter())
 
     # Silence noisy loggers
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -90,14 +113,22 @@ def configure_logging(log_level: str = "INFO", json_format: bool = False) -> Non
         # Production: JSON format for GCP Cloud Logging
         processors.extend(
             [
+                # JSON cannot hold an exception object; write the traceback as text.
+                structlog.processors.format_exc_info,
                 _add_service_context,
                 _format_for_gcp,
                 structlog.processors.JSONRenderer(),
             ]
         )
     else:
-        # Development: Console format with colors
-        processors.append(structlog.dev.ConsoleRenderer(colors=True))
+        # Development: Console format with colors. Plain tracebacks: with `rich`
+        # installed the default ones print local variables, which include the
+        # caller's API key, and take seconds of CPU each.
+        processors.append(
+            structlog.dev.ConsoleRenderer(
+                colors=True, exception_formatter=structlog.dev.plain_traceback
+            )
+        )
 
     structlog.configure(
         processors=processors,
@@ -117,10 +148,11 @@ def get_logger(name: str | None = None) -> structlog.BoundLogger:
     Returns:
         Configured structlog BoundLogger.
     """
-    logger = structlog.get_logger(name)
+    # Passed as an initial value, not with .bind(): bind() at import time fixes the
+    # logger to structlog's defaults, so configure_logging() would not reach it.
     if name:
-        logger = logger.bind(logger=name)
-    return logger
+        return structlog.get_logger(name, logger_name=name)
+    return structlog.get_logger()
 
 
 def bind_request_context(

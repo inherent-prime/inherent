@@ -50,3 +50,16 @@ async def test_s3_fetch_uses_stat_not_full_read(mock_get_storage, mock_track):
     assert out.size_bytes == 4096
     backend.get_size.assert_called_once()
     backend.read_file.assert_not_called()
+
+
+def test_fetch_retry_window_covers_storage_read_after_write_lag():
+    """#415: a transient not-found right after upload must be retried for
+    well over the old ~6s window before the workflow dead-letters."""
+    from src.temporal.workflows.document_ingestion import FETCH_RETRY_POLICY
+
+    p = FETCH_RETRY_POLICY
+    delays, d = [], p.initial_interval.total_seconds()
+    for _ in range(p.maximum_attempts - 1):
+        delays.append(min(d, p.maximum_interval.total_seconds()))
+        d *= p.backoff_coefficient
+    assert sum(delays) >= 30

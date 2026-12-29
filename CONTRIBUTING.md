@@ -164,6 +164,7 @@ graphify .
 
 - Explain the problem and the approach.
 - Update docs when behavior, setup, or repository boundaries change.
+- Renaming, moving, or removing a page under `docs/` adds a redirect for its old URL in the same PR (`redirect_maps` in `mkdocs.yml`).
 - Keep README and service-specific docs consistent.
 - Run `make check` (or the relevant service checks) before opening a PR.
 

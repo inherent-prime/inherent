@@ -46,6 +46,15 @@ DOCUMENTS_PROCESSED_TOTAL = Counter(
     ["content_type"],
 )
 
+# Messages dropped by the Redis MQ consumer after exceeding the max-delivery
+# cap (poison messages, #182). Labelled by stream (a fixed, configured topic
+# name -- bounded, never per-message).
+MQ_MESSAGES_DROPPED_TOTAL = Counter(
+    "ingestion_mq_messages_dropped_total",
+    "MQ messages dropped after exceeding max deliveries",
+    ["stream"],
+)
+
 # Audit messages dropped for a permanently-invalid payload (e.g. missing
 # audit_id). Retrying can't fix these, so they are dropped — but the drop must
 # be observable, not silent (#18). `reason` is a small bounded set.
@@ -86,6 +95,13 @@ WORKFLOW_START_LATENCY = Histogram(
     buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
 )
 
+# Completion events (core.document.processed.v1) given up on after the last
+# attempt. Downstream services never hear about these documents (#447).
+COMPLETION_PUBLISH_EXHAUSTED_TOTAL = Counter(
+    "ingestion_completion_publish_exhausted_total",
+    "Completion events dropped because every publish attempt failed",
+)
+
 # Number of pending (delivered-but-unACKed) messages on an MQ stream/group.
 # A persistently growing value indicates the consumer is falling behind
 # (backpressure building up). Set best-effort via XPENDING.
@@ -93,6 +109,41 @@ MQ_STREAM_PENDING = Gauge(
     "ingestion_mq_stream_pending",
     "Number of pending (unacknowledged) messages on the MQ stream",
     ["stream", "group"],
+)
+
+# Dead-letter rows that still need attention, over all workspaces (#370). Set by
+# a background task in the worker, because worker mode serves /metrics from a
+# thread with no per-scrape hook. Every replica reports the same database-wide
+# number, so aggregate with max(), not sum(). `kind` separates conversation
+# flushes, which a retry cannot fix. No workspace label: it would be unbounded.
+DEAD_LETTER_JOBS = Gauge(
+    "ingestion_dead_letter_jobs",
+    "Unresolved dead-letter jobs, by status and kind",
+    ["status", "kind"],
+)
+
+# ── Redaction Metrics (#307) ─────────────────────────────────────────
+
+# Credential redactions performed by the redact_turns activity, by detector
+# type (e.g. 'api_key', 'jwt', 'private_key', 'connection_string',
+# 'high_entropy_token', 'custom'). One increment per MATCH, not per turn --
+# a turn with three API keys increments this three times.
+REDACTIONS_TOTAL = Counter(
+    "ingestion_redactions_total",
+    "Total number of credential redactions performed, by type",
+    ["redaction_type"],
+)
+
+# Turns dropped because their own redaction pass raised (#307: non-retryable
+# per-turn failure -- the turn is dropped and audited rather than retried or
+# stored unredacted). `detector` names which detector raised, matching
+# redaction_audit.detector -- an increase here with no corresponding
+# ingestion_redactions_total growth is the signal that turns are being
+# silently lost rather than successfully redacted.
+REDACTED_TURNS_DROPPED_TOTAL = Counter(
+    "ingestion_redacted_turns_dropped_total",
+    "Total number of turns dropped due to a redaction failure, by detector",
+    ["detector"],
 )
 
 # ── Database Metrics ─────────────────────────────────────────────────
@@ -121,3 +172,45 @@ TEMPORAL_WORKER_RUNNING = Gauge(
 def get_metrics() -> bytes:
     """Generate Prometheus metrics output."""
     return generate_latest()
+
+
+# ── Business-metric helper (#411) ────────────────────────────────────
+
+
+def bounded_content_type(content_type: str | None) -> str:
+    """Collapse a user-supplied MIME type into a small fixed label set.
+
+    ``content_type`` comes from the upload, so using it raw as a Prometheus
+    label would let clients create unbounded series.
+    """
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct == "application/pdf":
+        return "pdf"
+    if ct.startswith("image/"):
+        return "image"
+    if ct.startswith("audio/"):
+        return "audio"
+    if ct.startswith("text/"):
+        return "text"
+    if ct.startswith("application/") and any(
+        k in ct
+        for k in ("word", "excel", "sheet", "presentation", "powerpoint", "opendocument", "epub")
+    ):
+        return "office"
+    return "other"
+
+
+def record_ingestion_outcome(
+    *, content_type: str | None, success: bool, chunks_created: int, processing_time_ms: int
+) -> None:
+    """Increment the ingestion business metrics for one finished workflow.
+
+    Called from an ACTIVITY (worker process), never from workflow code, which
+    must stay deterministic. The worker process serves these via
+    ``start_http_server`` (src/main.py), so they are exported.
+    """
+    WORKFLOW_RUNS_TOTAL.labels(status="success" if success else "failed").inc()
+    WORKFLOW_DURATION.observe(max(processing_time_ms, 0) / 1000.0)
+    if success:
+        CHUNKS_CREATED_TOTAL.inc(chunks_created)
+        DOCUMENTS_PROCESSED_TOTAL.labels(content_type=bounded_content_type(content_type)).inc()

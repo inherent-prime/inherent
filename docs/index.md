@@ -7,8 +7,10 @@ systems can actually query: a self-hostable ingestion, indexing, storage,
 and retrieval layer for a private RAG system, exposed over REST and MCP.
 
 You connect sources — plain text, Markdown, CSV, HTML, PDF, JSON, DOCX,
-XLSX, PPTX, PNG (OCR), EML, EPUB, RTF, ODT, YAML/TOML/XML, source code
-(Python, JS/TS, Go, Java, Rust, and more), SRT/WebVTT transcripts — see the
+XLSX, PPTX, images via OCR (PNG/JPEG/WebP/TIFF/BMP), EML, EPUB, RTF, ODT,
+YAML/TOML/XML, source code
+(Python, JS/TS, Go, Java, Rust, and more), Jupyter notebooks, SRT/WebVTT transcripts, audio
+(MP3/WAV/M4A via optional ASR) — see the
 full [supported file types](reference/file-types.md) list — and Inherent
 extracts, chunks, embeds, stores, and serves retrieval with citations,
 permissions, and freshness signals.
@@ -16,18 +18,28 @@ permissions, and freshness signals.
 [Get started locally](getting-started/local.md){ .md-button .md-button--primary }
 [What's new](release-notes.md){ .md-button }
 
+## Start with the CLI
+
+```bash
+pip install inherent
+inherent up
+inherent connect claude --print
+```
+
+Use `make quickstart` when contributing from a checkout.
+
 ## Fast routes
 
 | If you need to... | Open this |
 | --- | --- |
 | Start the system locally and run the first upload/search flow | [Local quickstart](getting-started/local.md) |
-| Deploy to a Hetzner VM with Terraform | [Production](getting-started/production.md) |
 | Harden the stack before real users/data | [Production hardening](deploy/production.md) |
 | Separate content by clearance, tenant, or need-to-know | [Access-control model](access-control.md) |
 | Replace a document that changed, or run a clean retrieval eval | [Keeping content current](keeping-content-current.md) |
 | Call the API — every endpoint, with curl examples | [API examples](examples/README.md) · [REST API reference](reference/rest-api.md) |
 | Wire an agent over MCP | [MCP tools reference](reference/mcp-tools.md) |
 | Configure the services | [Configuration reference](reference/configuration.md) |
+| Understand optional audio ASR (STT) | [Optional audio ASR](reference/audio-asr.md) |
 | See what changed in each release | [Release notes](release-notes.md) |
 | Understand the design decisions | [ADR index](adr/README.md) |
 | Contribute, report a vulnerability, get help | [Contributing](community/contributing.md) · [Security](community/security.md) · [Support](community/support.md) |

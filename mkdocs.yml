@@ -40,7 +40,11 @@ markdown_extensions:
   - toc:
       permalink: true
   - pymdownx.highlight
-  - pymdownx.superfences
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.details
   - pymdownx.snippets:
       base_path: ["."]
@@ -48,6 +52,17 @@ markdown_extensions:
 
 plugins:
   - search
+  # Renamed, moved or removed a page? Add "old.md: new.md" here in the same PR,
+  # or every link to the old URL breaks (#313). Point older entries straight at
+  # the new page too: a target must be a page that exists now.
+  - redirects:
+      redirect_maps:
+        getting-started/production.md: deploy/production.md
+        getting-started/deploy-hetzner.md: deploy/production.md
+        getting-started/local-vm-test.md: getting-started/local.md
+        deploy/azure.md: deploy/production.md
+        deploy/azure-dr-runbook.md: deploy/production.md#9-back-up-your-data
+        audit/act-hetzner-e2e-weaviate-401.md: testing.md
 
 # Internal artifacts never published to the site.
 # /README.md would collide with index.md (both map to site root).
@@ -69,8 +84,6 @@ nav:
   - Home: index.md
   - Getting Started:
       - Local quickstart: getting-started/local.md
-      - Production (Hetzner + Terraform): getting-started/production.md
-      - Laptop VM test: getting-started/local-vm-test.md
   - Guides:
       - Access-control model: access-control.md
       - Keeping content current: keeping-content-current.md
@@ -79,10 +92,16 @@ nav:
       - Advanced indexes: advanced-indexes.md
   - Reference:
       - API examples: examples/README.md
+      - CLI: reference/cli.md
       - REST API: reference/rest-api.md
       - MCP tools: reference/mcp-tools.md
       - Configuration: reference/configuration.md
       - Supported file types: reference/file-types.md
+      - Optional audio ASR: reference/audio-asr.md
+      - Vertical packs: reference/vertical-packs.md
+      - Retrieval evals: reference/retrieval-evals.md
+      - Search ranking: reference/search-ranking.md
+      - Audit log: reference/audit-log.md
   - Release Notes: release-notes.md
   - Architecture:
       - System overview: architecture/overview.md

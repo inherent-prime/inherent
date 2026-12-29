@@ -2,6 +2,7 @@
 
 from .audit_logging import AuditLoggingMiddleware
 from .authentication import AuthenticationMiddleware
+from .body_auth import BodyAuthMiddleware
 from .error_handler import ErrorHandlerMiddleware
 from .rate_limiting import RateLimitingMiddleware
 from .request_context import RequestContextMiddleware, get_request_context
@@ -12,6 +13,7 @@ __all__ = [
     "get_request_context",
     "SecurityHeadersMiddleware",
     "AuthenticationMiddleware",
+    "BodyAuthMiddleware",
     "RateLimitingMiddleware",
     "AuditLoggingMiddleware",
     "ErrorHandlerMiddleware",

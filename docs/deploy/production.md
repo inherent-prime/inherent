@@ -14,10 +14,52 @@ future or hosted-only.
 datastore on an internal network (the release stack already binds them to
 loopback).
 
+## Running From Published Images
+
+The two custom services are public images —
+`ghcr.io/inherent-prime/ingestion-svc` and `ghcr.io/inherent-prime/public-api-svc`
+— no registry login is needed to pull. Override the source with the
+`INHERENT_REGISTRY` / `INHERENT_VERSION` env vars to pin a version or point at
+a private mirror.
+
+The stack initializes the database automatically: an init container runs the
+ingestion image in `SERVICE_MODE=migrate`, applying the SQL migrations baked
+into the image (idempotent and non-destructive — safe to restart).
+
+The embedding service (`text-embeddings-inference`) is **amd64-only**; on
+Apple Silicon / arm64 it runs under emulation (slower first start). Run the
+full stack on an amd64 host for production-like performance.
+
+Seed a local dev workspace + API key with the bootstrap script (needs no
+checkout — it only talks to the running containers via `docker exec`):
+
+```bash
+curl -O https://raw.githubusercontent.com/inherent-prime/inherent/main/scripts/dev/bootstrap.sh
+PG_CONTAINER=inherent-oss-postgres MONGO_CONTAINER=inherent-oss-mongodb \
+  bash bootstrap.sh
+```
+
+The seeded `ink_dev_local_key_001` is a **dev convenience** — create your own
+workspace and API keys (see [§8](#8-provision-workspaces-and-api-keys)) before
+exposing the stack to anything real.
+
+## CLI clients
+
+Point client-only commands at this deployment without writing local config:
+
+```bash
+export INHERENT_URL=https://memory.example.com
+export INHERENT_API_KEY=ink_<key>
+inherent --json whoami
+```
+
+`inherent up`, key creation, and key revocation manage a local stack only.
+
 ## Pre-flight Checklist
 
 - [ ] Strong secrets set: `POSTGRES_PASSWORD`, `WEAVIATE_API_KEY`, `INGESTION_API_KEY`
 - [ ] Seeded `ink_dev_local_key_001` **not** reused — your own `ink_` key created
+- [ ] Both services connect to Postgres as `inherent_app`, not the admin user
 - [ ] `ENVIRONMENT=production` on the public API
 - [ ] Real object storage configured; `s3rver` removed
 - [ ] MongoDB authentication enabled
@@ -37,6 +79,68 @@ in `docker-compose.release.yml`). Set strong, unique values for all three.
 
 Do **not** reuse the seeded application API key `ink_dev_local_key_001` or the
 dev ingestion key. Create your own — see [§8](#8-provision-workspaces-and-api-keys).
+
+### Use a least-privilege database role
+
+By default both services connect to PostgreSQL as the admin user, so a leaked
+`DATABASE_URL` gives full control of the server, including Temporal's
+databases. Run them as `inherent_app` instead:
+
+| Job | Connects as | Why |
+| --- | --- | --- |
+| `inh-ingestion-svc`, `inh-public-api-svc` | `inherent_app` | Read and write rows. No schema changes, no `TRUNCATE` |
+| Migrations (`postgres-init`) | admin | Creates and drops tables |
+| `bootstrap`, `inherent keys create` / `revoke` | admin | Creates API keys |
+| Temporal | admin, or its own role | Owns its own databases |
+
+On `api_keys`, `inherent_app` can read, and can update only `status`,
+`last_used_at` and `updated_at`. It can revoke a key but not reactivate one, and
+it cannot create a key or change what a key may access. It has no access to the `_migrations` table.
+
+1. After the migrations have run, create the role **as the user that runs the
+   migrations**. Default grants for future tables apply only to that user's
+   tables.
+
+   ```bash
+   curl -O https://raw.githubusercontent.com/inherent-prime/inherent/main/scripts/postgres/create_app_role.sql
+
+   # Compose stack:
+   docker exec -i inherent-oss-postgres psql -U postgres -d knowledge_base \
+     -v ON_ERROR_STOP=1 --single-transaction < create_app_role.sql
+
+   # Managed PostgreSQL:
+   psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction \
+     -f create_app_role.sql
+   ```
+
+   The script stops without changing anything if an `inherent_app` role with
+   other powers already exists, or if every role may create tables in `public`
+   (databases first created on PostgreSQL 14 or older) or schemas in the
+   database. The error says what to do.
+
+2. Set its password: open `psql` as the admin and run `\password inherent_app`.
+3. Point both services at the role and recreate them. With Compose, set
+   `APP_DATABASE_URL`; migrations and bootstrap keep the admin user. Elsewhere,
+   set `DATABASE_URL` on the two services only. URL-encode special characters
+   in the password.
+
+   ```bash
+   # .env
+   APP_DATABASE_URL=postgresql://inherent_app:<password>@postgres:5432/knowledge_base
+   ```
+
+   ```bash
+   # Not `restart`: that keeps the old environment, so the services stay admin.
+   docker compose -f docker-compose.release.yml up -d inh-ingestion-svc inh-public-api-svc
+
+   # Check: the user must be inherent_app.
+   docker exec inherent-oss-postgres psql -U postgres -c \
+     "SELECT DISTINCT usename FROM pg_stat_activity WHERE datname = 'knowledge_base'"
+   ```
+
+Existing volumes and data stay as they are. To go back, unset
+`APP_DATABASE_URL` and run the same `up -d`. Tables added by later upgrades are covered; running the
+script again is safe.
 
 ## 2. Set `ENVIRONMENT=production`
 
@@ -58,8 +162,12 @@ Set `ENVIRONMENT=production` before exposing the API to anything real.
 The demo stores document blobs in `s3rver`, a Node-based S3 mock, with
 credentials defaulting to `S3RVER`. Replace it with real S3-compatible storage.
 
-The application supports `s3`, `gcs`, and `azure` backends
-(`services/inh-ingestion-svc/src/temporal/models.py`). To switch:
+The application implements only `s3`-compatible and `local` storage backends.
+`services/inh-ingestion-svc/src/temporal/models.py` also defines `gcs` and
+`azure` as enum values, but neither has a client implementation — setting
+`STORAGE_BACKEND=gcs` or `azure` fails at runtime. On a cloud without native
+S3, run an S3-compatible store such as MinIO. To switch to real S3-compatible
+storage:
 
 1. Remove the `s3rver` service and the `depends_on: s3rver` entries from your
    compose file.
@@ -85,6 +193,20 @@ The application supports `s3`, `gcs`, and `azure` backends
    var is unset. If you need public-api-svc on a *different* region than
    ingestion-svc (uncommon), set `AWS_S3_REGION` as well — it takes
    precedence over `AWS_REGION` for that service only.
+
+4. Give the credentials these permissions. A workspace purge deletes the
+   workspace's uploads, and fails if one is missing:
+
+   | Permission | On | Used by |
+   | --- | --- | --- |
+   | `s3:PutObject`, `s3:DeleteObject` | `<bucket>/*` | public-api: upload, delete a document |
+   | `s3:GetObject` | `<bucket>/*` | ingestion: read uploads |
+   | `s3:ListBucket`, `s3:GetBucketVersioning` | `<bucket>` | ingestion: workspace purge |
+   | `s3:DeleteObject` | `<bucket>/*` | ingestion: workspace purge |
+   | `s3:ListBucketVersions` on `<bucket>`, `s3:DeleteObjectVersion` on `<bucket>/*` | | ingestion: workspace purge, if the bucket has (or had) versioning |
+
+   Object Lock or a retention rule on the bucket makes the purge fail until it
+   expires.
 
 ## 4. Enable MongoDB authentication
 
@@ -150,8 +272,10 @@ services.
 
 Inherent has **no key-management REST API** today — application keys are stored
 as an SHA-256 hash in the PostgreSQL `api_keys` table plus a workspace record in
-MongoDB. The `bootstrap.sh` script creates both. Run it with your own values
-instead of the seeded defaults:
+MongoDB. The release stack's one-shot `bootstrap` service creates one principal
+from `INHERENT_API_KEY`, `INHERENT_WORKSPACE_ID`, and `INHERENT_USER_ID`; it
+must complete before the public API starts. Set deployment-specific values.
+For a checkout-based deployment, `bootstrap.sh` creates the same two records:
 
 ```bash
 API_KEY=ink_<your-strong-key> WORKSPACE_ID=<your-workspace> \
@@ -164,10 +288,12 @@ Application keys must start with `ink_` (any other prefix is rejected). Rotate
 the `INGESTION_API_KEY` on the same schedule as your other secrets.
 
 **The script also knows about a second, tenancy-test principal
-(`ink_dev_local_key_002` / `ws_local_002`) and deliberately does NOT create it
+(`ink_dev_local_key_002` / `ws_local_002`, plus a user-scoped key
+`ink_dev_local_key_003` for the fan-out test) and deliberately does NOT create it
 here.** It is seeded only when `API_KEY` is left at the local dev default
 `ink_dev_local_key_001`, or when `SEED_PRINCIPAL_B=1` is passed explicitly.
-Overriding `API_KEY` as above — which every non-local caller does — skips it,
+The user-scoped key is stricter: it is seeded only when `API_KEY` is the local
+dev default, never via `SEED_PRINCIPAL_B=1`. Overriding `API_KEY` as above — which every non-local caller does — skips it,
 and the script says so on stdout. Never set `SEED_PRINCIPAL_B=1` on a real
 deployment without also overriding `API_KEY_B`, `WORKSPACE_ID_B` and
 `USER_ID_B`: the defaults are published in this repository.
@@ -198,6 +324,18 @@ snapshots for every stateful store:
 Weaviate is the only store you can fully rebuild (re-embed from the originals),
 and only if the object storage blobs survive. Protect object storage and Postgres
 first.
+
+### After a full disk
+
+Uploads are refused or end as `failed` while the disk is full. Free some space,
+then recreate the containers; the data stays in its volumes. Without this,
+Weaviate stays read-only once disk use passed 90%, so new documents keep failing.
+
+```bash
+docker compose -f docker-compose.release.yml up -d --force-recreate --wait
+```
+
+Then upload the failed documents again.
 
 ## 10. (Optional) Point at managed dependencies
 

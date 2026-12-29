@@ -8,6 +8,10 @@
 # images from their own public registries. Override the source with:
 #   INHERENT_REGISTRY (default ghcr.io/inherent-prime)
 #   INHERENT_VERSION  (default latest)
+#   INHERENT_ASR      (default unset) -- any non-empty value, e.g. 1, selects
+#                     the ingestion-svc:<version>-asr image, which adds
+#                     speech-to-text for mp3/wav/m4a (#430). Unset (not 0)
+#                     to turn it off. `inherent up --asr` sets it.
 #
 # Database initialization runs the ingestion image in SERVICE_MODE=migrate
 # (migrations are baked into that image) instead of bind-mounting ./scripts,
@@ -42,7 +46,7 @@ services:
   # Replaces the dev compose's bind-mounted psql `postgres-init` step so the
   # release stack needs no host files. Idempotent + non-destructive (#16).
   postgres-init:
-    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}
+    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}${INHERENT_ASR:+-asr}
     container_name: inherent-oss-postgres-init
     depends_on:
       postgres:
@@ -74,6 +78,35 @@ services:
       retries: 5
     networks:
       - inherent-oss
+
+  # One-shot seed of the default workspace + API key, so a pip-installed CLI
+  # never needs a database connection of its own (#275 decision 4). Same
+  # pattern as postgres-init above: release image, SERVICE_MODE, exit.
+  bootstrap:
+    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}${INHERENT_ASR:+-asr}
+    container_name: inherent-oss-bootstrap
+    depends_on:
+      postgres-init:
+        condition: service_completed_successfully
+      mongodb:
+        condition: service_healthy
+    environment:
+      SERVICE_MODE: bootstrap
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}
+      MONGODB_URI: mongodb://mongodb:27017
+      MONGODB_DB_NAME: main
+      # Required by shared Settings; bootstrap mode never connects to Weaviate.
+      WEAVIATE_URL: http://weaviate:8080
+      WEAVIATE_API_KEY: ${WEAVIATE_API_KEY:?WEAVIATE_API_KEY must be set}
+      BOOTSTRAP_API_KEY: ${INHERENT_API_KEY:?INHERENT_API_KEY must be set — `inherent up` generates it}
+      BOOTSTRAP_WORKSPACE_ID: ${INHERENT_WORKSPACE_ID:-ws_default}
+      BOOTSTRAP_USER_ID: ${INHERENT_USER_ID:-local-user}
+      BOOTSTRAP_KEY_NAME: ${INHERENT_KEY_NAME:-Local CLI Key}
+      BOOTSTRAP_WORKSPACE_NAME: ${INHERENT_WORKSPACE_NAME:-Default Workspace}
+      LOG_LEVEL: INFO
+    networks:
+      - inherent-oss
+    restart: "no"
 
   weaviate:
     image: semitechnologies/weaviate:1.27.0
@@ -133,14 +166,28 @@ services:
     ports:
       # Loopback-only (#3): reached over the compose network by the services.
       - "127.0.0.1:19000:9000"
-    command: npx s3rver -d /data -a 0.0.0.0 -p 9000 --no-vhost-buckets --configure-bucket inherent-documents
+    # Pinned + --yes (#353): a bare `npx s3rver` resolves whatever npm serves
+    # that day, so the S3 implementation under every E2E run could change with
+    # no commit. Same class of drift as the image lockfile pinning in #225.
+    command: npx --yes s3rver@3.7.1 -d /data -a 0.0.0.0 -p 9000 --no-vhost-buckets --configure-bucket inherent-documents
     volumes:
       - s3_data:/data
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:9000"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      # Same budget as text-embeddings-inference above, and for the same
+      # reason: this container does network work before it can serve. It
+      # installs s3rver from npm on every start, and the old 10s x 5 = 50s
+      # left no room for it -- `up --wait` tore the whole stack down
+      # mid-download on four unrelated branches in one morning (#353).
+      # 90s + 12 x 10s = 210s, vs. the <50s the install historically took on
+      # CI runners. This is a budget, not a cure: the install time is
+      # unbounded (measured 423s on a cold local cache), so #353 tracks
+      # baking s3rver into a published image and dropping the runtime
+      # download entirely.
+      retries: 12
+      start_period: 90s
     networks:
       - inherent-oss
 
@@ -153,7 +200,7 @@ services:
     container_name: inherent-oss-tei
     restart: unless-stopped
     ports:
-      - "18088:80"
+      - "127.0.0.1:18088:80"
     command:
       - "--model-id"
       - "${EMBEDDING_MODEL_ID:-BAAI/bge-small-en-v1.5}"
@@ -175,7 +222,7 @@ services:
     container_name: inherent-oss-temporal
     restart: unless-stopped
     ports:
-      - "17233:7233"
+      - "127.0.0.1:17233:7233"
     environment:
       DB: postgres12
       DB_PORT: 5432
@@ -200,7 +247,7 @@ services:
     container_name: inherent-oss-temporal-ui
     restart: unless-stopped
     ports:
-      - "18233:8080"
+      - "127.0.0.1:18233:8080"
     environment:
       TEMPORAL_ADDRESS: temporal:7233
     depends_on:
@@ -249,18 +296,21 @@ services:
       - inherent-oss
 
   inh-ingestion-svc:
-    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}
+    image: ${INHERENT_REGISTRY:-ghcr.io/inherent-prime}/ingestion-svc:${INHERENT_VERSION:-latest}${INHERENT_ASR:+-asr}
     container_name: inherent-oss-ingestion
     restart: unless-stopped
     ports:
-      - "18002:8000"
-      - "19090:9090"
+      - "127.0.0.1:18002:8000"
+      - "127.0.0.1:19090:9090"
     environment:
-      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}
+      # Set APP_DATABASE_URL to run as a least-privilege role (#335).
+      DATABASE_URL: ${APP_DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}}
       WEAVIATE_URL: http://weaviate:8080
       WEAVIATE_API_KEY: ${WEAVIATE_API_KEY:?WEAVIATE_API_KEY must be set}
       MQ_BACKEND: redis
       REDIS_URL: redis://valkey:6379
+      # `-` and not `:-`: an empty value turns the event off (#450).
+      MQ_WORKSPACE_PURGED_TOPIC: ${MQ_WORKSPACE_PURGED_TOPIC-core.workspace.purged.v1}
       STORAGE_BACKEND: s3
       STORAGE_BUCKET: ${AWS_S3_BUCKET:-inherent-documents}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-S3RVER}
@@ -280,9 +330,28 @@ services:
       EMBEDDING_ENABLED: "true"
       EMBEDDING_SERVICE_URL: http://text-embeddings-inference:80
       EMBEDDING_DIM: 384
+      # #311: must track the TEI sidecar's own --model-id (below) so the
+      # Weaviate collection model-identity guard stays self-consistent when
+      # an operator overrides EMBEDDING_MODEL_ID for the sidecar.
+      EMBEDDING_MODEL_ID: ${EMBEDDING_MODEL_ID:-BAAI/bge-small-en-v1.5}
       MONGODB_URI: mongodb://mongodb:27017
       MONGODB_DB_NAME: main
+      # Days until stored chunks of never-indexed failed documents are deleted
+      # (#454). 0 = never. Deleting cannot be undone.
+      FAILED_CHUNK_RETENTION_DAYS: ${FAILED_CHUNK_RETENTION_DAYS:-0}
       LOG_LEVEL: INFO
+      # Speech-to-text settings (#430). Read only by the -asr image
+      # (INHERENT_ASR set); the default image ignores them and stores a
+      # placeholder for audio. Same defaults as docker-compose.asr.yml.
+      ASR_MODEL_SIZE: ${ASR_MODEL_SIZE:-base}
+      ASR_DEVICE: ${ASR_DEVICE:-cpu}
+      ASR_COMPUTE_TYPE: ${ASR_COMPUTE_TYPE:-int8}
+      ASR_MAX_DURATION_SECONDS: ${ASR_MAX_DURATION_SECONDS:-7200}
+      HF_HOME: /var/cache/huggingface
+    volumes:
+      # Whisper weights (~148 MB for `base`) download on the first audio
+      # upload; the volume keeps them across restarts. Empty without ASR.
+      - asr_hf_cache:/var/cache/huggingface
     depends_on:
       postgres-init:
         condition: service_completed_successfully
@@ -320,7 +389,8 @@ services:
       PORT: 8080
       MCP_PORT: 8001
       ENVIRONMENT: development
-      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}
+      # Set APP_DATABASE_URL to run as a least-privilege role (#335).
+      DATABASE_URL: ${APP_DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-knowledge_base}}
       MONGODB_URI: mongodb://mongodb:27017
       MONGODB_DB_NAME: main
       WEAVIATE_URL: http://weaviate:8080
@@ -334,8 +404,17 @@ services:
       AWS_S3_REGION: ${AWS_REGION:-us-east-1}
       EMBEDDING_SERVICE_URL: http://text-embeddings-inference:80
       EMBEDDING_DIM: 384
+      # #311: must track the TEI sidecar's own --model-id (see
+      # text-embeddings-inference above) so the Weaviate collection
+      # model-identity guard stays self-consistent when an operator
+      # overrides EMBEDDING_MODEL_ID for the sidecar.
+      EMBEDDING_MODEL_ID: ${EMBEDDING_MODEL_ID:-BAAI/bge-small-en-v1.5}
+      # Whole-stack listings are safe only on this local single-operator stack.
+      ADMIN_API_ENABLED: "true"
       LOG_LEVEL: INFO
     depends_on:
+      bootstrap:
+        condition: service_completed_successfully
       postgres-init:
         condition: service_completed_successfully
       mongodb:
@@ -364,6 +443,7 @@ volumes:
   valkey_data:
   s3_data:
   tei_cache:
+  asr_hf_cache:
 
 networks:
   inherent-oss:

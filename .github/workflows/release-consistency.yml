@@ -1,0 +1,56 @@
+name: Release consistency
+
+# "Released" as a checked state (#375). Fails unless the tag, its CHANGELOG
+# section, the published GitHub Release, both GHCR images and the Upgrade list
+# of new migrations all exist and agree. Precedent: v0.7.0's release issue was
+# closed as done with no tag, no Release and no images, and nothing noticed.
+#
+#   workflow_call  from publish.yml, right after it publishes the Release
+#   release        when a person publishes a Release by hand
+#   schedule       daily: the newest CHANGELOG release really is released
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Final tag to check (default: the newest CHANGELOG release)"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check release state
+    # Job-level, so what does not apply shows as skipped and never as green:
+    # forks have no images, and candidates have no changelog section.
+    if: github.repository == 'inherent-prime/inherent' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      # main, not the tag: the check must also work for tags older than itself.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0 # tags and history, for the list of new migrations
+
+      - name: Check
+        run: |
+          args=()
+          if [ -n "$RELEASE_TAG" ]; then
+            args=(--tag "$RELEASE_TAG")
+          fi
+          python3 scripts/check_release.py published "${args[@]}"

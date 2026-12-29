@@ -24,6 +24,10 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
 
+        # SECURITY_HEADERS=off: a reverse proxy owns these headers (#412).
+        if settings.security_headers == "off":
+            return response
+
         # Add standard security headers
         for header_name, header_value in SECURITY_HEADERS.items():
             response.headers[header_name] = header_value

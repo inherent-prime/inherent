@@ -50,6 +50,8 @@ which pins that every key here is wired).
 
 from __future__ import annotations
 
+import codecs
+import json
 from dataclasses import dataclass
 from typing import Literal
 
@@ -175,6 +177,36 @@ class FileTypeSpec:
     # legitimate text/markdown/html/eml uploads that merely discuss RTF).
     magic_anchor_window: int | None = None
 
+    # Additional magic-byte signatures accepted as equivalent to `magic`
+    # for THIS spec (#120). Used when one MIME type has two legitimate
+    # on-disk layouts that cannot share a single signature -- TIFF is the
+    # concrete case (little-endian `II*\x00` vs big-endian `MM\x00*`).
+    # Empty (the default) for every format with one signature. Sniffing
+    # treats `magic` plus these alternates as an OR: content matches the
+    # declared type when ANY of them appears in the anchor window.
+    magic_alternates: tuple[bytes, ...] = ()
+
+    # `(offset, signature)` pairs that must ALL match at those EXACT offsets
+    # for content to be this type. Where `magic`/`magic_alternates` are an OR
+    # of "appears somewhere in the window", this is an AND of "is exactly
+    # here" -- the shape a container format needs when its identity is split
+    # across fixed positions rather than carried by one leading signature.
+    #
+    # WebP is the concrete case: it is a RIFF container, so `RIFF` occupies
+    # bytes 0-3, bytes 4-7 are a file-size field that varies per file (so no
+    # single contiguous signature spans the header), and `WEBP` sits at bytes
+    # 8-11. A window search for `WEBP` alone accepts prose that merely
+    # mentions the string, and accepts a RIFF-less file; requiring both
+    # segments rejects both while still accepting every real WebP.
+    #
+    # When set, this REPLACES the `magic`/`magic_alternates` window search
+    # for matching -- `magic` stays populated as the format's identifying
+    # signature (it is what the shared-magic-family logic and the docs
+    # compare against), but it is not what the sniff tests. Keep the pairs
+    # sorted by offset: consumers that synthesize a minimal file of this
+    # type write them in order.
+    magic_segments: tuple[tuple[int, bytes], ...] = ()
+
     # Whether the extension-mismatch check (`check_extension_consistency`)
     # should be SKIPPED for this format, even though it has a `magic`
     # signature (used for sniffing above). Set for a format whose bytes are
@@ -221,6 +253,12 @@ class FileTypeSpec:
     # above.
     mime_type_by_extension: tuple[tuple[str, str], ...] | None = None
 
+    # Broader MIME types that are also a true label for this format but say
+    # less than its extension does (#123): a notebook IS JSON, so clients send
+    # `application/json` for `.ipynb`. When one of these is declared and the
+    # filename has this spec's extension, the extension wins.
+    broader_mime_types: tuple[str, ...] = ()
+
 
 # ---------------------------------------------------------------------------
 # The registry
@@ -242,6 +280,28 @@ class FileTypeSpec:
 #   3. `uv run python scripts/generate_supported_formats.py` to refresh docs.
 # REST validation, MCP exposure (if `surfaces` includes "mcp"), extraction
 # dispatch, and the docs table all pick it up with no other edits.
+# Per-format upload cap for audio (mp3/wav/m4a), in bytes (#431).
+#
+# Before #431 audio left `max_size_bytes=None` and inherited the public API's
+# global MAX_UPLOAD_SIZE_BYTES. That coupled two unrelated decisions: raising
+# the global cap for large PDFs would silently admit longer recordings, whose
+# cost (CPU minutes of Whisper) scales with duration, not bytes. Pinning audio
+# to its own value decouples them.
+#
+# 50 MiB equals today's global cap on purpose -- the upload body is buffered in
+# memory, so audio must never exceed it. What 50 MiB holds depends on encoding:
+#   wav 16-bit 44.1 kHz stereo (CD)   ~5 min
+#   wav 16-bit 16 kHz mono (speech)   ~27 min
+#   mp3/m4a 128 kbps                  ~55 min
+#   mp3/m4a 64 kbps                   ~1 h 49 min
+#   mp3/m4a 32 kbps                   ~3 h 38 min
+# Recordings over ASR_MAX_DURATION_SECONDS (default 2 h) still pass this byte
+# check and fail later in ingestion's duration guard; bytes cannot bound
+# duration for compressed formats without rejecting ordinary files.
+# Documented in docs/reference/file-types.md ("Size limits").
+AUDIO_MAX_SIZE_BYTES = 50 * 1024 * 1024
+
+
 FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
     FileTypeSpec(
         key="txt",
@@ -332,11 +392,11 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         # D0 CF 11 E0 A1 B1 1A E1) with NO registry entry -- it is not this
         # spec's `extensions`, so a declared `.xls` upload 400s via the
         # standard `UnknownContentTypeError` (never accept-then-garble). That
-        # message names every supported type, including this xlsx entry, so
-        # it IS actionable -- but it is the generic list, not the #118 issue
-        # body's suggested bespoke "convert to .xlsx" wording; a friendlier,
-        # legacy-format-specific message is filed as a follow-up (see
-        # surface-friction issue linked from the #118/#119 PR).
+        # message names every supported type, including this xlsx entry, AND
+        # (#192) appends the #118 issue body's suggested bespoke "convert to
+        # .xlsx" sentence -- see `_LEGACY_FORMAT_HINTS` next to
+        # `UnknownContentTypeError` above. Dispatch itself is unchanged:
+        # `.xls` still has no registry entry and still hard-fails here.
         magic=b"PK\x03\x04",
         surfaces=frozenset({"rest"}),
         extractor="xlsx",
@@ -348,7 +408,7 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         extensions=(".pptx",),
         # Same ZIP family as docx/xlsx -- see the docx entry's comment.
         # Legacy `.ppt` (OLE2/CFBF) has no registry entry, same reasoning as
-        # xlsx/.xls above.
+        # xlsx/.xls above -- including the #192 bespoke-message treatment.
         magic=b"PK\x03\x04",
         surfaces=frozenset({"rest"}),
         extractor="pptx",
@@ -371,6 +431,83 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         optional_extra="ocr",
         degradation="placeholder",
     ),
+    # -- Image OCR siblings (#120) -- same extractor/extra/degradation as
+    # png. Pillow already decodes these; the previous allowlist was the only
+    # gate keeping JPEG/WebP/TIFF/BMP out. GIF is deliberately excluded in
+    # v1 (animation / multi-frame ambiguity). Magic sniffing is mandatory
+    # here: images are the canonical mislabeled-binary case (#117).
+    FileTypeSpec(
+        key="jpeg",
+        mime_types=("image/jpeg",),
+        extensions=(".jpg", ".jpeg"),
+        # SOI marker; real JPEGs always start with these three bytes.
+        magic=b"\xff\xd8\xff",
+        surfaces=frozenset({"rest"}),
+        extractor="image_ocr",
+        chunking_hint="media",
+        optional_extra="ocr",
+        degradation="placeholder",
+        magic_anchor_window=3,
+    ),
+    FileTypeSpec(
+        key="webp",
+        mime_types=("image/webp",),
+        extensions=(".webp",),
+        # WebP is a RIFF container: bytes 0-3 are "RIFF", bytes 4-7 are a
+        # per-file size field, and bytes 8-11 are "WEBP". `magic` names the
+        # signature that identifies the format ("WEBP", not the "RIFF"
+        # prefix WAV/AVI also carry), but identity needs BOTH fixed
+        # positions, which is what magic_segments expresses -- see that
+        # field's comment for why a window search for "WEBP" alone is not
+        # enough (it accepts prose mentioning the string, and RIFF-less
+        # files). No magic_anchor_window: the segments pin exact offsets,
+        # so there is no window to widen or narrow.
+        magic=b"WEBP",
+        magic_segments=((0, b"RIFF"), (8, b"WEBP")),
+        surfaces=frozenset({"rest"}),
+        extractor="image_ocr",
+        chunking_hint="media",
+        optional_extra="ocr",
+        degradation="placeholder",
+    ),
+    FileTypeSpec(
+        key="tiff",
+        mime_types=("image/tiff",),
+        extensions=(".tif", ".tiff"),
+        # A TIFF header is a 2-byte order mark ("II" little-endian / "MM"
+        # big-endian) followed by a 2-byte version: 42 for classic TIFF,
+        # 43 for BigTIFF (the 64-bit-offset variant). That is four legal
+        # signatures, and all four are real files a client can declare as
+        # image/tiff -- sniffing only the classic pair rejected valid
+        # BigTIFF uploads at intake. Primary stays classic little-endian
+        # (overwhelmingly the common case); the other three are alternates,
+        # which sniffing ORs together via _spec_magics.
+        magic=b"II*\x00",
+        surfaces=frozenset({"rest"}),
+        extractor="image_ocr",
+        chunking_hint="media",
+        optional_extra="ocr",
+        degradation="placeholder",
+        # Every TIFF signature is exactly 4 bytes at offset 0, so a 4-byte
+        # window means "must start with one of them" -- no prose can match.
+        magic_anchor_window=4,
+        magic_alternates=(b"MM\x00*", b"II+\x00", b"MM\x00+"),
+    ),
+    FileTypeSpec(
+        key="bmp",
+        mime_types=("image/bmp",),
+        extensions=(".bmp",),
+        # "BM" is two ASCII letters -- plausible in ordinary prose -- so
+        # the signature is anchored to the first 2 bytes (same RTF lesson,
+        # #126 review item 5 / magic_anchor_window).
+        magic=b"BM",
+        surfaces=frozenset({"rest"}),
+        extractor="image_ocr",
+        chunking_hint="media",
+        optional_extra="ocr",
+        degradation="placeholder",
+        magic_anchor_window=2,
+    ),
     # -- Long-tail formats (#124/#125/#126) -- the low-dependency group: EML
     # needs only the stdlib `email` package, EPUB needs stdlib `zipfile` plus
     # the bs4 already a core dep, RTF needs one tiny pure-Python dep
@@ -391,6 +528,10 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         surfaces=frozenset({"rest"}),
         extractor="eml",
         chunking_hint="prose",
+        # An email is text, so clients (and the MCP fallback) label it
+        # text/plain. Read that way, its raw MIME source would be indexed,
+        # attachment names and encoded attachments included (#191).
+        broader_mime_types=("text/plain",),
     ),
     FileTypeSpec(
         key="epub",
@@ -617,6 +758,77 @@ FILE_TYPE_REGISTRY: tuple[FileTypeSpec, ...] = (
         extractor="vtt",
         chunking_hint="prose",
     ),
+    # -- #128: audio (speech-to-text behind optional `asr` extra) ----------
+    # Mirror PNG OCR: REST-only binary, optional_extra + placeholder
+    # degradation. Shared extractor key `audio_asr` (Sprint 1 stub returns
+    # the placeholder; Sprint 2/3 wire faster-whisper). Size is capped by
+    # AUDIO_MAX_SIZE_BYTES (#431; see its comment) -- do NOT raise it above
+    # the public API's global upload cap.
+    # Magic choices (Sprint 0): wav=`RIFF` (always at byte 0); m4a=`ftyp`
+    # (ISO BMFF, typically at offset 4); mp3=`None` because ID3 is optional
+    # and MPEG frame-sync bytes false-positive too easily in a wide window.
+    # Cross-format sniff (check 2) is ID3v2-aware for mp3: skip the tag body
+    # so embedded APIC album-art PNG/JPEG is not treated as a type mismatch
+    # (see `_id3v2_payload_offset` / `sniff_content_type`).
+    FileTypeSpec(
+        key="mp3",
+        mime_types=("audio/mpeg", "audio/mp3"),
+        extensions=(".mp3",),
+        magic=None,
+        surfaces=frozenset({"rest"}),
+        extractor="audio_asr",
+        chunking_hint="prose",
+        optional_extra="asr",
+        degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
+    ),
+    FileTypeSpec(
+        key="wav",
+        mime_types=("audio/wav", "audio/x-wav"),
+        extensions=(".wav",),
+        # WAV is a RIFF container, like WebP: "RIFF" at bytes 0-3, a size
+        # field at 4-7, "WAVE" at 8-11. A bare "RIFF" magic would make every
+        # WebP upload trip check 2 (both start with RIFF), so identity is
+        # pinned with magic_segments, mirroring the webp entry. `magic`
+        # names the distinguishing form type ("WAVE"), not the shared prefix.
+        magic=b"WAVE",
+        magic_segments=((0, b"RIFF"), (8, b"WAVE")),
+        surfaces=frozenset({"rest"}),
+        extractor="audio_asr",
+        chunking_hint="prose",
+        optional_extra="asr",
+        degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
+    ),
+    FileTypeSpec(
+        key="m4a",
+        # audio/mp4 is the IANA type; audio/x-m4a is a common alias clients
+        # still send for Apple/QuickTime exports.
+        mime_types=("audio/mp4", "audio/x-m4a"),
+        extensions=(".m4a",),
+        magic=b"ftyp",
+        # 'ftyp' sits at offset 4 after a 4-byte size field in ISO BMFF.
+        magic_anchor_window=16,
+        surfaces=frozenset({"rest"}),
+        extractor="audio_asr",
+        chunking_hint="prose",
+        optional_extra="asr",
+        degradation="placeholder",
+        max_size_bytes=AUDIO_MAX_SIZE_BYTES,
+    ),
+    # -- #123: Jupyter notebooks -------------------------------------------
+    # JSON text, so MCP can carry it. "structured" because the extractor
+    # writes a "## Cell N" line per cell, which the chunker splits on.
+    FileTypeSpec(
+        key="ipynb",
+        mime_types=("application/x-ipynb+json",),
+        extensions=(".ipynb",),
+        magic=None,
+        surfaces=frozenset({"rest", "mcp"}),
+        extractor="ipynb",
+        chunking_hint="structured",
+        broader_mime_types=("application/json",),
+    ),
 )
 
 
@@ -696,6 +908,27 @@ def explicitly_unsupported_message_for_extension(filename: str) -> str | None:
     for spec in EXPLICITLY_UNSUPPORTED:
         if extension in spec.extensions:
             return spec.message
+    return None
+
+
+# Files an operating system or Office creates on its own (#162). They hold no
+# user content, so uploading one is always an accident. Compared lowercased.
+_JUNK_FILENAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+_JUNK_FILENAME_PREFIXES = ("._", "~$")
+
+
+def junk_file_message(filename: str) -> str | None:
+    """Why `filename` is refused as an OS junk file (#162), or None.
+
+    Only the last path component is checked, so a folder upload that sends
+    relative paths is covered too.
+    """
+    name = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if name.lower() in _JUNK_FILENAMES or name.startswith(_JUNK_FILENAME_PREFIXES):
+        return (
+            f"'{name}' is a system or temporary file, not a document, so it was "
+            f"not uploaded. Rename it if it holds real content."
+        )
     return None
 
 
@@ -779,18 +1012,67 @@ def mime_type_for_extension(spec: FileTypeSpec, extension: str) -> str:
 GENERIC_CONTENT_TYPES = frozenset({"application/octet-stream", ""})
 
 
-def get_spec_for_upload(content_type: str, filename: str) -> FileTypeSpec | None:
+@dataclass(frozen=True)
+class UploadResolution:
+    """A resolved upload spec, plus HOW it was resolved (#211).
+
+    `get_spec_for_upload` -- kept as a thin wrapper around
+    `resolve_upload_spec` below -- collapses this down to just the `spec`
+    for its existing callers, since widening ITS return type would have
+    forced every current caller (REST/MCP validation, both services' test
+    suites) to unpack a richer value they don't need. A caller that DOES
+    need to know whether resolution went through the generic/extension
+    fallback -- #211's normalize-the-stored-label decision hinges on
+    exactly that -- gets it from here instead, where it is a plain fact
+    recorded at the point of resolution, rather than re-derived at the call
+    site via a fragile, easily-drifting re-implementation of this
+    function's own resolution order (e.g. re-checking
+    `content_type in GENERIC_CONTENT_TYPES` independently).
+    """
+
+    spec: FileTypeSpec
+
+    # True only when `content_type` itself carried no real information (was
+    # generic/absent, see `GENERIC_CONTENT_TYPES`), or was a broader label for
+    # the extension's own format (#123, see `get_narrower_spec`), and `spec`
+    # was recovered from `filename`'s extension instead.
+    # False for a direct hit on `content_type` (step 1) -- including a
+    # SPECIFIC MIME type that happens to also match a generic-looking
+    # filename; only the CONTENT TYPE'S own genericness decides this, never
+    # the filename's.
+    via_generic_fallback: bool
+
+
+def get_narrower_spec(content_type: str, filename: str) -> FileTypeSpec | None:
+    """The spec named by `filename`'s extension, if `content_type` is only a
+    broader label for that same format (#123: `application/json` for a
+    `.ipynb`; #191: `text/plain` for a `.eml`). None in every other case."""
+    if "." not in filename:
+        return None
+    spec = get_spec_for_extension(filename.rsplit(".", 1)[-1])
+    normalized = content_type.split(";", 1)[0].strip().lower()
+    return spec if spec is not None and normalized in spec.broader_mime_types else None
+
+
+def resolve_upload_spec(content_type: str, filename: str) -> UploadResolution | None:
     """Resolve the spec for an upload, consulting the filename extension as
-    a FALLBACK only when `content_type` is generic or absent (#122).
+    a FALLBACK only when `content_type` is generic or absent (#122), and
+    report which of those two paths was actually taken.
 
     This completes the design `FileTypeSpec.extensions` was reserved for at
     #117 ("a fallback classifier for a generic/absent content-type ... not
     yet consulted") rather than working around it: the extension was always
     intended to answer "what is this file" when the declared MIME type
     can't, and this is that consultation, finally wired into the upload
-    path via `get_spec_for_upload`.
+    path. See `get_spec_for_upload` for the plain-`FileTypeSpec` wrapper
+    most callers want; use THIS function instead when the caller also needs
+    `UploadResolution.via_generic_fallback` (#211: deciding whether a
+    generic declared type may be normalized to the resolved spec's specific
+    MIME for storage).
 
     Resolution order:
+    0. `content_type` is a broader label for the extension's own format ->
+       the extension's spec (#123, see `get_narrower_spec`).
     1. `content_type` maps to a registered spec directly -> that spec wins,
        filename is never even inspected. The common case (a client sending
        an accurate, specific Content-Type) is unaffected by this function
@@ -810,14 +1092,18 @@ def get_spec_for_upload(content_type: str, filename: str) -> FileTypeSpec | None
     declares a real, WRONG, specific type is still flatly rejected; only a
     client that admits it doesn't know gets the extension consulted.
 
-    Callers that also need to sniff the bytes should pass the returned spec
-    into `sniff_content_type`'s `resolved_spec` parameter -- re-deriving a
-    spec from `content_type` alone inside that function would fail for
+    Callers that also need to sniff the bytes should pass the returned
+    spec into `sniff_content_type`'s `resolved_spec` parameter -- re-deriving
+    a spec from `content_type` alone inside that function would fail for
     exactly the generic-content-type case this function exists to resolve.
     """
+    narrower_spec = get_narrower_spec(content_type, filename)
+    if narrower_spec is not None:
+        return UploadResolution(spec=narrower_spec, via_generic_fallback=True)
+
     spec = get_spec_for_mime(content_type)
     if spec is not None:
-        return spec
+        return UploadResolution(spec=spec, via_generic_fallback=False)
 
     normalized = content_type.split(";", 1)[0].strip().lower()
     if normalized not in GENERIC_CONTENT_TYPES:
@@ -826,7 +1112,25 @@ def get_spec_for_upload(content_type: str, filename: str) -> FileTypeSpec | None
     if "." not in filename:
         return None
     extension = "." + filename.rsplit(".", 1)[-1]
-    return get_spec_for_extension(extension)
+    fallback_spec = get_spec_for_extension(extension)
+    if fallback_spec is None:
+        return None
+    return UploadResolution(spec=fallback_spec, via_generic_fallback=True)
+
+
+def get_spec_for_upload(content_type: str, filename: str) -> FileTypeSpec | None:
+    """Resolve the spec for an upload, consulting the filename extension as
+    a FALLBACK only when `content_type` is generic or absent (#122).
+
+    A thin wrapper around `resolve_upload_spec` (see that function for the
+    full resolution-order docstring) that keeps this function's original,
+    simpler `FileTypeSpec | None` signature for every existing caller that
+    only needs "what spec does this upload resolve to", not "and did that
+    go through the fallback". Use `resolve_upload_spec` directly for the
+    latter.
+    """
+    resolution = resolve_upload_spec(content_type, filename)
+    return resolution.spec if resolution is not None else None
 
 
 def get_spec_by_key(key: str) -> FileTypeSpec | None:
@@ -874,15 +1178,82 @@ def mcp_mime_types() -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
+# Legacy-format hint table (#192) -- MESSAGE TEXT ONLY, never consulted by
+# dispatch. #117 deliberately removed per-type if/elif branching from the
+# validation/extraction path in favour of one flat `FILE_TYPE_REGISTRY`; a
+# legacy MIME type has no entry there on purpose (see the xlsx/pptx specs'
+# comments above) and must keep hard-failing exactly like any other
+# unregistered type -- that contract is unchanged, only the reason string
+# gains a sentence.
+#
+# This table only answers "does the generic rejection message also deserve
+# one bespoke, actionable sentence naming the modern replacement" and is
+# consulted from nowhere else. #118/#119 asked for this sentence and it
+# never landed.
+#
+# `legacy_format_hint_for_mime` below is a PUBLIC function, not a private
+# helper of `UnknownContentTypeError` alone: REST's `document_intake.py` and
+# MCP's `server.py` each build their OWN "unsupported type" message inline
+# rather than raising/catching `UnknownContentTypeError` (that class is only
+# ever raised internally by `sniff_content_type`, whose docstring notes
+# reaching it for a resolvable spec would itself be a contract bug -- it is
+# not on either surface's actual unregistered-type rejection path). Per
+# #211 (the open cross-surface message-divergence defect), the fix belongs
+# in one function BOTH surfaces call into their own message, not only on an
+# error class neither surface's rejection path actually raises for this
+# case -- see the call sites in those two files. It is still ALSO wired into
+# `UnknownContentTypeError` below for the contract-level guarantee (and any
+# future/other caller that does raise it) even though today's REST/MCP
+# handlers reach their own string first.
+#
+# Maps a legacy MIME type -> (the legacy format's OWN extension, for the
+# "this looks like legacy X" half of the sentence -- there's no registry
+# entry to read this back from, since legacy formats are deliberately
+# unregistered, so it's spelled out here instead; the `FILE_TYPE_REGISTRY`
+# `key` of its modern replacement, for the "convert to Y" half). Adding a
+# future legacy sibling (e.g. legacy .doc) is one line here; the
+# replacement's MIME/extension text is derived from the registry via
+# `get_spec_by_key`/`mime_type_for_extension` below rather than hardcoded a
+# second time.
+_LEGACY_FORMAT_HINTS: tuple[tuple[str, str, str], ...] = (
+    ("application/vnd.ms-excel", ".xls", "xlsx"),
+    ("application/vnd.ms-powerpoint", ".ppt", "pptx"),
+)
+
+
+def legacy_format_hint_for_mime(declared_mime: str) -> str | None:
+    """One bespoke sentence naming the modern replacement for `declared_mime`
+    if it's a known legacy format, else ``None``. Message-only -- see
+    `_LEGACY_FORMAT_HINTS`.
+    """
+    normalized = declared_mime.split(";", 1)[0].strip().lower()
+    for legacy_mime, legacy_extension, replacement_key in _LEGACY_FORMAT_HINTS:
+        if normalized == legacy_mime:
+            replacement_spec = get_spec_by_key(replacement_key)
+            if replacement_spec is None:
+                return None  # pragma: no cover -- table/registry kept in sync by test
+            replacement_extension = replacement_spec.extensions[0]
+            replacement_mime = mime_type_for_extension(replacement_spec, replacement_extension)
+            return (
+                f"This looks like the legacy {legacy_extension} format -- convert to "
+                f"{replacement_extension} ({replacement_mime}) and re-upload."
+            )
+    return None
+
+
 class UnknownContentTypeError(ValueError):
     """A declared/stored content type has no matching registry entry."""
 
     def __init__(self, declared_mime: str):
         self.declared_mime = declared_mime
-        super().__init__(
+        message = (
             f"Unsupported content type '{declared_mime}'. "
             f"Supported types: {', '.join(all_mime_types())}"
         )
+        hint = legacy_format_hint_for_mime(declared_mime)
+        if hint is not None:
+            message = f"{message} {hint}"
+        super().__init__(message)
 
 
 class ContentTypeMismatchError(ValueError):
@@ -921,6 +1292,72 @@ def _contains_signature(content: bytes, magic: bytes, window: int = _SNIFF_WINDO
     return magic in content[:window]
 
 
+def _id3v2_payload_offset(content: bytes) -> int:
+    """Byte offset where the MPEG payload begins after an ID3v2 tag, or 0.
+
+    ID3v2 tags commonly embed album art (APIC frames) as PNG or JPEG. The
+    cross-format half of ``sniff_content_type`` (check 2) would otherwise
+    treat those embedded signatures inside the first ``_SNIFF_WINDOW`` bytes
+    as proof the upload is a PNG/JPEG rather than ``audio/mpeg`` -- a false
+    reject on ordinary phone/YouTube MP3s.
+
+    This is **not** a blanket "ignore PNG for audio" exception. We only skip
+    the metadata region the ID3v2 header declares (10-byte header + synchsafe
+    size). Conflicting magic in the audio payload *after* that region is still
+    rejected. Files that do not start with ``ID3`` return 0 (unchanged scan).
+
+    Synchsafe size: four bytes at offsets 6..9, each contributing 7 bits
+    (MSB must be clear per the ID3v2 spec). Total tag length = 10 + size.
+    """
+    if len(content) < 10 or content[:3] != b"ID3":
+        return 0
+    size = (
+        (content[6] & 0x7F) << 21
+        | (content[7] & 0x7F) << 14
+        | (content[8] & 0x7F) << 7
+        | (content[9] & 0x7F)
+    )
+    # Cap at EOF so a corrupt/overstated size cannot invent a negative slice
+    # or skip past bytes we do not have.
+    return min(10 + size, len(content))
+
+
+def _spec_magics(spec: FileTypeSpec) -> tuple[bytes, ...]:
+    """All magic signatures that identify `spec` (#120).
+
+    Returns ``()`` when the spec has no binary signature (text formats).
+    Otherwise returns ``magic`` plus any ``magic_alternates`` -- sniffing
+    treats the set as an OR (content matches when ANY signature is found).
+    """
+    if spec.magic is None:
+        return ()
+    if not spec.magic_alternates:
+        return (spec.magic,)
+    return (spec.magic, *spec.magic_alternates)
+
+
+def _content_matches_spec(content: bytes, spec: FileTypeSpec) -> bool:
+    """Whether `content` matches `spec`'s magic signature(s).
+
+    A spec declaring `magic_segments` is matched by those exact offsets (an
+    AND); every other spec is matched by the `magic`/`magic_alternates` OR
+    within its anchor window. The branch is on the spec's declared DATA, not
+    on `spec.key`: a rule keyed to a format name lives only in this function,
+    so `spec.magic` stops describing what the sniff actually accepts and any
+    caller that builds bytes from the registry (or any doc generated from it)
+    silently goes stale.
+    """
+    if spec.magic_segments:
+        # Slice comparison subsumes the length check: a truncated file yields
+        # a short slice, which cannot equal the full signature.
+        return all(content[at : at + len(sig)] == sig for at, sig in spec.magic_segments)
+    magics = _spec_magics(spec)
+    if not magics:
+        return False
+    window = spec.magic_anchor_window if spec.magic_anchor_window is not None else _SNIFF_WINDOW
+    return any(_contains_signature(content, magic, window) for magic in magics)
+
+
 def _magic_families_overlap(a: bytes, b: bytes) -> bool:
     """Whether two magic signatures belong to the same underlying container
     format (#117 structural fix -- see the `docx` registry entry's comment).
@@ -940,6 +1377,91 @@ def _magic_families_overlap(a: bytes, b: bytes) -> bool:
     sibling-format issue must not be able to introduce.
     """
     return a.startswith(b) or b.startswith(a)
+
+
+def _specs_share_magic_family(a: FileTypeSpec, b: FileTypeSpec) -> bool:
+    """Whether any magic of `a` overlaps any magic of `b` (#120).
+
+    Extends `_magic_families_overlap` across ``magic_alternates`` so a
+    multi-signature format (TIFF LE/BE) still participates correctly in the
+    shared-family allow path used by the OOXML/ZIP group.
+    """
+    for magic_a in _spec_magics(a):
+        for magic_b in _spec_magics(b):
+            if _magic_families_overlap(magic_a, magic_b):
+                return True
+    return False
+
+
+# Bounded prefix inspected by the text-content check (#194), and the share of
+# control bytes in it above which a "text" upload is treated as binary.
+_TEXT_SNIFF_PREFIX = 8192
+_TEXT_MAX_CONTROL_RATIO = 0.10
+# Control bytes that legitimately occur in text: BS, TAB, LF, FF, CR, ESC.
+_TEXT_OK_CONTROLS = frozenset(b"\b\t\n\f\r\x1b")
+
+
+def _is_text_family(spec: FileTypeSpec) -> bool:
+    """Signature-less formats whose bytes must be text (everything but audio)."""
+    return spec.magic is None and spec.chunking_hint != "media" and spec.extractor != "audio_asr"
+
+
+def _wide_text_codec(head: bytes) -> str | None:
+    """Name the UTF-16/32 codec `head` looks like (BOM or alternating NULs)."""
+    # UTF-32 LE BOM starts with the UTF-16 LE BOM, so test it first.
+    if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if b"\x00" not in head:
+        return None
+    # BOM-less: ASCII-range text has NULs in a fixed share of byte positions.
+    for width, codec_le, codec_be in ((4, "utf-32-le", "utf-32-be"), (2, "utf-16-le", "utf-16-be")):
+        usable = len(head) - len(head) % width
+        if usable < width * 2:
+            continue
+        ratios = [head[i:usable:width].count(0) / (usable // width) for i in range(width)]
+        low = [i for i, r in enumerate(ratios) if r < 0.1]
+        if len(low) == 1 and all(r > 0.5 for i, r in enumerate(ratios) if i != low[0]):
+            return codec_le if low[0] == 0 else codec_be
+    return None
+
+
+def _looks_like_text(content: bytes, *, is_json: bool = False) -> bool:
+    """Heuristic: is the bounded prefix plausibly text? (#194)
+
+    Rejects NUL bytes and a high share of control bytes -- what unregistered
+    binary (executables, archives, databases) looks like. UTF-16/32 (BOM or
+    BOM-less) legitimately contains NULs, so it is strictly decoded first and
+    the control ratio is applied to the decoded text; a wide BOM alone does
+    not exempt arbitrary bytes. Legacy 8-bit encodings pass: bytes >= 0x80
+    are not counted.
+    """
+    head = content[:_TEXT_SNIFF_PREFIX]
+    if not head:
+        return True
+    codec = _wide_text_codec(head)
+    if is_json:
+        # RFC 4627 s.3: JSON encoding is fixed by the NUL pattern of the first
+        # four bytes, which also covers short or non-ASCII BOM-less UTF-16/32.
+        detected = json.detect_encoding(head[:4])
+        codec = detected if detected.startswith(("utf-16", "utf-32")) else None
+    if codec is not None:
+        try:
+            # Tolerate a code unit cut by the 8 KiB boundary only when the
+            # prefix truncates the input; whole content must decode fully.
+            truncated = len(content) > _TEXT_SNIFF_PREFIX
+            text = codecs.getincrementaldecoder(codec)("strict").decode(head, final=not truncated)
+        except UnicodeDecodeError:
+            return False
+        if not text:
+            return True
+        bad = sum(1 for c in text if (c < " " and c not in "\b\t\n\f\r\x1b") or c == "\x7f")
+        return bad / len(text) <= _TEXT_MAX_CONTROL_RATIO
+    if b"\x00" in head:
+        return False
+    bad = sum(1 for b in head if (b < 0x20 and b not in _TEXT_OK_CONTROLS) or b == 0x7F)
+    return bad / len(head) <= _TEXT_MAX_CONTROL_RATIO
 
 
 def sniff_content_type(
@@ -966,7 +1488,14 @@ def sniff_content_type(
 
     Formats with no magic signature (every current text/* format) skip
     check 1 -- there is nothing to compare against -- but remain subject to
-    check 2, so a binary file mislabeled as text is still caught.
+    check 2, so a binary file mislabeled as text is still caught. Text-family
+    formats additionally get check 3 (#194): the first 8 KiB must not contain
+    NUL bytes or a high share of control bytes (BOM-marked UTF-16/32 exempt),
+    which catches unregistered binary that matches no signature.
+
+    For ``audio/mpeg`` (mp3), check 2 scans only the post-ID3v2 payload when
+    the file begins with an ``ID3`` tag -- see ``_id3v2_payload_offset``.
+    Embedded APIC album art must not count as a conflicting outer type.
 
     Returns the resolved ``FileTypeSpec`` for `declared_mime` on success.
 
@@ -994,26 +1523,45 @@ def sniff_content_type(
     # property of THAT spec (`magic_anchor_window`), not of the sniff call
     # site -- whether junk may legitimately precede the signature depends on
     # the format itself (PDF: yes: RTF: no, see the field's docstring).
-    own_window = spec.magic_anchor_window if spec.magic_anchor_window is not None else _SNIFF_WINDOW
-    if spec.magic is not None and not _contains_signature(content, spec.magic, own_window):
+    # #120: a spec may have multiple equivalent signatures (TIFF LE/BE);
+    # matching ANY of them satisfies check 1.
+    if spec.magic is not None and not _content_matches_spec(content, spec):
         raise ContentTypeMismatchError(
             declared_mime,
             f"expected the '{spec.key}' file signature but the bytes did not match it",
         )
 
+    # For mp3, exclude the ID3v2 tag from check 2 so embedded APIC album art
+    # (PNG/JPEG) is not mistaken for a conflicting outer file type. Other
+    # formats keep scanning the raw prefix unchanged.
+    cross_scan = content
+    if spec.key == "mp3":
+        cross_scan = content[_id3v2_payload_offset(content) :]
+
     for other in FILE_TYPE_REGISTRY:
         if other.magic is None or other.key == spec.key:
             continue
-        if spec.magic is not None and _magic_families_overlap(spec.magic, other.magic):
+        if _specs_share_magic_family(spec, other):
             continue
-        other_window = (
-            other.magic_anchor_window if other.magic_anchor_window is not None else _SNIFF_WINDOW
-        )
-        if _contains_signature(content, other.magic, other_window):
+        if _content_matches_spec(cross_scan, other):
             raise ContentTypeMismatchError(
                 declared_mime,
                 f"the bytes match the '{other.key}' file signature instead",
             )
+
+    # Check 3 (#194): no registered signature matched, but a text format must
+    # still look like text -- otherwise unregistered binary passes via the
+    # extension fallback.
+    # EML is a MIME container: binary-CTE attachments may carry NULs.
+    if (
+        _is_text_family(spec)
+        and spec.key != "eml"
+        and not _looks_like_text(content, is_json=spec.key in ("json", "ipynb"))
+    ):
+        raise ContentTypeMismatchError(
+            declared_mime,
+            "the bytes contain binary data (NUL or control characters) but a text format was declared",
+        )
 
     return spec
 

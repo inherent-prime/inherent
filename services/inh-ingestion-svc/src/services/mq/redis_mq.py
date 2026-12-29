@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 import structlog
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from src.services.metrics import MQ_MESSAGES_DROPPED_TOTAL
+
 from .base import BaseMQService, MessageHandler
 
 if TYPE_CHECKING:
@@ -169,7 +171,14 @@ class RedisMQService(BaseMQService):
 
     async def _ensure_consumer_group(self, stream: str, group: str) -> None:
         """Create consumer group if it doesn't exist (idempotent)."""
-        assert self._redis is not None
+        # Explicit guard (not `assert`): asserts are stripped under -O /
+        # PYTHONOPTIMIZE=1, which would silently turn this into an
+        # AttributeError deep inside the xgroup_create call instead of a
+        # clear error naming the violated boundary.
+        if self._redis is None:
+            raise RuntimeError(
+                "Redis MQ: _ensure_consumer_group() is only valid on a connected consumer"
+            )
 
         try:
             await self._redis.xgroup_create(stream, group, id="0", mkstream=True)
@@ -188,7 +197,11 @@ class RedisMQService(BaseMQService):
         handler: MessageHandler,
     ) -> None:
         """Main polling loop: recover pending, then consume new messages."""
-        assert self._redis is not None
+        # Explicit guard (not `assert`, which is stripped under -O /
+        # PYTHONOPTIMIZE=1): fail loudly and name the boundary instead of
+        # letting a stripped guard surface as an AttributeError below.
+        if self._redis is None:
+            raise RuntimeError("Redis MQ: _poll_loop() is only valid on a connected consumer")
 
         # Phase 1: Recover any pending messages from a previous crash
         await self._process_pending(stream, group, consumer, handler)
@@ -262,7 +275,11 @@ class RedisMQService(BaseMQService):
         idle >= ``_reclaim_min_idle_ms`` to this consumer; we re-dispatch each,
         and drop (ACK) any that have exceeded ``_max_deliveries`` as poison.
         """
-        assert self._redis is not None
+        # Explicit guard (not `assert`, which is stripped under -O /
+        # PYTHONOPTIMIZE=1): fail loudly and name the boundary instead of
+        # letting a stripped guard surface as an AttributeError below.
+        if self._redis is None:
+            raise RuntimeError("Redis MQ: _reclaim_pending() is only valid on a connected consumer")
         try:
             _cursor, claimed, _deleted = await self._redis.xautoclaim(
                 name=stream,
@@ -283,6 +300,12 @@ class RedisMQService(BaseMQService):
             if delivered > self._max_deliveries:
                 # Poison: keeps failing. Drop it so it can't loop forever.
                 await self._redis.xack(stream, group, message_id)
+                # Make the drop observable (#182). Counter + structured log
+                # only, no dead_letter_jobs row: the MQ layer has no DB handle,
+                # and that table requires document_id/workspace_id/user_id,
+                # which an arbitrary stream message (or a malformed one) may
+                # not carry.
+                MQ_MESSAGES_DROPPED_TOTAL.labels(stream=stream).inc()
                 logger.error(
                     "Redis MQ: message exceeded max deliveries, dropping",
                     stream=stream,
@@ -294,7 +317,13 @@ class RedisMQService(BaseMQService):
 
     async def _delivery_count(self, stream: str, group: str, message_id: str) -> int:
         """Return how many times ``message_id`` has been delivered (>=1)."""
-        assert self._redis is not None  # only reached from a connected consumer
+        # Explicit guard (not `assert`): asserts are stripped under -O /
+        # PYTHONOPTIMIZE=1, which would silently drop this None-check and let
+        # a disconnected call fail later as a confusing AttributeError instead
+        # of naming the violated boundary (only reached from a connected
+        # consumer).
+        if self._redis is None:
+            raise RuntimeError("Redis MQ: _delivery_count() is only valid on a connected consumer")
         try:
             pending = await self._redis.xpending_range(
                 stream, group, min=message_id, max=message_id, count=1
@@ -316,7 +345,11 @@ class RedisMQService(BaseMQService):
         handler: MessageHandler,
     ) -> None:
         """Recover messages that were delivered but not ACKed (e.g. after crash)."""
-        assert self._redis is not None
+        # Explicit guard (not `assert`, which is stripped under -O /
+        # PYTHONOPTIMIZE=1): fail loudly and name the boundary instead of
+        # letting a stripped guard surface as an AttributeError below.
+        if self._redis is None:
+            raise RuntimeError("Redis MQ: _process_pending() is only valid on a connected consumer")
 
         try:
             results = await self._redis.xreadgroup(
@@ -360,7 +393,11 @@ class RedisMQService(BaseMQService):
         handler: MessageHandler,
     ) -> None:
         """Parse a stream entry, call the handler, ACK on success."""
-        assert self._redis is not None
+        # Explicit guard (not `assert`, which is stripped under -O /
+        # PYTHONOPTIMIZE=1): fail loudly and name the boundary instead of
+        # letting a stripped guard surface as an AttributeError below.
+        if self._redis is None:
+            raise RuntimeError("Redis MQ: _handle_message() is only valid on a connected consumer")
 
         payload = json.loads(fields.get("payload", "{}"))
 

@@ -17,9 +17,11 @@ The SHIPPED default is worse, not milder: `CHUNKING_STRATEGY=sentences`
 pipe-delimited rows contain NO sentence-ending punctuation at all, so the
 "sentence" splitter never finds a boundary and the entire 10,000-row sheet
 becomes exactly ONE chunk (measured: 510,258 chars, one chunk, for a
-similarly-shaped 10k-row sheet). `embedder.py`'s `_post_embed` calls TEI
-with `truncate=True` (the all-MiniLM-L6-v2 model's 256-token input limit) --
-so ~99.8% of that single chunk is silently discarded before a vector is
+similarly-shaped 10k-row sheet). The TEI wire adapter (`inh_contracts.
+embedding.tei_provider`, #311) calls TEI with `truncate=True` (the
+configured model's input-token limit -- see `docs/reference/
+configuration.md`'s embedding section for the deployed default) -- so a
+large fraction of that single chunk is silently discarded before a vector is
 ever computed. This is not a hypothetical worst case; it is what every
 default-configuration deployment does today. Separately: an .eml's
 From/To/Subject/Date block appears once at the top, so any mid-body chunk
@@ -59,7 +61,7 @@ rather than one strategy per format:
   it positionally. Format-agnostic by design (keyed on TEXT SHAPE, not on
   "this is specifically an .eml"), so the vast majority of prose documents
   that have no such block chunk byte-for-byte as before #129.
-- ``media`` (png) -> plain size-based chunking. OCR/placeholder output is
+- ``media`` (png/jpeg/webp/tiff/bmp) -> plain size-based chunking. OCR/placeholder output is
   short and unstructured; there is no header/section shape to preserve.
 
 Every chunk records which strategy actually produced it in
@@ -195,6 +197,10 @@ async def _chunk_text_inner(input: ChunkTextInput) -> ChunkTextOutput:
     # TEI's silent server-side truncation.
     char_cap = _token_budget_char_cap(settings.embedding_max_tokens)
     max_size = min(requested_max, char_cap)
+    if max_size <= 0 or overlap < 0:
+        raise ValueError(
+            f"invalid chunking config: max_chunk_size={max_size}, chunk_overlap={overlap}"
+        )
 
     # Strategy resolution precedence (#129): per-document override > registry
     # chunking_hint > global config. `input.strategy` is the pre-#129 explicit
@@ -209,6 +215,20 @@ async def _chunk_text_inner(input: ChunkTextInput) -> ChunkTextOutput:
     # already failed loudly at extraction (#117's UnregisteredContentType),
     # so by the time chunking runs, "no hint" just means "an older caller
     # that hasn't been updated to pass content_type yet".
+    # numbered_sections pack resolution (inherent#390): a NEW top precedence
+    # level, below the explicit per-document override but above the
+    # chunking_hint/global dispatch below. Resolves to None (falls through to
+    # the pre-existing dispatch, unchanged) unless the caller explicitly
+    # bound this document's workspace to a pack (input.vertical_pack) AND
+    # that pack's own chunking profile says "numbered_sections" -- so an
+    # unset VERTICAL_PACKS_DIR, or a workspace with no pack, or a pack that
+    # uses a different strategy, all behave exactly as before this existed.
+    vertical = None
+    if input.strategy is None and input.vertical_pack:
+        from src.temporal.activities.numbered_sections import resolve_pack
+
+        vertical = resolve_pack(settings.vertical_packs_dir, input.vertical_pack)
+
     chunking_hint = None
     if input.strategy is None and input.content_type:
         from inh_contracts.file_types import get_spec_for_mime
@@ -250,6 +270,14 @@ async def _chunk_text_inner(input: ChunkTextInput) -> ChunkTextOutput:
             chunks = _chunk_by_paragraphs(text, document_id, max_size)
         else:  # tokens
             chunks = _chunk_by_size(text, document_id, max_size, overlap)
+    elif vertical is not None and vertical.chunking.strategy == "numbered_sections":
+        # New top precedence level (inherent#390): a pack-bound workspace
+        # whose chunking profile is numbered_sections wins over the
+        # chunking_hint/global dispatch below.
+        from src.temporal.activities.numbered_sections import split_numbered_sections
+
+        chunks = split_numbered_sections(text, document_id, vertical.chunking, overlap)
+        chunking_strategy_used = "numbered_sections"
     elif chunking_hint == "tabular":
         chunks = _chunk_by_rows(text, document_id, max_size)
         chunking_strategy_used = "rows"
@@ -345,6 +373,9 @@ async def _chunk_text_inner(input: ChunkTextInput) -> ChunkTextOutput:
             # signal is, then promoted into the persisted metadata JSONB by
             # store.py.
             "chunking_strategy": c.chunking_strategy,
+            # This chunk's own section heading (inherent#390's
+            # numbered_sections strategy only; "" for every other chunk).
+            "section_heading": c.section_heading,
         }
         for c in chunks
     ]
@@ -355,6 +386,8 @@ async def _chunk_text_inner(input: ChunkTextInput) -> ChunkTextOutput:
 
 def _chunk_by_size(text: str, document_id: str, max_size: int, overlap: int) -> list[ChunkData]:
     """Split text into fixed-size chunks with overlap."""
+    if max_size <= 0:
+        raise ValueError(f"max_size must be positive, got {max_size}")
     chunks = []
     start = 0
     chunk_index = 0
@@ -381,10 +414,44 @@ def _chunk_by_size(text: str, document_id: str, max_size: int, overlap: int) -> 
             )
             chunk_index += 1
 
+        if end >= len(text):
+            break  # a further overlapped window would be redundant
         # Move to next chunk with overlap
         start = end - overlap if end - overlap > start else end
 
     return chunks
+
+
+def _split_oversized(piece: str, start: int, max_size: int) -> list[tuple[str, int, int]]:
+    """Split one sentence/paragraph longer than `max_size` into pieces that
+    each fit (#227). Prefers the last whitespace inside the window (so words
+    stay whole); with no whitespace in the window (a URL, base64 blob, minified
+    line) it hard-splits at `max_size`. Returns (text, start, end) with offsets
+    exact against the source; text that already fits is returned unchanged.
+    """
+    if max_size <= 0:
+        raise ValueError(f"max_size must be positive, got {max_size}")
+    if len(piece) <= max_size:
+        return [(piece, start, start + len(piece))]
+    out: list[tuple[str, int, int]] = []
+    pos = 0
+    while len(piece) - pos > max_size:
+        window_end = pos + max_size
+        cut = max(
+            piece.rfind(" ", pos + 1, window_end + 1), piece.rfind("\n", pos + 1, window_end + 1)
+        )
+        cut = max(cut, piece.rfind("\t", pos + 1, window_end + 1))
+        end = cut if cut > pos else window_end
+        part = piece[pos:end].rstrip()
+        if part:
+            out.append((part, start + pos, start + pos + len(part)))
+        pos = end
+        while pos < len(piece) and piece[pos].isspace():
+            pos += 1
+    tail = piece[pos:]
+    if tail:
+        out.append((tail, start + pos, start + len(piece)))
+    return out
 
 
 def _chunk_by_sentences(
@@ -397,6 +464,8 @@ def _chunk_by_sentences(
     and last sentence spans rather than accumulated join-length guesses. The
     source span is preserved even with overlap or non-single-space separators.
     """
+    if max_size <= 0:
+        raise ValueError(f"max_size must be positive, got {max_size}")
     sentences = re.split(r"(?<=[.!?])\s+", text)
 
     # Precompute each sentence's (start, end) in the source by scanning forward.
@@ -408,6 +477,16 @@ def _chunk_by_sentences(
             idx = cursor
         spans.append((idx, idx + len(sentence)))
         cursor = idx + len(sentence)
+
+    # A "sentence" longer than max_size (bullet lists, tables, logs have few
+    # terminators) must not be emitted whole (#227): split it into fitting pieces.
+    split_sentences: list[str] = []
+    split_spans: list[tuple[int, int]] = []
+    for sentence, (s0, _e0) in zip(sentences, spans, strict=True):
+        for part, ps, pe in _split_oversized(sentence, s0, max_size):
+            split_sentences.append(part)
+            split_spans.append((ps, pe))
+    sentences, spans = split_sentences, split_spans
 
     chunks: list[ChunkData] = []
     current: list[int] = []  # sentence indices in the current chunk
@@ -433,23 +512,29 @@ def _chunk_by_sentences(
     for i, sentence in enumerate(sentences):
         sentence_len = len(sentence)
 
-        if current_size + sentence_len > max_size and current:
+        # +1: pieces are re-joined with a single space, which counts toward
+        # the budget (#227).
+        if current_size + sentence_len + (1 if current else 0) > max_size and current:
             _emit(current)
 
             # Keep some trailing sentences (by size) for overlap.
             overlap_indices: list[int] = []
             overlap_size = 0
             for j in reversed(current):
-                if overlap_size + len(sentences[j]) <= overlap:
+                added = len(sentences[j]) + (1 if overlap_indices else 0)
+                if overlap_size + added <= overlap:
                     overlap_indices.insert(0, j)
-                    overlap_size += len(sentences[j])
+                    overlap_size += added
                 else:
                     break
             current = overlap_indices
             current_size = overlap_size
+            # Overlap plus this sentence must still fit: drop overlap if not.
+            if current and current_size + 1 + sentence_len > max_size:
+                current, current_size = [], 0
 
+        current_size += sentence_len + (1 if current else 0)
         current.append(i)
-        current_size += sentence_len
 
     if current:
         _emit(current)
@@ -479,7 +564,8 @@ def _chunk_by_paragraphs(text: str, document_id: str, max_size: int) -> list[Chu
         idx = text.find(para, block_start)
         if idx == -1:
             idx = block_start
-        entries.append((para, idx, idx + len(para)))
+        # An oversized paragraph is split into fitting pieces (#227).
+        entries.extend(_split_oversized(para, idx, max_size))
 
     chunks: list[ChunkData] = []
     current: list[tuple[str, int, int]] = []
@@ -504,12 +590,13 @@ def _chunk_by_paragraphs(text: str, document_id: str, max_size: int) -> list[Chu
 
     for para, s, e in entries:
         para_len = len(para)
-        if current_size + para_len > max_size and current:
+        # +2 for the "\n\n" joiner, which counts toward the budget (#227).
+        if current_size + para_len + (2 if current else 0) > max_size and current:
             _emit(current)
             current = []
             current_size = 0
+        current_size += para_len + (2 if current else 0)
         current.append((para, s, e))
-        current_size += para_len
 
     if current:
         _emit(current)
@@ -980,7 +1067,10 @@ def _detect_header_block(text: str) -> tuple[str, int]:
     `_chunk_prose` below is a complete no-op for them, byte-for-byte
     identical to the pre-#129 sentence chunker.
     """
-    window = text[:_MAX_HEADER_BLOCK_SCAN_CHARS]
+    # Finish the line the scan limit falls in: cutting it there would split a
+    # word between the header and the body (#448).
+    line_end = text.find("\n", _MAX_HEADER_BLOCK_SCAN_CHARS - 1)
+    window = text if line_end == -1 else text[: line_end + 1]
     matched: list[str] = []
     cursor = 0
     for raw in window.splitlines(keepends=True):
@@ -1022,6 +1112,18 @@ def _bound_header_block(header_block: str) -> str:
         else:
             bounded.append(line)
     return "\n".join(bounded)
+
+
+def _cut_header_lines(text: str, header_block: str) -> list[tuple[int, str]]:
+    """``(offset in text, line)`` for each header line `_bound_header_block` cuts."""
+    cut = []
+    cursor = 0
+    for line in header_block.split("\n"):
+        cursor = text.index(line, cursor)
+        if len(line) > _MAX_HEADER_LINE_CHARS:
+            cut.append((cursor, line))
+        cursor += len(line)
+    return cut
 
 
 def _chunk_prose(
@@ -1068,8 +1170,15 @@ def _chunk_prose(
     if not header_block:
         return _chunk_by_sentences(text, document_id, max_size, overlap)
 
+    full_header_block = header_block
     header_block = _bound_header_block(header_block)
     reserved = len(header_block) + 2  # +2 for the "\n\n" separator
+    # Header-only documents and headers leaving a sliver of budget for the body
+    # (one chunk per few characters) use plain sentence chunking over the full text (#227).
+    if not text[header_end:].strip():
+        return _chunk_by_sentences(text, document_id, max_size, 0)  # no body to overlap (#448)
+    if max_size - reserved < max_size // 8:
+        return _chunk_by_sentences(text, document_id, max_size, overlap)
     # If the header alone would consume the whole budget (a pathological
     # tiny max_size, or a very long multi-line header), fall back to plain
     # sentence chunking rather than starving the body down to near-nothing.
@@ -1078,8 +1187,24 @@ def _chunk_prose(
 
     effective_max_size = max_size - reserved
     effective_overlap = min(overlap, effective_max_size // 2)
-    chunks = _chunk_by_sentences(text, document_id, effective_max_size, effective_overlap)
-    for c in chunks:
-        if c.start_char >= header_end:
-            c.content = f"{header_block}\n\n{c.content}".strip()
+    # Chunk only the BODY: the header is re-injected below, and leaving it in
+    # the sentence stream would let the oversize splitter (#227) cut the
+    # header itself. Offsets are shifted back to full-text positions.
+    body = (header_end, text[header_end:])
+    # The copy in each chunk cuts long lines (a long Subject, a big To: list).
+    # Index those lines in full once, ahead of the body, so all of the header
+    # is searchable (#448). Overlap is for running text, so only the body has it.
+    parts = [(*line, 0) for line in _cut_header_lines(text, full_header_block)]
+    parts.append((*body, effective_overlap))
+    chunks: list[ChunkData] = []
+    for offset, part, part_overlap in parts:
+        for c in _chunk_by_sentences(part, document_id, effective_max_size, part_overlap):
+            c.start_char += offset
+            c.end_char += offset
+            chunks.append(c)
+    for n, c in enumerate(chunks):
+        c.chunk_index = n
+        c.content = f"{header_block}\n\n{c.content}".strip()
+        if n == 0:
+            c.start_char = 0  # first chunk spans the header it now carries
     return chunks

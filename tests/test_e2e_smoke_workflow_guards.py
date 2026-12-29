@@ -206,6 +206,29 @@ def test_tears_the_stack_down_unconditionally() -> None:
     )
 
 
+def test_cli_wheel_path_runs_in_the_existing_smoke_stack() -> None:
+    """The adopter path must use a wheel and locally-built PR images.
+
+    A second job cannot share this job's Docker daemon, so it would boot a
+    second stack and double the merge-gate cost. Pin the CLI steps here.
+    """
+    job = _job_block("e2e-smoke", _text())
+    for required in (
+        "uv build",
+        "python -m venv",
+        "pip install",
+        "up --engine-version",
+        "status --json",
+        "docs upload",
+        "search \"inherent\"",
+        "whoami --json",
+        "connect claude --print",
+        "down --volumes --yes",
+        "--registry localhost/inherent",
+    ):
+        assert required in job, f"expected CLI adopter-path check containing {required!r}"
+
+
 @pytest.mark.parametrize("pyproject", SERVICE_PYPROJECTS, ids=lambda p: p.parent.name)
 def test_service_declares_the_smoke_marker(pyproject: Path) -> None:
     """Both services must declare `smoke`, even before both use it.
@@ -221,3 +244,13 @@ def test_service_declares_the_smoke_marker(pyproject: Path) -> None:
         f"{pyproject} must declare a `smoke: ...` marker in its pytest "
         "`markers = [...]` list"
     )
+
+
+def test_ingestion_smoke_step_forbids_skips() -> None:
+    # #258: the lone smoke test skips on datastore connection errors.
+    text = _text()
+    step = text[text.index("- name: Ingestion smoke tests") :]
+    step = step[: step.index("# Jobs cannot share")]
+    assert "set -o pipefail" in step
+    assert "-rs" in step
+    assert "grep -q '^SKIPPED' pytest.log" in step

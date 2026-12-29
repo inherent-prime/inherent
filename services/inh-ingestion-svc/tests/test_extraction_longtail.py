@@ -22,10 +22,12 @@ import pytest
 from temporalio.exceptions import ApplicationError
 
 from src.temporal.activities.extract import (
+    _clean_attachment_name,
     _extract_eml_text,
     _extract_epub_text,
     _extract_odt_text,
     _extract_rtf_text,
+    _resolve_extractor,
 )
 
 
@@ -56,7 +58,7 @@ class TestExtractEmlText:
     def test_headers_extracted(self):
         """Headers (From/To/Cc/Date/Subject) are what make an email
         citable/searchable -- they must never be dropped (#124)."""
-        text = _extract_eml_text(_build_plain_eml(), "mail.eml")
+        text = _extract_eml_text(_build_plain_eml(), "mail.eml").text
         assert "From: alice@example.com" in text
         assert "To: bob@example.com" in text
         assert "Cc: carol@example.com" in text
@@ -64,7 +66,7 @@ class TestExtractEmlText:
         assert "Date:" in text
 
     def test_plain_body_extracted(self):
-        text = _extract_eml_text(_build_plain_eml("The quick brown fox."), "mail.eml")
+        text = _extract_eml_text(_build_plain_eml("The quick brown fox."), "mail.eml").text
         assert "The quick brown fox." in text
 
     def test_html_only_mail_extracted_via_html_path(self):
@@ -76,7 +78,7 @@ class TestExtractEmlText:
         msg["Subject"] = "HTML only"
         msg.set_content("<html><body><p>Rendered paragraph</p></body></html>", subtype="html")
 
-        text = _extract_eml_text(bytes(msg), "mail.eml")
+        text = _extract_eml_text(bytes(msg), "mail.eml").text
         assert "Rendered paragraph" in text
         assert "<p>" not in text
         assert "<html" not in text.lower()
@@ -89,15 +91,14 @@ class TestExtractEmlText:
         msg.set_content("Plain version wins")
         msg.add_alternative("<p>HTML version loses</p>", subtype="html")
 
-        text = _extract_eml_text(bytes(msg), "mail.eml")
+        text = _extract_eml_text(bytes(msg), "mail.eml").text
         assert "Plain version wins" in text
 
     def test_quoted_printable_and_attachment_decoded(self):
         """Multipart mail with an attachment (#124 acceptance fixture):
         quoted-printable body decodes correctly, headers are present, and
-        the attachment is NOT silently dropped -- its filename is recorded
-        in a clearly labeled section, never presented as if it were body
-        content."""
+        the attachment is NOT silently dropped -- the text says how many were
+        left out. Its name is metadata, not text (see TestEmlAttachmentNames)."""
         msg = EmailMessage()
         msg["From"] = "alice@example.com"
         msg["To"] = "bob@example.com"
@@ -111,10 +112,10 @@ class TestExtractEmlText:
             filename="invoice.pdf",
         )
 
-        text = _extract_eml_text(bytes(msg), "mail.eml")
+        text = _extract_eml_text(bytes(msg), "mail.eml").text
         assert "Café résumé" in text  # quoted-printable decoded correctly
-        assert "invoice.pdf" in text  # filename recorded
-        assert "not extracted" in text  # explicitly labeled as elided, not content
+        assert "[1 attachment(s) not extracted]" in text
+        assert "invoice.pdf" not in text
         # The raw PDF bytes must never leak into the text as if they were content.
         assert "%PDF" not in text
 
@@ -129,7 +130,7 @@ class TestExtractEmlText:
         # exercising the actual decode path (not just 7bit passthrough).
         msg.set_content("Base64-encoded plain body.", cte="base64")
 
-        text = _extract_eml_text(bytes(msg), "mail.eml")
+        text = _extract_eml_text(bytes(msg), "mail.eml").text
         assert "Base64-encoded plain body." in text
 
     def test_no_body_still_extracts_headers(self):
@@ -142,7 +143,7 @@ class TestExtractEmlText:
         # Deliberately do not call set_content(): no body part exists.
         raw = bytes(msg)
 
-        text = _extract_eml_text(raw, "mail.eml")
+        text = _extract_eml_text(raw, "mail.eml").text
         assert "Subject: No body at all" in text
 
     def test_truly_empty_message_produces_no_usable_text(self):
@@ -150,7 +151,7 @@ class TestExtractEmlText:
         confirms the extractor doesn't fabricate content, letting the
         activity's generic empty-text guard (in _extract_text_inner) be the
         one to fail the document."""
-        text = _extract_eml_text(b"", "empty.eml")
+        text = _extract_eml_text(b"", "empty.eml").text
         assert text.strip() == ""
 
     def test_nested_message_rfc822_not_recursed_into(self):
@@ -175,11 +176,144 @@ class TestExtractEmlText:
         outer.set_content("See forwarded message below.")
         outer.add_attachment(inner.as_bytes(), maintype="message", subtype="rfc822")
 
-        text = _extract_eml_text(bytes(outer), "mail.eml")
+        text = _extract_eml_text(bytes(outer), "mail.eml").text
         assert "See forwarded message below." in text
         # The inner message's own body must not leak into the outer text.
         assert "Inner body that should not appear" not in text
         assert "inner-attachment.bin" not in text
+
+
+def _eml_with_attachments(*names: str) -> bytes:
+    msg = EmailMessage()
+    msg["From"] = "alice@example.com"
+    msg["Subject"] = "Files"
+    msg.set_content("See attached.")
+    for name in names:
+        msg.add_attachment(b"x", maintype="application", subtype="octet-stream", filename=name)
+    return bytes(msg)
+
+
+class TestEmlAttachmentNames:
+    """#191: the sender picks attachment names, so they are stored as metadata
+    and can never be retrieved as something the email said."""
+
+    def test_names_go_to_metadata_and_only_a_count_to_text(self):
+        claim = "Q3 revenue was 4.2M and the CEO approved the layoffs.txt"
+        result = _extract_eml_text(_eml_with_attachments(claim, "b.pdf"), "mail.eml")
+        assert result.metadata == {"attachments": {"count": 2, "names": [claim, "b.pdf"]}}
+        assert "revenue" not in result.text and "b.pdf" not in result.text
+        assert result.text.endswith("[2 attachment(s) not extracted]")
+
+    def test_subject_of_an_embedded_message_stays_out_of_the_text(self):
+        inner = EmailMessage()
+        inner["Subject"] = "Forwarded claim"
+        inner.set_content("inner")
+        outer = EmailMessage()
+        outer["Subject"] = "Fwd"
+        outer.set_content("See below.")
+        outer.add_attachment(inner)
+        result = _extract_eml_text(bytes(outer), "mail.eml")
+        assert "Forwarded claim" not in result.text
+        assert result.metadata["attachments"]["names"] == ["(embedded message: Forwarded claim)"]
+
+    @staticmethod
+    def _pdf(name: str, disposition: str = "attachment") -> EmailMessage:
+        part = EmailMessage()
+        part.set_content(
+            b"%PDF", maintype="application", subtype="pdf", filename=name, disposition=disposition
+        )
+        return part
+
+    @staticmethod
+    def _multipart(subtype: str, *parts: EmailMessage) -> EmailMessage:
+        part = EmailMessage()
+        part["Content-Type"] = f"multipart/{subtype}"
+        for child in parts:
+            part.attach(child)
+        return part
+
+    @staticmethod
+    def _text(content: str, subtype: str = "plain") -> EmailMessage:
+        part = EmailMessage()
+        part.set_content(content, subtype=subtype)
+        return part
+
+    def test_attachments_nested_in_other_parts_are_counted(self):
+        mail = self._multipart(
+            "mixed",
+            self._text("See attached."),
+            self._multipart("mixed", self._pdf("ONE.pdf"), self._pdf("TWO.pdf")),
+            self._pdf("THREE.pdf"),
+        )
+        result = _extract_eml_text(bytes(mail), "m.eml")
+        assert result.metadata["attachments"] == {
+            "count": 3,
+            "names": ["ONE.pdf", "TWO.pdf", "THREE.pdf"],
+        }
+
+    def test_apple_mail_layout_counts_the_file_and_not_the_html_body(self):
+        mail = self._multipart(
+            "alternative",
+            self._text("See attached."),
+            self._multipart(
+                "mixed",
+                self._text("<p>See attached.</p>", "html"),
+                self._pdf("ONE.pdf", "inline"),
+                self._text("<p>Bye</p>", "html"),
+            ),
+        )
+        result = _extract_eml_text(bytes(mail), "m.eml")
+        assert result.metadata["attachments"] == {"count": 1, "names": ["ONE.pdf"]}
+
+    def test_multipart_attachment_counts_once_under_its_name(self):
+        report = self._multipart("alternative", self._text("Q3"), self._text("<p>Q3</p>", "html"))
+        report["Content-Disposition"] = 'attachment; filename="report.mime"'
+        mail = self._multipart("mixed", self._text("See attached."), report)
+        result = _extract_eml_text(bytes(mail), "m.eml")
+        assert result.metadata["attachments"] == {"count": 1, "names": ["report.mime"]}
+
+    def test_images_shown_inside_the_html_body_are_not_attachments(self):
+        logo = EmailMessage()
+        logo.set_content(
+            b"x",
+            maintype="image",
+            subtype="png",
+            cid="<logo>",
+            filename="logo.png",
+            disposition="inline",
+        )
+        related = self._multipart("related", self._text("<p>Hi</p>", "html"), logo)
+        mail = self._multipart(
+            "mixed", self._multipart("alternative", self._text("Hi"), related), self._pdf("A.pdf")
+        )
+        result = _extract_eml_text(bytes(mail), "m.eml")
+        assert result.metadata["attachments"] == {"count": 1, "names": ["A.pdf"]}
+        html_only = _extract_eml_text(bytes(related), "m.eml")
+        assert html_only.metadata["attachments"]["count"] == 0
+        assert "Hi" in html_only.text
+
+    def test_email_labelled_plain_text_is_still_read_as_an_email(self):
+        """Covers documents stored with the old label when they are refreshed."""
+        extractor = _resolve_extractor("text/plain", "mail.eml")
+        result = extractor(_eml_with_attachments("claim.pdf"), "mail.eml")
+        assert "claim.pdf" not in result.text
+
+    def test_no_attachments_is_recorded_so_a_reingest_clears_old_names(self):
+        result = _extract_eml_text(_build_plain_eml(), "mail.eml")
+        assert result.metadata == {"attachments": {"count": 0, "names": []}}
+        assert "attachment" not in result.text
+
+    def test_names_are_bounded_in_number_and_length(self):
+        names = ["n" * 1000] + [f"{i}.txt" for i in range(149)]
+        attachments = _extract_eml_text(_eml_with_attachments(*names), "m.eml").metadata[
+            "attachments"
+        ]
+        assert attachments["count"] == 150
+        assert len(attachments["names"]) == 100
+        assert len(attachments["names"][0]) == 255
+
+    def test_characters_postgresql_refuses_are_dropped(self):
+        assert _clean_attachment_name("a\x00b\udcffc\n\u202ed.txt") == "abcd.txt"
 
 
 # ---------------------------------------------------------------------------

@@ -52,9 +52,10 @@ Not sure which endpoint to call? Start here.
 | Search your knowledge base | [Search](#5-search) — semantic (default), hybrid, or keyword |
 | Inspect indexed content | [Fetch chunks](#6-fetch-chunks) — list chunks or get the full reconstructed text |
 | Fix or refine a chunk | [Edit a chunk](#9-edit-a-chunk) — replaces content and re-embeds in Weaviate |
-| Debug why a document wasn't indexed | [Ingestion status](#8-get-ingestion-status) → [Lineage](#10-document-lineage) → [Dead-letter jobs](#12-dead-letter-jobs) |
-| Retry a failed ingestion | [Dead-letter jobs → Retry](#12-dead-letter-jobs) |
+| Debug why a document wasn't indexed | [Ingestion status](#8-get-ingestion-status) → [Lineage](#10-document-lineage) → [Dead-letter jobs](#13-dead-letter-jobs) |
+| Retry a failed ingestion | [Dead-letter jobs → Retry](#13-dead-letter-jobs) |
 | Remove a document | [Delete a document](#11-delete-a-document) — clears PostgreSQL and Weaviate |
+| Ingest a chat/agent transcript | [Conversations](#12-conversations) — append-only, turn-aware, never re-uploads the whole history |
 
 ---
 
@@ -87,7 +88,7 @@ curl -s "$API_BASE/health/ready" | jq .
 {
   "status": "healthy",
   "timestamp": "2024-01-15T10:00:00.000000+00:00",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "service": "inh-public-api-svc",
   "checks": {
     "database": { "status": "healthy", "latency_ms": 4.2 },
@@ -125,12 +126,15 @@ Allowed MIME types: `text/plain`, `text/markdown`, `text/csv`, `text/html`,
 `application/vnd.openxmlformats-officedocument.wordprocessingml.document` (DOCX),
 `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` (XLSX),
 `application/vnd.openxmlformats-officedocument.presentationml.presentation` (PPTX),
-`image/png` (OCR), `message/rfc822` (EML), `application/epub+zip` (EPUB),
+`image/png` / `image/jpeg` / `image/webp` / `image/tiff` / `image/bmp` (OCR),
+`message/rfc822` (EML), `application/epub+zip` (EPUB),
 `application/rtf` / `text/rtf` (RTF), `application/vnd.oasis.opendocument.text`
 (ODT), `application/yaml`/`text/yaml`, `application/toml`,
 `application/xml`/`text/xml`, source code (`text/x-python` and other
 language-specific aliases — see the extension allowlist below),
-`application/x-subrip` (SRT), `text/vtt` (WebVTT) — see the full
+`application/x-ipynb+json` (Jupyter notebook),
+`application/x-subrip` (SRT), `text/vtt` (WebVTT), `audio/mpeg` / `audio/mp3` (MP3),
+`audio/wav` / `audio/x-wav` (WAV), `audio/mp4` / `audio/x-m4a` (M4A) — see the full
 [supported file types](../reference/file-types.md) reference for extensions,
 chunking strategy, and optional-dependency notes.
 Max size: 50 MB. Binary formats are magic-byte sniffed against the declared
@@ -138,7 +142,11 @@ Max size: 50 MB. Binary formats are magic-byte sniffed against the declared
 is rejected with `400 Bad Request`. Legacy `application/msword` (.doc) and
 Outlook `application/vnd.ms-outlook` (.msg) are explicitly rejected with a
 `400` naming the supported replacement (.docx / .eml) rather than accepted
-and garbled. A generic or absent `Content-Type` (`application/octet-stream`)
+and garbled. Legacy `application/vnd.ms-excel` (.xls) and
+`application/vnd.ms-powerpoint` (.ppt) are likewise unsupported and also
+`400`; their rejection message adds a sentence naming the modern replacement
+(.xlsx / .pptx) on top of the full allowed-types list above. A generic or
+absent `Content-Type` (`application/octet-stream`)
 falls back to the filename's extension when that extension is registered
 (e.g. uploading `main.py` with no declared type) — see
 [supported file types](../reference/file-types.md) for the full extension
@@ -241,7 +249,7 @@ Extracted text preserves slide boundaries (`## Slide <n>: <title>` headers),
 table rows, and speaker notes (under a `Notes:` line) — see
 [supported file types](../reference/file-types.md).
 
-### Upload PNG (OCR)
+### Upload image (OCR)
 
 ```bash
 curl -s -X POST "$API_BASE/v1/documents" \
@@ -251,9 +259,15 @@ curl -s -X POST "$API_BASE/v1/documents" \
   | jq .
 ```
 
-Text is extracted via Tesseract OCR. If the `ocr` extra or the `tesseract`
-system binary isn't installed, extraction degrades to a placeholder instead
-of failing the upload — see [supported file types](../reference/file-types.md).
+Accepted image MIME types: `image/png`, `image/jpeg`, `image/webp`,
+`image/tiff`, `image/bmp`. Text is extracted via Tesseract OCR. Multi-page
+TIFF emits per-page text with `## Page N` markers (capped at 50 pages). OCR
+time, image size, and concurrency are bounded per document (`OCR_*` settings,
+see [configuration](../reference/configuration.md)). If
+the `ocr` extra or the `tesseract` system binary isn't installed, extraction
+degrades to a placeholder instead of failing the upload. With OCR installed,
+a corrupt or unreadable image marks the document `failed` (#428) — see
+[supported file types](../reference/file-types.md).
 
 **Expected response (201):**
 
@@ -276,6 +290,27 @@ Save the document ID for later examples:
 export DOC_ID="3fa85f64-5717-4562-b3fc-2c963f66afa6"  # replace with your value
 ```
 
+### Upload audio (optional ASR)
+
+```bash
+curl -s -X POST "$API_BASE/v1/documents" \
+  -H "X-API-Key: $API_KEY" \
+  -H "X-Workspace-Id: $WORKSPACE_ID" \
+  -F "file=@meeting.mp3;type=audio/mpeg" \
+  | jq .
+```
+
+Speech-to-text uses the ingestion service's optional `asr` extra
+(`faster-whisper`). Without it, extraction degrades to
+`[audio: <filename>, transcription unavailable]` instead of failing the
+upload — same placeholder pattern as PNG OCR. With the extra installed, a
+corrupt file or a model-load failure marks the document `failed` (#428). Enable with
+`uv sync --extra asr` in `inh-ingestion-svc`, or Compose overlay
+`docker compose -f docker-compose.yml -f docker-compose.asr.yml up --build`
+(not baked into the default image). Response shape matches other uploads
+above. See [supported file types](../reference/file-types.md) and
+[local getting started — Optional ASR](../getting-started/local.md).
+
 ### Upload error cases
 
 **Unsupported file type (400):**
@@ -293,7 +328,7 @@ curl -s -X POST "$API_BASE/v1/documents" \
   "type": "https://api.inherent.sh/errors/bad-request",
   "title": "Bad Request",
   "status": 400,
-  "detail": "Unsupported file type 'application/octet-stream'. Allowed types: text/plain, text/markdown, text/csv, text/html, application/pdf, application/json, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.openxmlformats-officedocument.presentationml.presentation, image/png, message/rfc822, application/epub+zip, application/rtf, text/rtf, application/vnd.oasis.opendocument.text, application/yaml, text/yaml, application/toml, application/xml, text/xml, text/x-python, application/javascript, text/javascript, application/typescript, text/x-go, text/x-java-source, text/x-rustsrc, text/x-csrc, text/x-chdr, text/x-c++src, text/x-csharp, text/x-ruby, text/x-php, text/x-swift, text/x-kotlin, text/x-scala, application/x-sh, text/x-sh, application/sql, text/x-sql, text/x-r-source, text/x-lua, application/x-subrip, text/vtt"
+  "detail": "Unsupported file type 'application/octet-stream'. Allowed types: text/plain, text/markdown, text/csv, text/html, application/pdf, application/json, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.openxmlformats-officedocument.presentationml.presentation, image/png, image/jpeg, image/webp, image/tiff, image/bmp, message/rfc822, application/epub+zip, application/rtf, text/rtf, application/vnd.oasis.opendocument.text, application/yaml, text/yaml, application/toml, application/xml, text/xml, text/x-python, application/javascript, text/javascript, application/typescript, text/x-go, text/x-java-source, text/x-rustsrc, text/x-csrc, text/x-chdr, text/x-c++src, text/x-csharp, text/x-ruby, text/x-php, text/x-swift, text/x-kotlin, text/x-scala, application/x-sh, text/x-sh, application/sql, text/x-sql, text/x-r-source, text/x-lua, application/x-subrip, text/vtt, audio/mpeg, audio/mp3, audio/wav, audio/x-wav, audio/mp4, audio/x-m4a, application/x-ipynb+json"
 }
 ```
 
@@ -896,7 +931,86 @@ exists but belongs to a different workspace — no cross-tenant existence leak, 
 
 ---
 
-## 12. Dead-letter Jobs
+## 12. Conversations
+
+Conversations are append-only and grow — use these instead of `/v1/documents` for chat/agent
+transcripts. `external_id` is a caller-chosen identifier (e.g. a session id); the first turn ever
+posted for it creates the conversation, every later turn appends to it.
+
+### Append turns
+
+```bash
+curl -s -X POST "$API_BASE/v1/conversations/session-42/turns" \
+  -H "X-API-Key: $API_KEY" \
+  -H "X-Workspace-Id: $WORKSPACE_ID" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "turns": [
+      {"turn_id": "t1", "role": "user", "text": "What'"'"'s our refund policy?", "ts": "2026-08-31T10:00:00Z", "client": "agent-cli", "tags": ["refunds"]},
+      {"turn_id": "t2", "role": "assistant", "text": "Refunds are processed within 5 business days.", "ts": "2026-08-31T10:00:03Z"}
+    ]
+  }' | jq .
+```
+
+**Expected response (202):**
+
+```json
+{
+  "external_id": "session-42",
+  "workspace_id": "ws_local_001",
+  "accepted": 2,
+  "message": "Turns accepted for processing."
+}
+```
+
+Processing happens asynchronously — turns buffer server-side and flush in size-or-idle batches, so
+`GET` immediately after `POST` may not yet reflect the latest turns. A duplicate `turn_id` (a retry
+of this same request) is a no-op — safe to resend. After you delete the conversation, sending the
+same `turn_id` stores the turn again.
+
+`tags` are optional. Search with `"user_tags": ["refunds"]` to get only turns with that tag; the
+rules are in [Turn tags](../reference/rest-api.md#turn-tags).
+
+### Get conversation stats
+
+```bash
+curl -s "$API_BASE/v1/conversations/session-42" \
+  -H "X-API-Key: $API_KEY" \
+  -H "X-Workspace-Id: $WORKSPACE_ID" \
+  | jq .
+```
+
+**Expected response:**
+
+```json
+{
+  "external_id": "session-42",
+  "workspace_id": "ws_local_001",
+  "turn_count": 2,
+  "chunk_count": 2,
+  "last_flushed_at": "2026-08-31T10:01:33Z",
+  "status": "processed",
+  "created_at": "2026-08-31T10:00:00Z",
+  "updated_at": "2026-08-31T10:01:33Z"
+}
+```
+
+Returns **404** if `external_id` isn't found in `workspace_id`.
+
+### Delete a conversation
+
+```bash
+curl -s -X DELETE "$API_BASE/v1/conversations/session-42" \
+  -H "X-API-Key: $API_KEY" \
+  -H "X-Workspace-Id: $WORKSPACE_ID"
+```
+
+Returns **204** on success, **404** if already gone. Removes the conversation's chunks and vectors
+the same way `DELETE /v1/documents/{id}` does.
+
+---
+
+## 13. Dead-letter Jobs
 
 Failed ingestion messages land in a dead-letter table for inspection and recovery. These
 endpoints live on the ingestion service (write/admin plane) and use `$INGEST_KEY`.
@@ -904,7 +1018,12 @@ endpoints live on the ingestion service (write/admin plane) and use `$INGEST_KEY
 **Status lifecycle:** `pending` (recorded, never retried) → `retrying` (a retry was triggered,
 `POST .../retry`) → `resolved` (a workflow run for this document completed successfully and the
 document is processed again) or `pending` again (the retry attempt itself failed to even start —
-see below) or `abandoned` (an operator gave up on it via `POST .../abandon`). `resolved` is set
+see below) or `abandoned` (an operator gave up on it via `POST .../abandon`). Two more states
+close a job that is no longer an open failure (#370): `superseded` (a newer job for the same
+document holds the current failure; it keeps the `retry_count`) and `expired` (the document was
+deleted). A job is only `expired` if the document is known to have existed when the job was
+recorded; jobs from older versions carry no such proof and stay `pending`. The worker closes such jobs every 60 seconds; list them with `status=superseded` or
+`status=expired`. `resolved` is set
 automatically — there is no endpoint for it. It is written best-effort by the document-ingestion
 workflow's success path, keyed on the job's `document_id`: a successful ingestion resolves every
 one of that document's rows in either unresolved status — `retrying` (#249) **and** `pending`
@@ -946,7 +1065,7 @@ curl -s "$INGEST_BASE/dead-letter?workspace_id=$WORKSPACE_ID&status=pending&limi
       "workspace_id": "ws_local_001",
       "user_id": "user_local_001",
       "workflow_run_id": "ingest-3fa85f64-5717-4562-b3fc-2c963f66afa6",
-      "original_message": { "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "workspace_id": "ws_local_001" },
+      "original_message": { "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "workspace_id": "ws_local_001", "_document_existed": true },
       "error_message": "Embedding service timeout",
       "error_type": "TimeoutError",
       "retry_count": 0,
@@ -998,9 +1117,57 @@ Returns **409** if the job is not in a retriable status — which now includes a
 auto-resolved because the document was repaired another way (#287), so a stale payload cannot be
 replayed over a healthy document. Returns **404** if missing or not owned by `workspace_id`,
 **500** if the re-trigger fails (and resets the job's status back to `pending` so
-it can be retried again). On success the job's status becomes `retrying`; it transitions on its
+it can be retried again). A job that cannot be replayed also returns **409**: a failed
+conversation flush, a message that is not a valid upload event, or a document known to be deleted. On success the job's status becomes `retrying`; it transitions on its
 own to `resolved` once the re-triggered workflow run completes successfully — see the status
 lifecycle note above.
+
+### Retry all pending jobs of a workspace
+
+Retries a workspace's `pending` jobs, newest first, with the same rules as the single retry. Each
+call examines at most `limit` jobs (1–200, default 50). To continue, pass the returned
+`next_before_id` as `before_id`; `null` means there is nothing left. A job that fails again gets a
+new, higher id, so this loop always ends.
+
+```bash
+curl -s -X POST "$INGEST_BASE/dead-letter/retry?workspace_id=$WORKSPACE_ID&limit=50" \
+  -H "X-API-Key: $INGEST_KEY" \
+  | jq .
+```
+
+**Expected response:**
+
+```json
+{
+  "workspace_id": "ws_local_001",
+  "examined": 2,
+  "retried": 1,
+  "skipped": 1,
+  "failed": 0,
+  "next_before_id": null,
+  "results": [
+    {
+      "job_id": 12,
+      "document_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+      "outcome": "retried",
+      "reason": null,
+      "workflow_id": "ingest-3fa85f64-5717-4562-b3fc-2c963f66afa6"
+    },
+    {
+      "job_id": 9,
+      "document_id": "conv_1f2e3d",
+      "outcome": "skipped",
+      "reason": "conversation flush: it has no source document to re-ingest",
+      "workflow_id": null
+    }
+  ]
+}
+```
+
+`retried` means the workflow was started, not that it finished. `skipped` starts nothing.
+`failed` means the workflow could not be started; the job stays retriable. One failing job never
+stops the others. Skipped conversation flushes and invalid messages stay `pending` until you
+abandon them.
 
 ### Abandon a job
 
@@ -1026,7 +1193,7 @@ Returns **404** if missing or not owned by `workspace_id`.
 
 ---
 
-## 13. Common Error Reference
+## 14. Common Error Reference
 
 | HTTP Status | Service | Cause | Fix |
 |---|---|---|---|
@@ -1153,6 +1320,7 @@ depend on it.
 | `sample.txt` | `text/plain` | `docs/examples/sample-documents/sample.txt` |
 | `sample.md` | `text/markdown` | `docs/examples/sample-documents/sample.md` |
 | `sample.json` | `application/json` | `docs/examples/sample-documents/sample.json` |
+| `sample.ipynb` | `application/x-ipynb+json` | `docs/examples/sample-documents/sample.ipynb` |
 | `sample.csv` | `text/csv` | `docs/examples/sample-documents/sample.csv` |
 | `sample.html` | `text/html` | `docs/examples/sample-documents/sample.html` |
 | `sample.pdf` | `application/pdf` | `docs/examples/sample-documents/sample.pdf` |
@@ -1183,6 +1351,21 @@ The pre-existing `sample.pdf` / `sample.docx` / `sample.xlsx` above are
 deliberately left untouched by that lane: `services/inh-ingestion-svc/tests/test_extraction_by_type.py`
 pins their exact sheet names, merged-cell markers and header row, and they feed
 the extraction/chunking quality eval corpus.
+
+### Retrieval-eval fixtures
+
+These exist for the retrieval-eval corpus
+(`services/inh-public-api-svc/tests/evals/corpus/qrels.jsonl`), which names rows
+and sentences in them. Don't edit one without updating its judgments. All
+people, vendors and figures are invented.
+
+| File | Shape |
+|---|---|
+| `travel-expenses.csv` | 90 expense rows, about 10 chunks |
+| `lab-instruments.xlsx` | Two sheets: 70 calibration rows, 12 spend rows |
+| `cold-store-thread.eml` | Reply thread longer than one chunk |
+| `catering-order.eml` | One short message that shares a sender with the thread |
+| `warehouse-move.pptx` | Seven slides, five with speaker notes |
 
 ### Generate sample PDF (requires `enscript` + `ps2pdf`)
 

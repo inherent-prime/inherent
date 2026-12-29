@@ -1,9 +1,7 @@
 """MCP tool contract regression tests (M6 #30).
 
-Locks down the MCP agent surface so agents do not silently break. For each tool
-(search_documents, search_memory, get_citations, verify_claim, explain_lineage,
-refresh_stale_source, get_document_context, list_documents, get_document,
-list_chunks) we assert:
+Locks down the MCP agent surface so agents do not silently break. For every
+registered tool, including ``whoami``, we assert:
 
 - **inputSchema** advertises the documented required fields with the documented
   JSON types (and ``api_key`` is always required).
@@ -37,6 +35,7 @@ pytestmark = [pytest.mark.contract]
 # schema drifts from it, these tests fail. (Required permissions live in
 # ``_PERMISSION`` below, mirroring the server's _TOOL_PERMISSIONS map.)
 TOOL_SPEC: dict[str, dict] = {
+    "whoami": {"required": ["api_key"]},
     "search_documents": {"required": ["api_key", "query"]},
     "search_memory": {"required": ["api_key", "query"]},
     "get_citations": {"required": ["api_key", "query"]},
@@ -50,11 +49,19 @@ TOOL_SPEC: dict[str, dict] = {
     "delete_document": {"required": ["api_key", "document_id"]},
     "get_document": {"required": ["api_key", "document_id"]},
     "list_chunks": {"required": ["api_key", "document_id"]},
+    "create_chunk": {"required": ["api_key", "document_id", "content"]},
+    "edit_chunk": {"required": ["api_key", "document_id", "chunk_index", "content"]},
+    "delete_chunk": {"required": ["api_key", "document_id", "chunk_index"]},
     "upload_document": {"required": ["api_key", "filename", "content"]},
+    "list_workspaces": {"required": ["api_key"]},
+    "create_workspace": {"required": ["api_key", "name"]},
+    "remember": {"required": ["api_key", "text"]},
+    "append_conversation_turns": {"required": ["api_key", "conversation_id", "turns"]},
 }
 
 # Permission each tool requires (mirrors src/mcp_server/server._TOOL_PERMISSIONS).
 _PERMISSION: dict[str, str] = {
+    "whoami": "read",
     "search_documents": "search",
     "search_memory": "search",
     "get_citations": "search",
@@ -68,7 +75,14 @@ _PERMISSION: dict[str, str] = {
     "delete_document": "write",
     "get_document": "read",
     "list_chunks": "read",
+    "create_chunk": "write",
+    "edit_chunk": "write",
+    "delete_chunk": "write",
     "upload_document": "write",
+    "list_workspaces": "read",
+    "create_workspace": "write",
+    "remember": "write",
+    "append_conversation_turns": "write",
 }
 
 # A key that LACKS the tool's required permission (so the denied path triggers).
@@ -81,6 +95,7 @@ _DENY_KEY_PERMS: dict[str, list[str]] = {
 
 # Minimal arguments to actually drive each tool past schema/permission checks.
 _TOOL_ARGS: dict[str, dict] = {
+    "whoami": {},
     "search_documents": {"query": "q"},
     "search_memory": {"query": "q"},
     "get_citations": {"query": "q"},
@@ -94,7 +109,17 @@ _TOOL_ARGS: dict[str, dict] = {
     "delete_document": {"document_id": "doc-1"},
     "get_document": {"document_id": "doc-1"},
     "list_chunks": {"document_id": "doc-1"},
+    "create_chunk": {"document_id": "doc-1", "content": "new chunk text"},
+    "edit_chunk": {"document_id": "doc-1", "chunk_index": 0, "content": "edited"},
+    "delete_chunk": {"document_id": "doc-1", "chunk_index": 0},
     "upload_document": {"filename": "notes.md", "content": "# hello world"},
+    "list_workspaces": {},
+    "create_workspace": {"name": "Research"},
+    "remember": {"text": "The Q3 pricing decision was deferred."},
+    "append_conversation_turns": {
+        "conversation_id": "conv-1",
+        "turns": [{"turn_id": "t1", "role": "user", "text": "hi", "ts": "2026-12-24T00:00:00Z"}],
+    },
 }
 
 ALL_TOOLS = list(_PERMISSION)
@@ -271,6 +296,20 @@ class TestToolOutputType:
         db.delete_document = AsyncMock(
             return_value={"document_id": "doc-1", "chunk_count": 3, "size_bytes": 2048}
         )
+        from src.models.document import DocumentChunk
+
+        sample_chunk = DocumentChunk(
+            id="1",
+            document_id="doc-1",
+            content="chunk text",
+            chunk_index=0,
+            token_count=2,
+            metadata={"content_hash": "abc"},
+        )
+        db.append_document_chunk = AsyncMock(return_value=sample_chunk)
+        db.update_document_chunk = AsyncMock(return_value=sample_chunk)
+        db.get_document_chunk_by_index = AsyncMock(return_value=sample_chunk)
+        db.delete_document_chunk = AsyncMock(return_value=sample_chunk)
 
         from src.models.search import SearchResponse
 
@@ -285,6 +324,8 @@ class TestToolOutputType:
             )
         )
         search.delete_document_vectors = AsyncMock(return_value=3)
+        search.upsert_chunk_vector = AsyncMock(return_value=None)
+        search.delete_chunk_vector = AsyncMock(return_value=None)
         mq = AsyncMock()
         mq.publish = AsyncMock(return_value=None)
         storage = MagicMock()
@@ -312,6 +353,11 @@ class TestToolOutputType:
                 "src.services.deletion.get_storage_service",
                 new=MagicMock(return_value=storage),
             ),
+            # chunk CRUD (#133) reaches Weaviate through chunk_writes.
+            patch(
+                "src.services.chunk_writes.get_search_service",
+                new=AsyncMock(return_value=search),
+            ),
             # upload_document reaches storage/MQ through the shared
             # document_intake service (same one REST uses, #87 Task 3).
             patch(
@@ -321,6 +367,16 @@ class TestToolOutputType:
             patch(
                 "src.services.document_intake.get_mq_service",
                 new=AsyncMock(return_value=mq),
+            ),
+            # remember (#308) publishes through the shared conversation
+            # intake service (same one POST /v1/conversations uses).
+            patch(
+                "src.services.conversation_intake.get_mq_service",
+                new=AsyncMock(return_value=mq),
+            ),
+            patch(
+                "src.services.conversation_intake.get_database",
+                new=AsyncMock(return_value=db),
             ),
         ):
             content = await _call_tool(name, args)
@@ -1173,6 +1229,38 @@ class TestUploadDocumentTool:
         assert "REST" in content[0].text
         db.create_or_reset_pending_document.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "filename,content_type",
+        [
+            ("talk.mp3", "audio/mpeg"),
+            ("talk.wav", "audio/wav"),
+            ("talk.m4a", "audio/mp4"),
+            ("talk.m4a", "audio/x-m4a"),
+        ],
+    )
+    async def test_audio_content_types_rejected_at_mcp_as_rest_only(self, filename, content_type):
+        """#128: audio is registered REST-only — MCP must reject before
+        intake, same shape as PDF/PNG binary rejection."""
+        db = AsyncMock()
+        db.validate_api_key = AsyncMock(return_value=self._key())
+        db.get_user_workspace_ids = AsyncMock(return_value=["ws-1"])
+        db.create_or_reset_pending_document = AsyncMock()
+
+        with patch.object(mcp_server, "get_database", AsyncMock(return_value=db)):
+            content = await _call_tool(
+                "upload_document",
+                {
+                    "api_key": "x",
+                    "filename": filename,
+                    "content": "not really audio",
+                    "content_type": content_type,
+                },
+            )
+
+        assert content[0].text.startswith("Error:")
+        assert "REST" in content[0].text
+        db.create_or_reset_pending_document.assert_not_called()
+
     async def test_unsupported_text_content_type_rejected_at_mcp_boundary(self):
         """A text/* subtype that is NOT in the shared allow-list (e.g.
         text/rtf) is rejected at the MCP gate with the supported-types
@@ -1301,3 +1389,74 @@ class TestUploadDocumentTool:
         assert content[0].text.startswith("Error:")
         assert "don't have access" in content[0].text
         db.create_or_reset_pending_document.assert_not_called()
+
+
+# =========================================================================== #
+# search_documents accepting `filters` (inherent#392) -- friendly TagFilterError
+# =========================================================================== #
+class TestSearchDocumentsFilters:
+    """search_documents/search_memory now accept the same `filters` shape
+    REST's SearchRequest has had since #390 (previously silently dropped by
+    `build_search_request` -- `filters` was not in `_SEARCH_REQUEST_FIELDS`).
+    A `TagFilterError` from the search path must come back as a plain
+    "Error: ..." TextContent, never an unhandled exception."""
+
+    def _key(self) -> APIKeyInfo:
+        return APIKeyInfo(
+            key_id="key-1",
+            user_id="user-1",
+            workspace_id=None,
+            permissions=["read", "search"],
+            rate_limit=100,
+        )
+
+    async def test_filters_argument_is_forwarded_to_the_search_request(self):
+        from src.models.search import SearchResponse
+
+        db = AsyncMock()
+        db.validate_api_key = AsyncMock(return_value=self._key())
+        db.get_user_workspace_ids = AsyncMock(return_value=["ws-1"])
+        search = AsyncMock()
+        search.search = AsyncMock(
+            return_value=SearchResponse(
+                results=[],
+                query="q",
+                total_results=0,
+                processing_time_ms=1.0,
+                search_mode="semantic",
+            )
+        )
+        with (
+            patch.object(mcp_server, "get_database", AsyncMock(return_value=db)),
+            patch.object(mcp_server, "get_search_service", AsyncMock(return_value=search)),
+        ):
+            await _call_tool(
+                "search_documents",
+                {"api_key": "x", "query": "pricing", "filters": {"section_type": "pricing"}},
+            )
+        called_request = search.search.await_args.args[2]
+        assert called_request.filters == {"section_type": "pricing"}
+
+    async def test_tag_filter_error_is_a_friendly_message_not_a_traceback(self):
+        from src.services.search import TagFilterError
+
+        db = AsyncMock()
+        db.validate_api_key = AsyncMock(return_value=self._key())
+        db.get_user_workspace_ids = AsyncMock(return_value=["ws-1"])
+        search = AsyncMock()
+        search.search = AsyncMock(
+            side_effect=TagFilterError(
+                "search filters require the workspace to be bound to a vertical pack; "
+                "this workspace has none"
+            )
+        )
+        with (
+            patch.object(mcp_server, "get_database", AsyncMock(return_value=db)),
+            patch.object(mcp_server, "get_search_service", AsyncMock(return_value=search)),
+        ):
+            content = await _call_tool(
+                "search_documents",
+                {"api_key": "x", "query": "pricing", "filters": {"section_type": "pricing"}},
+            )
+        assert content[0].text.startswith("Error: ")
+        assert "bound to a vertical pack" in content[0].text

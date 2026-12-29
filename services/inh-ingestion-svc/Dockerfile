@@ -1,5 +1,9 @@
 FROM python:3.11-slim
 
+# Set to 1 to add the optional 'asr' extra (faster-whisper, #128);
+# docker-compose.asr.yml does this.
+ARG WITH_ASR=""
+
 # Install UV
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
@@ -35,6 +39,8 @@ WORKDIR /app/services/inh-ingestion-svc
 # source), not from a stale installed wheel in site-packages. PYTHONPATH
 # entries come before site-packages in sys.path.
 ENV PYTHONPATH=/app/services/inh-ingestion-svc
+# faster-whisper model cache (a Compose volume when ASR is enabled).
+ENV HF_HOME=/var/cache/huggingface
 
 # Install the EXACT dependency set `uv.lock` pins -- the same one CI's test
 # venv gets from `uv sync --frozen` (#225). Includes the optional 'ocr' extra
@@ -54,13 +60,15 @@ ENV PYTHONPATH=/app/services/inh-ingestion-svc
 #      resolves against this WORKDIR, exactly as it did before.
 #   2. `--no-deps` installs THIS package only. Without it, uv would re-resolve
 #      the pyproject `dependencies` table and undo step 1.
-RUN uv export --frozen --no-dev --no-hashes --no-emit-project --extra ocr -o /tmp/requirements.txt \
+RUN uv export --frozen --no-dev --no-hashes --no-emit-project --extra ocr ${WITH_ASR:+--extra asr} -o /tmp/requirements.txt \
     && uv pip install --system -r /tmp/requirements.txt \
-    && uv pip install --system --no-deps ".[ocr]" \
+    && uv pip install --system --no-deps ".[ocr${WITH_ASR:+,asr}]" \
     && rm /tmp/requirements.txt
 
 # Create non-root user
-RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
+RUN useradd -m -u 1000 appuser \
+    && mkdir -p /var/cache/huggingface \
+    && chown -R appuser:appuser /app /var/cache/huggingface
 USER appuser
 
 # Expose port (if needed for health checks)
