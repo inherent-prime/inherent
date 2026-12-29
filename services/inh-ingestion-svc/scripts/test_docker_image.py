@@ -1,4 +1,7 @@
-"""Run offline with docker run --rm --network none -i IMAGE python - [--asr] < scripts/test_docker_image.py."""
+"""Check a built ingestion image from the inside, without network access.
+
+docker run --rm --network none -i IMAGE python - [--asr] < scripts/test_docker_image.py
+"""
 
 import argparse
 import os
@@ -29,7 +32,8 @@ def main() -> None:
     assert shutil.which("uv") is None, "Build tooling leaked into the runtime image"
     assert __version__ == _service_version() == version("inh-ingestion-svc")
     assert any(_migrations_dir().glob("*.sql")), "No SQL migrations in the image"
-    # The venv also holds a copy of src, without migrations. Any working directory must use /app.
+    # The venv has its own copy of src, without the migrations. Run from another
+    # directory to prove that Python still imports the one in /app.
     subprocess.run(
         [
             sys.executable,
@@ -42,7 +46,7 @@ def main() -> None:
     with tempfile.TemporaryFile(dir=os.environ["HF_HOME"]) as cache_file:
         cache_file.write(b"cache probe")
 
-    # Exercise the Python wrapper, native binary and English language data together.
+    # Real OCR needs pytesseract, the tesseract binary and its English data.
     image = Image.new("RGB", (500, 100), "white")
     ImageDraw.Draw(image).text(
         (10, 10), "HELLO WORLD", font=ImageFont.load_default(size=50), fill="black"
@@ -50,7 +54,7 @@ def main() -> None:
     assert pytesseract.image_to_string(image).strip() == "HELLO WORLD"
 
     if args.asr:
-        # Import native dependencies without downloading model weights.
+        # Importing loads the native libraries. No model is downloaded.
         from faster_whisper import WhisperModel
 
         assert callable(WhisperModel)

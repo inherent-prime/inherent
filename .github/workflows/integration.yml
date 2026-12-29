@@ -1,51 +1,28 @@
 name: Integration & Eval-Gate Ratchet
 
-# This workflow runs four jobs. Jobs 1 and 4 are tests in the usual sense;
-# the other two mutate repo state as a side effect (#156):
-#   1. compose-integration   - Compose-backed ingestion-to-search integration
-#                               test (#15): boots the full local stack incl.
-#                               the embedding service, runs the retrieval-eval
-#                               hard gate, and uploads latency/throughput and
-#                               ingestion benchmark reports.
-#   2. eval-baseline-ratchet - MUTATES THE REPO: opens/updates a PR against
-#                               main that ratchets the retrieval-eval baseline
-#                               forward, and enables auto-merge on it (#146).
-#   3. eval-regression-alert - MUTATES THE ISSUE TRACKER: files or updates a
-#                               GitHub issue when the retrieval-eval gate
-#                               regresses.
-#   4. asr-integration       - Real faster-whisper transcription plus the
-#                               Compose audio E2E on the ASR overlay (#433).
-# Job 1 is slow (it builds and boots the full local stack), so this workflow
-# does NOT run on every PR and does NOT gate merge. It runs on pushes to
-# main, nightly, and on demand.
+# Four jobs. The first and last are tests. The middle two change the repo or its
+# issues, so they run only on main:
+#   1. compose-integration   - boots the full stack, runs the ingest-to-search
+#                              tests, the retrieval-eval gate and benchmarks.
+#   2. eval-baseline-ratchet - raises the committed retrieval baseline through an
+#                              auto-merged PR.
+#   3. eval-regression-alert - files or updates an issue when the retrieval-eval
+#                              gate fails.
+#   4. asr-integration       - runs real faster-whisper and the audio E2E on the
+#                              ASR stack.
 #
-# Jobs 2 and 3 are BOTH guarded to `github.ref == 'refs/heads/main'`. They
-# record judgements about main's eval scores, so neither is meaningful on a
-# feature branch -- and because job 1 is the only pre-merge signal that a
-# compose-level change actually works, dispatching this workflow on a branch
-# has to be safe to do. It is: a feature-branch workflow_dispatch runs job 1
-# and skips both governance jobs. Pinned by
-# tests/test_integration_workflow_guards.py.
+# Booting the stack is slow, so this runs on pushes to main, nightly and on
+# demand, not on pull requests. Dispatching it on a feature branch is safe: only
+# the two test jobs run. Pinned by tests/test_integration_workflow_guards.py.
 on:
   push:
     branches:
       - main
-    # The ratchet job below (see "Ratchet baseline + append history + open
-    # PR") only ever touches these files, then auto-merges its own PR --
-    # a push to main. Without this exclusion, that merge re-triggers this
-    # workflow, which appends a new history line (new timestamp, so the
-    # commit is never a no-op) and opens+auto-merges another PR, forever:
-    # an unbounded main<->ratchet loop, each cycle up to the 40-minute
-    # Compose job below (#146 cross-review finding).
+    # The ratchet job commits these files and auto-merges its own PR. Without this
+    # list, that merge would start this workflow again, which would open another PR,
+    # and so on forever. README.md held the baseline table before the docs snippet did.
     #
-    # README.md is on this list because the ratchet job used to regenerate a
-    # baseline table in it (#158); a README-only edit still has no bearing on
-    # an e2e run. The docs snippet is here because (#153): it is a pure function of the baseline, so a ratchet
-    # that moves a metric rewrites it in the same commit. Excluding either
-    # costs nothing else: a README-only or snippet-only edit has no bearing
-    # on a Compose e2e run, and an edit bundled with a service change still
-    # triggers the workflow (paths-ignore skips a run only when EVERY
-    # changed file matches).
+    # A push that also changes other files still runs the workflow.
     paths-ignore:
       - "services/inh-public-api-svc/tests/evals/corpus/retrieval_baseline.json"
       - "services/inh-public-api-svc/tests/evals/corpus/retrieval_history.jsonl"
@@ -75,17 +52,9 @@ jobs:
     name: Compose ingestion-to-search
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    # RFC 9728 discovery-handshake fixture (#295, PR #317 review finding 2):
-    # tests/integration/test_compose_mcp_oauth.py needs the container
-    # actually booted with OAuth enabled, and needs to know the SAME values
-    # the container was given so it can assert the served metadata document
-    # against them. Job-level (not step-level) so both "Start the Compose
-    # stack" below (which feeds these to the container via docker-compose.yml's
-    # `${OAUTH_ENABLED:-false}`-style opt-in) and the pytest step further down
-    # (which reads them back from its own process env) see identical values.
-    # The code default, and docker-compose.yml's own default, both stay
-    # OAuth-OFF -- this is a CI-only opt-in, not a change to what a self-hosted
-    # `make dev` / `make quickstart` boots with.
+    # test_compose_mcp_oauth.py checks the OAuth metadata the API serves, so the
+    # container and the test need the same values. Setting them on the job gives them
+    # to both. OAuth stays off by default everywhere outside this job.
     env:
       OAUTH_ENABLED: "true"
       OAUTH_AUTHORIZATION_SERVER: "https://oauth.inherent-test.example"
@@ -113,15 +82,9 @@ jobs:
         run: cp .env.example .env
 
       - name: Start the Compose stack
-        # The compose suite (throughput benchmark especially) issues far more
-        # than the default 100 req/min per key, so run the stack unthrottled;
-        # rate-limit enforcement has its own live test in ci.yml (#264). Compose reads
-        # RATE_LIMIT_ENABLED from the shell env for its ${VAR:-true} default.
-        # OAUTH_ENABLED / OAUTH_AUTHORIZATION_SERVER / OAUTH_RESOURCE_IDENTIFIER
-        # come from this job's own `env:` above (not repeated here) and reach
-        # the container the same way, via docker-compose.yml's `${VAR:-false}`
-        # opt-in -- so test_compose_mcp_oauth.py's discovery-handshake test has
-        # a live OAuth-enabled `/mcp` to hit.
+        # The suite sends far more than the default 100 requests per minute per key, so
+        # rate limiting is off here. ci.yml tests it live. The OAuth values come from the
+        # job's `env:` above.
         env:
           RATE_LIMIT_ENABLED: "false"
         # The pilot override mounts one generic vertical pack and binds ONE
@@ -157,7 +120,7 @@ jobs:
         continue-on-error: true
         working-directory: services/inh-public-api-svc
         env:
-          # Retrieval eval (#37) writes per-mode metrics here so we can publish
+          # Retrieval eval writes per-mode metrics here so we can publish
           # them as an artifact and diff against the committed baseline.
           EVAL_REPORT: ${{ github.workspace }}/eval-report.json
           # CPU TEI embedding on a GitHub runner is slow, and by the last test
@@ -165,27 +128,21 @@ jobs:
           # take well over the 180s default to reach 'processed'. Give the
           # status/search polls a generous budget (job timeout-minutes caps it).
           INTEGRATION_TIMEOUT: "600"
-        # 'eval_gate', NOT 'retrieval_eval' (#240). The wider marker also covers
-        # test_evals_flywheel.py, so any failure there was re-reported by the
-        # "Enforce" step below as "a per-mode metric regressed beyond tolerance"
-        # and filed as a ranking-regression issue -- a false cause that cost a
-        # full re-investigation. Only the ranking-regression module carries
-        # 'eval_gate', so this step's outcome now means what it says.
+        # Use 'eval_gate', not the wider 'retrieval_eval'. The wider marker includes
+        # test_evals_flywheel.py, whose failures would be reported as a ranking
+        # regression and file a misleading issue.
         run: uv run pytest -m 'eval_gate and compose'
 
       - name: Run remaining public-api compose tests (integration + benchmarks)
         working-directory: services/inh-public-api-svc
         env:
           INTEGRATION_TIMEOUT: "600"
-        # 'not eval_gate' rather than 'not retrieval_eval', so the sibling evals
-        # tests (flywheel) still run here instead of falling out of CI entirely
-        # when they stopped being the gate's business.
+        # 'not eval_gate' keeps the other eval tests running here. Excluding
+        # 'retrieval_eval' would drop them from CI.
         run: uv run pytest -m 'compose and not eval_gate'
 
-      # Search latency/throughput benchmark summary (REQ-EVL-3, #36): p50/p95/
-      # p99/QPS + git sha, written by test_search_latency_throughput.py's live
-      # tests (tests/benchmark/run_search_benchmark.py::write_benchmark_report)
-      # relative to the step's working-directory above.
+      # Written by test_search_latency_throughput.py: latency percentiles, queries per
+      # second and the git sha.
       - name: Upload search benchmark report
         if: always()
         uses: actions/upload-artifact@v4
@@ -222,22 +179,15 @@ jobs:
           # Slow CPU-embedding runner + queued backlog (see above): give the
           # batch time-to-searchable benchmark a generous budget.
           BENCHMARK_TIMEOUT: "600"
-          # tests/temporal/test_reindex_collision_compose.py's _wait_processed
-          # reads INTEGRATION_TIMEOUT (default 180s). This step runs LAST,
-          # after every public-api upload above has already queued behind
-          # the same CPU embedder BENCHMARK_TIMEOUT is raised for -- so its
-          # documents can plausibly take longer than the 180s default to
-          # reach 'processed' too. Match BENCHMARK_TIMEOUT so the compose
-          # collision test fails on the behavior it pins, not on a timeout
-          # budget sized for a quiet stack (#110 follow-up review item 6).
+          # test_reindex_collision_compose.py waits up to this long for a document. Its
+          # uploads queue behind all the earlier ones on the same slow embedder, so the
+          # 180s default could time out without a real failure.
           INTEGRATION_TIMEOUT: "600"
         run: |
           uv sync --frozen --extra dev --group dev
           uv run pytest -m compose
 
-      # Ingestion throughput benchmark summary (REQ-EVL-3, #36): docs/sec +
-      # git sha, written by test_ingestion_throughput.py via
-      # tests/benchmark/benchmark_report.py::write_benchmark_report.
+      # Written by test_ingestion_throughput.py: documents per second and the git sha.
       - name: Upload ingestion benchmark report
         if: always()
         uses: actions/upload-artifact@v4
@@ -284,7 +234,7 @@ jobs:
         if: always()
         run: docker compose down -v
 
-  # Real speech-to-text (#433). Every other lane runs without the `asr` extra,
+  # Real speech-to-text. Every other lane runs without the `asr` extra,
   # so the ASR unit tests use a fake faster-whisper and the Compose audio E2E
   # skips on the placeholder transcript -- a broken decode or model path
   # would stay green. This job installs the extra, runs real Whisper, and
@@ -331,7 +281,7 @@ jobs:
           set -o pipefail
           uv run pytest tests/test_audio_asr.py -k TestRealWhisperTranscription --no-cov -rs | tee pytest.log
           if grep -q '^SKIPPED' pytest.log; then
-            echo "::error::Real Whisper test skipped. The asr extra must be installed (#433)."
+            echo "::error::Real Whisper test skipped. The asr extra must be installed."
             exit 1
           fi
 
@@ -342,7 +292,7 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.asr.yml up -d --build --wait
 
       - name: Check the ASR ingestion image
-        # Requiring the final message also catches an empty script.
+        # An empty script exits 0, so also require its final message.
         run: |
           set -o pipefail
           docker compose -f docker-compose.yml -f docker-compose.asr.yml exec -T inh-ingestion-svc \
@@ -380,7 +330,7 @@ jobs:
           set -o pipefail
           uv run pytest tests/integration/test_compose_audio.py -m compose --no-cov -rs | tee pytest.log
           if grep -q '^SKIPPED' pytest.log; then
-            echo "::error::Compose audio E2E skipped. The ASR stack must transcribe (#433)."
+            echo "::error::Compose audio E2E skipped. The ASR stack must transcribe."
             exit 1
           fi
 
@@ -394,33 +344,16 @@ jobs:
         if: always()
         run: docker compose -f docker-compose.yml -f docker-compose.asr.yml down -v
 
-  # Retrieval-eval hard gate lives inside the pytest assertion itself
-  # (tests/evals/test_compose_retrieval_regression.py), so a regression already
-  # fails `compose-integration` above. This job only runs after a GREEN gate on
-  # `main` and ratchets the committed baseline up to the just-measured numbers
-  # (never down -- see tests/evals/eval_gate.py) plus appends a trend-history
-  # line, so "beats baseline" has both an enforced floor and a visible score
-  # over time (#37 -> hard gate + history).
+  # Runs only after the retrieval-eval gate passes on main. It raises the committed
+  # baseline to the new scores, never lowers it (see tests/evals/eval_gate.py), and
+  # appends a line to the score history.
   #
-  # This job opens a PR rather than pushing straight to main. A direct-push
-  # design was tried first and always failed: branch protection on `main`
-  # rejects `github-actions[bot]` pushes ("Required tests before merge"), so
-  # every ratchet attempt hit "remote rejected" and the baseline silently
-  # stayed at its seeded zeros for as long as the direct-push version was
-  # live -- the exact "gate never actually rises" failure this job exists to
-  # prevent. A PR runs through the same required check (ci.yml, which also
-  # triggers on pull_request) and can be auto-merged once it's green.
-  #
-  # Getting a PR from this job to actually trigger ci.yml needs more than
-  # dropping `[skip ci]`: the default `GITHUB_TOKEN` is explicitly excluded
-  # from firing other workflow runs on the push/PR it creates (loop
-  # prevention), so a PR pushed and opened with `github.token` alone sits
-  # forever with no check to satisfy. `RATCHET_PR_TOKEN` (a PAT or GitHub App
-  # installation token with `contents:write`+`pull-requests:write`, added as a
-  # repo secret) lets ci.yml fire normally; without that secret configured
-  # this still degrades gracefully to a normal maintainer-merged PR -- the
-  # ratchet computation and PR still happen, they just need a manual re-run
-  # or merge to close the loop.
+  # It opens a PR because branch protection rejects direct pushes to main from
+  # `github-actions[bot]`. GitHub does not start workflows for a PR created with the
+  # default token, so the required check would never run. RATCHET_PR_TOKEN (a PAT or
+  # GitHub App token with contents:write and pull-requests:write) avoids that.
+  # Without it, the PR still opens but a maintainer has to trigger the checks and
+  # merge it.
   eval-baseline-ratchet:
     name: Ratchet retrieval-eval baseline
     needs: compose-integration
@@ -442,8 +375,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
-          # Falls back to the default token if the repo secret isn't set --
-          # see the "getting a PR to trigger ci.yml" note above.
+          # With the default token, the PR's checks do not start (see the job comment).
           token: ${{ secrets.RATCHET_PR_TOKEN || github.token }}
 
       - name: Download retrieval eval report
@@ -456,17 +388,10 @@ jobs:
         with:
           enable-cache: true
 
-      # Ratchet + append-history on a dedicated branch, then push and open (or
-      # update) a PR against main instead of pushing to main directly. The
-      # branch is reused across runs rather than one-per-run, so an unmerged
-      # ratchet PR just gets updated in place instead of piling up duplicate
-      # PRs. If that PR is still open, its baseline/history are pulled
-      # forward before recomputing (instead of resetting to main's stale
-      # copy), so a not-yet-merged rise is never lost -- ratchet is
-      # max()-based and history is append-only across whichever of
-      # main/open-branch is currently ahead. No `[skip ci]` on the commit:
-      # the PR must trigger ci.yml so the required status check has
-      # something to pass before merge (see RATCHET_PR_TOKEN note above).
+      # Every run reuses one branch, so an unmerged ratchet PR is updated instead of
+      # duplicated. If that PR is still open, start from its baseline and history, not
+      # main's older copy, so scores waiting to merge are kept. The commit must not say
+      # `[skip ci]`, because the PR needs its required check to run.
       - name: Ratchet baseline + append history + open PR
         env:
           GH_TOKEN: ${{ secrets.RATCHET_PR_TOKEN || github.token }}
@@ -483,11 +408,8 @@ jobs:
 
           git fetch origin main
 
-          # An *open* PR only -- `gh pr view`/`gh pr list` without --state
-          # open also match a PR that already merged (the branch survives a
-          # squash-merge unless auto-delete is on), which would silently skip
-          # `gh pr create` on every run after the first merge and strand
-          # future ratchets with no open PR to land through.
+          # Look for open PRs only. The branch can outlive a merged PR, and matching that
+          # one would skip `gh pr create` and leave later ratchets with no PR.
           pr_number=$(gh pr list --head "$branch" --base main --state open \
             --json number -q '.[0].number // empty')
 
@@ -495,19 +417,9 @@ jobs:
           if git fetch origin "$branch"; then
             branch_exists_remote=true
           elif [ -n "$pr_number" ]; then
-            # An open PR means the branch DOES exist remotely -- a failed
-            # fetch here is transient (network blip), not "branch doesn't
-            # exist yet". Silently falling through (as a bare `2>/dev/null
-            # || true` would) leaves branch_exists_remote=false, so the
-            # pull-forward block below gets skipped -- the job would then
-            # rebuild from main's older copy, ratchet against it, and
-            # `git push --force-with-lease` with NO local remote-tracking
-            # ref for $branch at all. Verified empirically:
-            # --force-with-lease with no local ref for the target simply
-            # force-pushes (no error), so this would silently clobber the
-            # open PR's higher not-yet-merged baseline/history with a lower
-            # one and no signal that anything went wrong. Hard-fail instead
-            # and let the next scheduled/triggered run retry cleanly.
+            # The PR is open, so the branch exists and this fetch failure is temporary.
+            # Continuing would rebuild from main without the scores waiting in the PR.
+            # Stop here and let the next run retry.
             echo "::error::git fetch of $branch failed while PR #$pr_number is open -- refusing to rebuild from main only, which could silently overwrite a higher not-yet-merged baseline. Retrying on the next run."
             exit 1
           fi
@@ -515,19 +427,9 @@ jobs:
           git checkout -B "$branch" origin/main
 
           if [ -n "$pr_number" ] && [ "$branch_exists_remote" = true ]; then
-            # Pull forward the still-open PR's own baseline/history instead
-            # of resetting to main's (necessarily older) copy, so its
-            # not-yet-merged progress isn't discarded by this run. Checked
-            # with `git cat-file -e` FIRST rather than piping `git show`
-            # straight into `> "$file"`: a shell redirect truncates its
-            # target before the command on its right even runs, so a bare
-            # `git show ... > "$file" || true` empties the file on ANY
-            # failure (a renamed path, a corrupt ref, an edited branch) --
-            # load_metrics() then treats that empty file as `{}`, and
-            # ratchet_baseline(current, {}) silently resets the baseline to
-            # just this run's numbers instead of the true accumulated floor.
-            # Only overwrite the checked-out (main) copy when the blob is
-            # confirmed to exist, so a lookup failure leaves it untouched.
+            # Continue from the open PR's files. Check that each one exists first:
+            # `git show ... > file` empties the file when the lookup fails, and an
+            # empty baseline would reset every score to this run's numbers.
             if git cat-file -e "origin/$branch:$baseline" 2>/dev/null; then
               git show "origin/$branch:$baseline" > "$baseline"
             fi
@@ -540,45 +442,25 @@ jobs:
             --report "$report" \
             --baseline "$baseline" \
             --out "$baseline"
-          # Record the gated golden-query count alongside the metrics (#265).
-          # A history line is a pooled MEAN over the corpus, so two lines are
-          # only comparable when they were measured over the same query set --
-          # the 2026-08-19 growth from 13 to 50 gated queries moved every
-          # metric for reasons that have nothing to do with retrieval quality.
-          # Without `n` on the line, that discontinuity is invisible and the
-          # log reads as a single trend spanning two different corpora. Read
-          # from qrels.jsonl via the same helper the gate derives its
-          # tolerance from, so the number can never disagree with the one the
-          # gate actually used. Lines with no `n` predate this field; they are
-          # NOT assumed to be any particular size.
+          # Record how many queries were scored. Each history line is an average
+          # over the query set, so lines are only comparable when `n` matches. For
+          # example, growing the set from 13 to 50 queries moved every metric
+          # without any change in retrieval quality. The count comes from the same
+          # helper the gate uses. Older lines have no `n`; their size is unknown.
           #
-          # Run as `python -c` from inside $api for the same reason the
-          # renderer below uses `python -m`: only that puts the `tests`
-          # package on sys.path under `--no-project`.
+          # Run from $api so that Python can import the `tests` package.
           n=$( cd "$api" && uv run --no-project python -c 'from pathlib import Path; from tests.evals.eval_gate import load_qrels_query_count; print(load_qrels_query_count(Path("tests/evals/corpus/qrels.jsonl")))' )
           jq -c --arg sha "$GITHUB_SHA" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --argjson n "$n" \
             '{sha: $sha, date: $date, n: $n, metrics: .}' "$report" >> "$history"
 
-          # Republish the baseline table in the docs snippet (#153; README no
-          # longer carries it) from the just-ratcheted baseline, so the advertised
-          # numbers (GitHub README and the MkDocs site) can never drift from
-          # the enforced floor. Rendering is a pure function of $baseline, so
-          # this is a no-op whenever the ratchet didn't move a metric --
-          # README.md and the snippet then stay out of the commit below via
-          # `git diff --cached --quiet`, and table-only churn never reaches
-          # main. Not `|| true`: a failure here (missing markers, unreadable
-          # README, unwritable snippet) means the published numbers would
-          # silently freeze while CI stayed green, which is the same class of
-          # inert-gate bug this job exists to prevent.
+          # Rebuild the docs table from the new baseline so the published numbers
+          # match the enforced ones. If no score moved, the output is identical and
+          # nothing is committed. Let a failure here stop the job. Otherwise the
+          # docs would go stale while CI stayed green.
           #
-          # Run as `python -m` from inside $api, not as a bare script path from
-          # the repo root: the renderer imports load_metrics from eval_gate (to
-          # avoid a second copy of the doc-key-dropping parse), and only `-m`
-          # with $api as cwd puts the `tests` package on sys.path under
-          # `--no-project`. A bare `python $api/tests/evals/render_baseline_table.py`
-          # sets sys.path[0] to the script's own directory and dies on
-          # ModuleNotFoundError: No module named 'tests'.
+          # Run with `python -m` from $api. Running the file by path fails with
+          # "No module named 'tests'".
           ( cd "$api" && uv run --no-project python -m tests.evals.render_baseline_table \
               --baseline tests/evals/corpus/retrieval_baseline.json \
               --docs-snippet "$GITHUB_WORKSPACE/docs/_generated/retrieval-baseline.md" )
@@ -589,10 +471,8 @@ jobs:
           fi
           git commit -m "chore(evals): ratchet retrieval baseline"
 
-          # --force-with-lease compares against the remote-tracking ref we
-          # just fetched above -- without that fetch there's no ref to lease
-          # against and the push is rejected as "stale info" on any run after
-          # the first (the branch already exists remotely by then).
+          # --force-with-lease compares against the branch fetched above. Without
+          # that fetch, Git rejects the push as "stale info".
           git push --force-with-lease origin "$branch"
 
           if [ -z "$pr_number" ]; then
@@ -611,34 +491,20 @@ jobs:
             echo "::warning::ratchet PR was not found after create -- check for a race or gh API failure"
           fi
 
-  # Post-merge regression only (per policy: this does not gate PRs, since the
-  # full stack is too slow/expensive to run on every PR). When the gate above
-  # fails on `main` or nightly, file (or update) a tracking issue instead of
-  # letting a regression sit silently until someone notices the red run.
+  # The full stack is too slow to gate PRs, so a retrieval regression can reach
+  # main. File or update an issue so that it is not missed.
   eval-regression-alert:
     name: File/update retrieval-eval regression issue
     needs: compose-integration
-    # Two independent conditions, both required:
-    #
-    # 1. `main` only -- same guard the ratchet job above carries, for the same
-    #    reason: this job records a judgement about MAIN's eval scores. The
-    #    workflow is workflow_dispatch-able on any ref (that is how a feature
-    #    branch gets a real compose run before merge), and without this guard
-    #    such a dispatch would file or update a "retrieval-eval regression"
-    #    issue describing that BRANCH's scores as if they were main's --
-    #    reopening or re-alarming an issue on the strength of unmerged work.
-    #    A feature-branch dispatch now runs compose-integration and nothing
-    #    else.
-    # 2. Fire only when the retrieval-eval gate specifically regressed -- not on
-    #    any other compose failure (ingestion benchmark, latency SLO, flaky
-    #    boot), which would file a mislabeled "retrieval-eval regression" issue
-    #    and bury real ones. Keyed off the dedicated job output, not the coarse
-    #    job result.
+    # Both conditions are needed:
+    # - main only: the issue describes main's scores. A manual run on a feature
+    #   branch must not report unmerged work as a regression.
+    # - the retrieval-eval gate itself failed: using the job's overall result would
+    #   also file issues for slow benchmarks or a stack that did not boot.
     if: always() && github.ref == 'refs/heads/main' && needs.compose-integration.outputs.retrieval_failed == 'true'
     runs-on: ubuntu-latest
-    # actions/checkout needs contents:read; a job-level `permissions` block
-    # REPLACES the workflow default, so issues:write alone would drop read and
-    # break checkout on a private repo.
+    # A job's `permissions` replaces the workflow default, so checkout's
+    # contents:read has to be repeated here.
     permissions:
       contents: read
       issues: write

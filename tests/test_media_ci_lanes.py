@@ -1,10 +1,8 @@
-"""Pins the CI lanes that run real OCR and real speech-to-text (#433).
+"""Pins the CI lanes that run real OCR and real speech-to-text.
 
-Before #433 the ingestion job installed only the `dev` extra, so every
-real-tesseract test skipped, and no lane used docker-compose.asr.yml, so the
-audio E2E skipped too. A skip is a green check: an OCR or ASR regression
-(e.g. ignored EXIF orientation) passed CI. These tests read the workflows as
-text (no YAML dependency), like the other root pins.
+Without the right extras and stack, those tests skip. CI shows a skip as a pass,
+so broken OCR or transcription could merge unnoticed. These tests read the
+workflows as text because the root suite has no YAML dependency.
 """
 
 from __future__ import annotations
