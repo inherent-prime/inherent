@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && uv pip install -r /tmp/requirements.txt
 
 # Keep source edits out of the dependency layer and preserve locked versions.
-COPY services/inh-ingestion-svc/Readme.md ./
+COPY services/inh-ingestion-svc/README.md ./
 COPY services/inh-ingestion-svc/src ./src
 RUN --mount=type=cache,target=/root/.cache/uv uv pip install --no-deps .
 

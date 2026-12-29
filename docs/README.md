@@ -32,7 +32,7 @@ For most coding or documentation tasks, read in this order:
 4. [examples/README.md](examples/README.md) if the task involves API behavior,
    curl examples, request shape, or response shape.
 5. Service READMEs when the task is service-specific:
-   [../services/inh-ingestion-svc/Readme.md](../services/inh-ingestion-svc/Readme.md)
+   [../services/inh-ingestion-svc/README.md](../services/inh-ingestion-svc/README.md)
    or
    [../services/inh-public-api-svc/Readme.md](../services/inh-public-api-svc/Readme.md).
 
