@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1
+
 FROM python:3.11-slim AS base
 WORKDIR /app/services/inh-ingestion-svc
 ENV VIRTUAL_ENV=/opt/venv

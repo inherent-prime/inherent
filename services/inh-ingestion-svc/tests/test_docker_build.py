@@ -29,6 +29,8 @@ def test_source_changes_reuse_locked_dependencies() -> None:
 
 def test_runtime_source_modes_do_not_depend_on_the_checkout() -> None:
     """The service user must read, but never change, source and migrations."""
+    # Without this first line, older Docker releases reject or ignore symbolic modes.
+    assert DOCKERFILE.startswith("# syntax=docker/dockerfile:1\n")
     runtime = DOCKERFILE.rpartition("\nFROM ")[2]
     for path in ("src", "scripts/migrations"):
         assert f"COPY --chmod=u=rwX,go=rX services/inh-ingestion-svc/{path} ./{path}" in runtime
