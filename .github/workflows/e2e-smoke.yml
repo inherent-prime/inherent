@@ -183,6 +183,19 @@ jobs:
           docker build -f services/inh-public-api-svc/Dockerfile -t localhost/inherent/public-api-svc:"$CLI_VERSION" .
           docker compose down -v
 
+      # Runs real OCR and checks permissions, migrations and import paths
+      # inside the image. The ASR variant runs the same script in integration.yml.
+      - name: Check the ingestion image
+        # Requiring the final message also catches an empty script.
+        run: |
+          set -o pipefail
+          docker run --rm --network none -i localhost/inherent/ingestion-svc:"$CLI_VERSION" \
+            python - < services/inh-ingestion-svc/scripts/test_docker_image.py \
+            | grep '^Image smoke checks passed' || {
+              echo "::error::The ingestion image failed its checks, or they did not run."
+              exit 1
+            }
+
       - name: Install the CLI wheel in a clean venv
         run: |
           uv build --directory services/inh-contracts

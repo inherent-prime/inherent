@@ -341,6 +341,17 @@ jobs:
       - name: Start the Compose stack with the ASR overlay
         run: docker compose -f docker-compose.yml -f docker-compose.asr.yml up -d --build --wait
 
+      - name: Check the ASR ingestion image
+        # Requiring the final message also catches an empty script.
+        run: |
+          set -o pipefail
+          docker compose -f docker-compose.yml -f docker-compose.asr.yml exec -T inh-ingestion-svc \
+            python - --asr < services/inh-ingestion-svc/scripts/test_docker_image.py \
+            | grep '^Image smoke checks passed' || {
+              echo "::error::The ASR ingestion image failed its checks, or they did not run."
+              exit 1
+            }
+
       - name: Wait for the public API to be healthy
         run: |
           for i in $(seq 1 60); do
