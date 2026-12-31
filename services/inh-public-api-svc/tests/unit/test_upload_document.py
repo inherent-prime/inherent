@@ -12,6 +12,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from inh_contracts.file_types import all_mime_types, get_spec_by_key, get_spec_for_mime
 
+from src.config.constants import MAX_UPLOAD_REQUEST_BYTES
 from src.main import create_app
 from src.models.api_key import APIKeyInfo
 from src.services import document_intake
@@ -545,6 +546,93 @@ class TestUploadDocumentValidation:
                 )
 
         assert response.status_code == 400
+        application.dependency_overrides.clear()
+
+
+class TestUploadRefusedBeforeBodyIsRead:
+    """An oversized upload is refused while it arrives, not after (#487).
+
+    httpx's ASGITransport pulls the request body lazily, one chunk per
+    ``receive``, so counting what the generator handed out shows how much of
+    the body the server actually read. Before #487 the whole body was read
+    first, so both tests below fail on the old handler.
+    """
+
+    _CHUNK = 1024 * 1024
+    _BOUNDARY = "inherent-test-boundary"
+
+    def _app(self, write_key, mock_db):
+        application = create_app()
+        application.dependency_overrides[get_api_key_info] = lambda: write_key
+        application.dependency_overrides[get_write_permission] = lambda: write_key
+        application.dependency_overrides[resolve_workspace_write] = lambda: ResolvedAuth(
+            key_info=write_key, workspace_id=write_key.workspace_id
+        )
+        application.dependency_overrides[get_database] = lambda: mock_db
+        return application
+
+    def _body(self, file_bytes: int, pulled: list[int]):
+        head = (
+            f"--{self._BOUNDARY}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="big.pdf"\r\n'
+            "Content-Type: application/pdf\r\n\r\n"
+        ).encode() + b"%PDF-1.4\n"
+        tail = f"\r\n--{self._BOUNDARY}--\r\n".encode()
+        chunk = b"x" * self._CHUNK
+
+        async def gen():
+            for piece in (head, *([chunk] * (file_bytes // self._CHUNK)), tail):
+                pulled[0] += len(piece)
+                yield piece
+
+        return gen()
+
+    async def _post(self, application, body, headers):
+        transport = ASGITransport(app=application)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            return await ac.post(
+                "/v1/documents",
+                content=body,
+                headers={
+                    "X-API-Key": "ink_test_key",
+                    "Content-Type": f"multipart/form-data; boundary={self._BOUNDARY}",
+                    **headers,
+                },
+            )
+
+    async def test_declared_oversized_upload_refused_before_body_is_read(
+        self, write_key, mock_db, mock_storage
+    ):
+        file_bytes = 200 * 1024 * 1024
+        pulled = [0]
+        body = self._body(file_bytes, pulled)
+        application = self._app(write_key, mock_db)
+
+        with patch.object(document_intake, "get_storage_service", return_value=mock_storage):
+            response = await self._post(
+                application, body, {"Content-Length": str(file_bytes + 512)}
+            )
+
+        assert response.status_code == 400
+        assert pulled[0] <= self._CHUNK, f"read {pulled[0]} bytes before refusing"
+        mock_storage.upload_file.assert_not_awaited()
+        mock_db.create_or_reset_pending_document.assert_not_awaited()
+        application.dependency_overrides.clear()
+
+    async def test_chunked_oversized_upload_stops_at_limit(self, write_key, mock_db, mock_storage):
+        file_bytes = 120 * 1024 * 1024
+        pulled = [0]
+        body = self._body(file_bytes, pulled)
+        application = self._app(write_key, mock_db)
+
+        with patch.object(document_intake, "get_storage_service", return_value=mock_storage):
+            response = await self._post(application, body, {})
+
+        assert response.status_code == 400
+        assert pulled[0] <= MAX_UPLOAD_REQUEST_BYTES + 2 * self._CHUNK, (
+            f"read {pulled[0]} bytes before refusing"
+        )
+        mock_storage.upload_file.assert_not_awaited()
         application.dependency_overrides.clear()
 
 

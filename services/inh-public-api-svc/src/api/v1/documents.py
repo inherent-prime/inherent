@@ -17,7 +17,7 @@ from fastapi import (
 from inh_contracts.events import ChunkingStrategy
 
 from src.config import settings
-from src.config.constants import MAX_UPLOAD_SIZE_BYTES, UPLOAD_CHUNK_SIZE_BYTES
+from src.config.constants import MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.mcp_server.quotas import check_quota, quota_denial_to_rate_limit_error
 from src.middleware.request_context import current_correlation_id
@@ -120,37 +120,22 @@ async def upload_document(
 
     content_type = file.content_type or "application/octet-stream"
 
-    # Refuse early when the declared body size already exceeds the limit,
-    # BEFORE reading the whole body into memory. UploadFile.size is set from
-    # the `Content-Length` header of the multipart part; if it is absent
-    # (chunked encoding) it is None and we fall through to the streaming
-    # read below, which still caps memory at the global limit.
-    declared_size = getattr(file, "size", None)
-    if declared_size is not None and declared_size > MAX_UPLOAD_SIZE_BYTES:
-        max_mb = MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)
+    # UploadSizeLimitMiddleware already refused a body over the request cap
+    # while it arrived (#487). By now Starlette has parsed the body into a
+    # spooled temp file, and file.size is the count of bytes it wrote there
+    # (not a header), so this exact check reads nothing into memory.
+    max_mb = MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)
+    if file.size is not None and file.size > MAX_UPLOAD_SIZE_BYTES:
         raise BadRequestError(
-            detail=f"File size ({declared_size} bytes) exceeds the {max_mb} MB limit.",
+            detail=f"File size ({file.size} bytes) exceeds the {max_mb} MB limit.",
         )
 
-    # Read the body in bounded chunks, aborting as soon as the received bytes
-    # pass the limit, so a streaming/chunked upload can never force us to
-    # buffer an arbitrarily large body in memory.
-    chunks: list[bytes] = []
-    total = 0
-    chunk_size = UPLOAD_CHUNK_SIZE_BYTES  # 1 MiB chunks
-    while True:
-        chunk = await file.read(chunk_size)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > MAX_UPLOAD_SIZE_BYTES:
-            max_mb = MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)
-            raise BadRequestError(
-                detail=f"File size ({total} bytes) exceeds the {max_mb} MB limit.",
-            )
-        chunks.append(chunk)
-
-    file_content = b"".join(chunks)
+    # One bounded read, one copy: never more than the limit plus one byte.
+    file_content = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
+    if len(file_content) > MAX_UPLOAD_SIZE_BYTES:
+        raise BadRequestError(
+            detail=f"File size exceeds the {max_mb} MB limit.",
+        )
     filename = file.filename or "unnamed"
 
     # Validation, dedup, S3 upload, pending-row persistence and MQ publish are
