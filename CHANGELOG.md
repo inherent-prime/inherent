@@ -5,6 +5,10 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **`temporalio` upgraded to 1.38.0 in the ingestion image.** It bundles newer Rust libraries, which older versions shipped with known vulnerabilities. (#500)
+
 ## [0.10.0] — 2026-12-25
 
 Package versions: `inh-ingestion-svc`, `inh-public-api-svc` and `inh-cli` 0.10.0, `inh-contracts` 2.5.0.
