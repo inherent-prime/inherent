@@ -1429,9 +1429,14 @@ def _ocr_page(
         try:
             # Applies EXIF rotation; the copy also drops format "MPO", which
             # pytesseract rejects.
-            text = pytesseract.image_to_string(
-                image_ops.exif_transpose(page), timeout=timeout_seconds
-            )
+            upright = image_ops.exif_transpose(page)
+            # Signed 16-bit and 32-bit grayscale TIFF pages load as mode "I".
+            # pytesseract passes images on as PNG, and Pillow 13 no longer
+            # writes that mode as PNG, so convert it to the 16-bit mode it does.
+            # getattr: test fakes may omit ``mode``.
+            if getattr(upright, "mode", None) == "I":
+                upright = upright.convert("I;16")
+            text = pytesseract.image_to_string(upright, timeout=timeout_seconds)
         except RuntimeError as e:
             if "timeout" in str(e).lower():
                 raise _OcrPageTimeoutError(str(e)) from e
