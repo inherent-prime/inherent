@@ -17,6 +17,7 @@ from fastapi import (
 from inh_contracts.events import ChunkingStrategy
 
 from src.config import settings
+from src.config.constants import MAX_UPLOAD_SIZE_BYTES
 from src.core.exceptions import BadRequestError, ServiceUnavailableError
 from src.mcp_server.quotas import check_quota, quota_denial_to_rate_limit_error
 from src.middleware.request_context import current_correlation_id
@@ -118,7 +119,23 @@ async def upload_document(
         raise quota_denial_to_rate_limit_error(denial)
 
     content_type = file.content_type or "application/octet-stream"
-    file_content = await file.read()
+
+    # UploadSizeLimitMiddleware already refused a body over the request cap
+    # while it arrived (#487). By now Starlette has parsed the body into a
+    # spooled temp file, and file.size is the count of bytes it wrote there
+    # (not a header), so this exact check reads nothing into memory.
+    max_mb = MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)
+    if file.size is not None and file.size > MAX_UPLOAD_SIZE_BYTES:
+        raise BadRequestError(
+            detail=f"File size ({file.size} bytes) exceeds the {max_mb} MB limit.",
+        )
+
+    # One bounded read, one copy: never more than the limit plus one byte.
+    file_content = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
+    if len(file_content) > MAX_UPLOAD_SIZE_BYTES:
+        raise BadRequestError(
+            detail=f"File size exceeds the {max_mb} MB limit.",
+        )
     filename = file.filename or "unnamed"
 
     # Validation, dedup, S3 upload, pending-row persistence and MQ publish are

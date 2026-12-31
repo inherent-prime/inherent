@@ -7,6 +7,7 @@ from .error_handler import ErrorHandlerMiddleware
 from .rate_limiting import RateLimitingMiddleware
 from .request_context import RequestContextMiddleware, get_request_context
 from .security_headers import SecurityHeadersMiddleware
+from .upload_size import UploadSizeLimitMiddleware
 
 __all__ = [
     "RequestContextMiddleware",
@@ -17,4 +18,5 @@ __all__ = [
     "RateLimitingMiddleware",
     "AuditLoggingMiddleware",
     "ErrorHandlerMiddleware",
+    "UploadSizeLimitMiddleware",
 ]

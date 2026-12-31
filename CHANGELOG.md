@@ -5,6 +5,10 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **Oversized uploads are refused before they are read.** `POST /v1/documents` answers `400` as soon as the declared `Content-Length`, or for a chunked upload the bytes received, passes the 50 MB limit (plus 1 MB for multipart overhead), instead of reading the whole body first. Accepted uploads no longer hold a second copy of the file in memory. (#487)
+
 ## [0.10.0] — 2026-12-25
 
 Package versions: `inh-ingestion-svc`, `inh-public-api-svc` and `inh-cli` 0.10.0, `inh-contracts` 2.5.0.

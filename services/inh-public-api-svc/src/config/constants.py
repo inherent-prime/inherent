@@ -96,6 +96,9 @@ HEALTH_STATUS_UNHEALTHY: Final[HealthStatus] = "unhealthy"
 
 # Upload limits
 MAX_UPLOAD_SIZE_BYTES: Final[int] = 50 * 1024 * 1024  # 50 MB
+# Cap on the whole POST /v1/documents body (#487): the file limit plus room for
+# multipart boundaries, part headers and the small form fields.
+MAX_UPLOAD_REQUEST_BYTES: Final[int] = MAX_UPLOAD_SIZE_BYTES + 1024 * 1024
 
 # Derived from the single file-type registry (#117) --
 # services/inh-contracts/src/inh_contracts/file_types.py. Do NOT hand-edit

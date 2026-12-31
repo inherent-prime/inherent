@@ -20,6 +20,7 @@ from src.middleware import (
     RateLimitingMiddleware,
     RequestContextMiddleware,
     SecurityHeadersMiddleware,
+    UploadSizeLimitMiddleware,
 )
 from src.middleware.error_handler import setup_exception_handlers
 from src.services.database import close_database, get_database
@@ -91,11 +92,15 @@ def create_app() -> FastAPI:
     # request flow (#149 follow-up: a same-order-as-here-but-not-reversed stack
     # previously ran RateLimit/Audit before Auth ever set request.state, so every
     # request looked unauthenticated to both).
-    # Request flow: CORS -> Security -> Context -> ErrorHandler -> Auth -> Audit -> Rate Limit -> Body Auth -> Handler
-    # Response flow: Handler -> Body Auth -> Rate Limit -> Audit -> Auth -> ErrorHandler -> Context -> Security -> CORS
+    # Request flow: CORS -> Security -> Context -> ErrorHandler -> Auth -> Audit -> Rate Limit -> Body Auth -> Upload Size -> Handler
+    # Response flow: Handler -> Upload Size -> Body Auth -> Rate Limit -> Audit -> Auth -> ErrorHandler -> Context -> Security -> CORS
     # ErrorHandler sits INSIDE Context (so get_request_context() still resolves
     # a trace_id, #222) and OUTSIDE Auth/Audit/Rate Limit (so an exception any
     # of those three raise is still rendered as problem+json, not a bare 500).
+
+    # 8. Upload size (#487, innermost, so the key check still comes first): an
+    # oversized POST /v1/documents is refused before its body is read
+    app.add_middleware(UploadSizeLimitMiddleware)
 
     # 7. Body auth (added first = innermost, so a refused request is still rate
     # limited and audited): no /v1 body is read before the key check passes
