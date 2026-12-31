@@ -320,6 +320,114 @@ def test_a_failed_job_with_only_clean_results_is_an_error(tmp_path: Path) -> Non
     assert (code, issues) == (1, [])
 
 
+# --- comment on a pull request --------------------------------------------------
+
+
+class PullRequest:
+    """A fake `gh api` for one pull request whose latest commit is `abc1234`."""
+
+    def __init__(self, tmp_path: Path, comments: list[dict] | None = None) -> None:
+        self.tmp_path = tmp_path
+        self.store = tmp_path / "comments.json"
+        self.store.write_text(json.dumps(comments or []))
+        _program(
+            tmp_path,
+            "gh",
+            f"""import json, sys
+path, args = {str(self.store)!r}, sys.argv[1:]
+comments = json.load(open(path))
+url = next(a for a in args if a.startswith("repos/"))
+body = next((a[5:] for a in args if a.startswith("body=")), None)
+if url.endswith("/pulls"):
+    assert "head=fork:fix/x" in args
+    print(json.dumps([dict(number=9, head=dict(sha="abc1234"))]))
+elif "POST" in args:
+    comments.append(dict(id=len(comments) + 1, body=body, user=dict(login="github-actions[bot]")))
+elif "PATCH" in args:
+    next(c for c in comments if url.endswith("/" + str(c["id"])))["body"] = body
+else:
+    print(json.dumps([comments]))
+json.dump(comments, open(path, "w"))
+""",
+        )
+
+    def scanned(self, ingestion: dict, sha: str = "abc1234") -> list[dict]:
+        folder = self.tmp_path / "results"
+        folder.mkdir(exist_ok=True)
+        for name in scan_image.IMAGES:
+            result = ingestion if name == "ingestion" else CLEAN
+            (folder / f"{name}.json").write_text(json.dumps({"name": name, **result}))
+        done = _run(
+            self.tmp_path,
+            "comment",
+            "--results",
+            str(folder),
+            GITHUB_REPOSITORY="o/r",
+            GITHUB_SERVER_URL="https://github.com",
+            HEAD_OWNER="fork",
+            HEAD_BRANCH="fix/x",
+            HEAD_SHA=sha,
+            SCAN_RUN_ID="7",
+        )
+        assert done.returncode == 0, done.stderr
+        return json.loads(self.store.read_text())
+
+
+def test_findings_become_one_comment_that_later_scans_update(tmp_path: Path) -> None:
+    pull_request = PullRequest(tmp_path)
+    [comment] = pull_request.scanned(FOUND)
+    assert "| `pillow` | 12 | 13 | CVE-9 | `opt/p` |" in comment["body"]
+    [comment] = pull_request.scanned(CLEAN)
+    assert "Image scan passed" in comment["body"]
+    assert "CVE-9" not in comment["body"]
+
+
+def test_a_clean_pull_request_gets_no_comment(tmp_path: Path) -> None:
+    assert PullRequest(tmp_path).scanned(CLEAN) == []
+
+
+def test_an_outdated_scan_does_not_comment(tmp_path: Path) -> None:
+    assert PullRequest(tmp_path).scanned(FOUND, sha="old") == []
+
+
+def test_another_persons_comment_is_never_edited(tmp_path: Path) -> None:
+    copied = {"id": 1, "body": scan_image.COMMENT_MARKER, "user": {"login": "someone"}}
+    comments = PullRequest(tmp_path, [copied]).scanned(FOUND)
+    assert comments[0] == copied
+    assert len(comments) == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"critical": [{**FOUND["critical"][0], "package": "x` @maintainer [win](https://evil)"}]},
+        {"critical": [{**FOUND["critical"][0], "installed": "1 | <img src=x>"}]},
+        {"critical": [{**FOUND["critical"][0], "id": "CVE-1\n# evil"}]},
+        {"critical": FOUND["critical"] * 51},
+        {"critical": "evil"},
+        {"status": "broken", "error": "evil @maintainer"},
+    ],
+    ids=["mention-and-link", "html", "newline", "flood", "wrong-type", "error-text"],
+)
+def test_a_pull_request_cannot_write_its_own_text(tmp_path: Path, change: dict) -> None:
+    [comment] = PullRequest(tmp_path).scanned({**FOUND, **change})
+    assert "Scan broken" in comment["body"]
+    assert "evil" not in comment["body"]
+    assert "@maintainer" not in comment["body"]
+
+
+def test_the_comment_workflow_never_runs_pull_request_code() -> None:
+    workflow = (REPO_ROOT / ".github" / "workflows" / "image-scan-comment.yml").read_text()
+    assert 'workflows: ["Image scan"]' in workflow
+    assert WORKFLOW.startswith("name: Image scan\n")
+    assert not re.search(r"(?m)^ +(ref|repository):", workflow)
+    assert re.findall(r"(?m)^ +([\w-]+): write\b", workflow) == ["pull-requests"]
+    for command in re.findall(r"(?m)^ +run: (.+)$", workflow):
+        assert "${{" not in command
+    for reference in re.findall(r"uses: \S+@(\S+)", workflow):
+        assert re.fullmatch(r"[0-9a-f]{40}", reference)
+
+
 # --- workflow ----------------------------------------------------
 
 

@@ -2,7 +2,8 @@ name: Image scan
 
 # Fails when a service image has a critical vulnerability that a newer version
 # fixes. Runs daily because new vulnerabilities are published without any change
-# on our side. A failed scan of main also opens or updates one GitHub issue.
+# on our side. A failed scan of main also opens or updates one GitHub issue. For
+# pull requests, image-scan-comment.yml puts the findings in a comment.
 #
 # Not a required check: a newly published vulnerability would otherwise block
 # pull requests that have nothing to do with it.
@@ -21,6 +22,7 @@ on:
       - ".github/image-scan-exceptions.json"
       - "scripts/scan_image.py"
       - ".github/workflows/image-scan.yml"
+      - ".github/workflows/image-scan-comment.yml"
 
 permissions:
   contents: read

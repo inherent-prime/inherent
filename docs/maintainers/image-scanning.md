@@ -13,7 +13,7 @@ anything without a fix, are counted in the job summary but do not fail it.
 | Runs | On failure |
 |---|---|
 | Daily and on demand, on `main` | Opens or updates one issue labelled `image-vulnerability` |
-| Pull requests that change what goes into an image | Red check on the pull request. It is not a required check |
+| Pull requests that change what goes into an image | Red check and one comment with the findings, updated by later scans. It is not a required check |
 
 Only `linux/amd64` is scanned.
 
@@ -26,8 +26,9 @@ Only `linux/amd64` is scanned.
 - **"Scan broken":** the image was not checked. Open the run and look for a
   failed build, download or Trivy error. Re-run the workflow if it was a network
   problem.
-- **A pull request fails on a package it did not touch:** the vulnerability is
-  new. Fix it in a separate pull request.
+- **A pull request fails on a package it did not touch:** the scan covers the
+  whole image, not only the change. `main` has the same problem, so fix it
+  in a separate pull request.
 
 The issue gets a comment only when the result changes. Close it once a scan of
 `main` passes. If a later scan fails, a new issue opens.

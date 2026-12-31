@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Scan a service image with Trivy, and report failed scans of main as an issue.
+"""Scan a service image with Trivy, and report failed scans.
+
+A failed scan of main becomes an issue, one of a pull request a comment on it.
 
     scan_image.py scan <image> --name <name> --output <result.json>
     scan_image.py alert --results <dir>
+    scan_image.py comment --results <dir>
 
 `scan` fails on critical vulnerabilities that have a fixed version. It also
 fails when the scan itself did not work, with a different exit code, so that a
@@ -33,6 +36,8 @@ TITLE = "Container image scan failed on main"
 GUIDE = "docs/maintainers/image-scanning.md"
 
 STATE = re.compile(r"<!-- image-scan-state (.*) -->")
+
+COMMENT_MARKER = "<!-- image-scan-comment -->"
 
 CLEAN, VULNERABLE, BROKEN = 0, 1, 2
 
@@ -261,6 +266,92 @@ def alert(folder: Path) -> int:
     return 0
 
 
+# --- the comment on a pull request --------------------------------------------
+
+# A pull request can change this script and so write anything into its results.
+# These patterns leave no room for Markdown, links or mentions.
+SAFE_FIELDS = {
+    "package": re.compile(r"[\w.+@/-]{1,100}", re.ASCII),
+    "installed": re.compile(r"[\w.+~:-]{1,100}", re.ASCII),
+    "fixed": re.compile(r"[\w.+~:, -]{1,200}", re.ASCII),
+    "id": re.compile(r"[A-Z]{2,10}-[\w-]{1,40}", re.ASCII),
+    "path": re.compile(r"[\w.+@/ -]{1,300}", re.ASCII),
+    "expires": re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII),
+}
+MAX_LISTED = 50
+
+
+def untrusted(result: dict) -> dict:
+    """Rebuild a result from a pull request, keeping only values that look right."""
+    name = result["name"]
+    if result["status"] == "broken":
+        return {"name": name, "status": "broken", "error": "see the run for the reason"}
+    try:
+        lists = {}
+        for kind, extra in (("critical", ()), ("excepted", ("expires",))):
+            fields = ("package", "installed", "fixed", "id", "path", *extra)
+            lists[kind] = [{f: finding[f] for f in fields} for finding in result[kind]]
+            for finding in lists[kind]:
+                if not all(SAFE_FIELDS[f].fullmatch(value) for f, value in finding.items()):
+                    raise ValueError("unexpected characters")
+            if len(lists[kind]) > MAX_LISTED:
+                raise ValueError("too many findings")
+        counts = {f: int(result[f]) for f in ("fixable_high", "unfixed")}
+    except (ValueError, LookupError, TypeError):
+        return {"name": name, "status": "broken", "error": "the result could not be read"}
+    status = "vulnerable" if lists["critical"] else "clean"
+    return {"name": name, "status": status, **lists, **counts}
+
+
+def comment(folder: Path) -> int:
+    repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["HEAD_SHA"]
+    server = os.environ["GITHUB_SERVER_URL"]
+    # Ask GitHub which pull request this is. The results could name any other.
+    head = f"{os.environ['HEAD_OWNER']}:{os.environ['HEAD_BRANCH']}"
+    listed = gh(
+        *("api", "--method", "GET", f"repos/{repo}/pulls"),
+        *("-f", "state=open", "-f", f"head={head}"),
+    )
+    numbers = [p["number"] for p in json.loads(listed) if p["head"]["sha"] == sha]
+    if not numbers:
+        print("no open pull request has this commit as its latest, nothing to do")
+        return 0
+
+    results = [untrusted(r) for r in load_results(folder)]
+    failed = [r for r in results if r["status"] != "clean"]
+    run_url = f"{server}/{repo}/actions/runs/{os.environ['SCAN_RUN_ID']}"
+    if failed:
+        lines = [
+            "## Image scan failed",
+            "",
+            "These can come from this pull request or already be on `main`. "
+            "This is not a required check.",
+            "",
+            *(describe(r) for r in failed),
+            f"What to do: [{GUIDE}]({server}/{repo}/blob/main/{GUIDE}).",
+        ]
+    else:
+        lines = ["## Image scan passed", "", "No critical vulnerability with a fix is left."]
+    body = "\n".join([*lines, "", f"Commit {sha[:7]}, [scan run]({run_url}).", COMMENT_MARKER])
+
+    for number in numbers:
+        path = f"repos/{repo}/issues/{number}/comments"
+        # --slurp returns one list per page.
+        pages = json.loads(gh("api", "--paginate", "--slurp", path))
+        ours = [
+            c["id"]
+            for page in pages
+            for c in page
+            if COMMENT_MARKER in c["body"] and c["user"]["login"] == "github-actions[bot]"
+        ]
+        if ours:
+            edit = f"repos/{repo}/issues/comments/{ours[0]}"
+            gh("api", "--method", "PATCH", edit, "-f", f"body={body}")
+        elif failed:
+            gh("api", "--method", "POST", path, "-f", f"body={body}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -270,10 +361,12 @@ def main(argv: list[str] | None = None) -> int:
     scan_args.add_argument("--output", required=True, type=Path)
     alert_args = commands.add_parser("alert")
     alert_args.add_argument("--results", required=True, type=Path)
+    comment_args = commands.add_parser("comment")
+    comment_args.add_argument("--results", required=True, type=Path)
     args = parser.parse_args(argv)
     if args.command == "scan":
         return scan(args.image, args.name, args.output)
-    return alert(args.results)
+    return alert(args.results) if args.command == "alert" else comment(args.results)
 
 
 if __name__ == "__main__":
