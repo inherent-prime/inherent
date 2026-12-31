@@ -8,6 +8,13 @@ All notable changes to Inherent are documented here. The format follows
 ### Security
 
 - **Critical vulnerabilities fixed in `Authlib`, `PyJWT`, `anyio` and `certifi`; `pillow` and `temporalio` in the ingestion image are still open.** Ingestion: `Authlib` 1.10.0, `anyio` 4.14.2, `certifi` 2026.11.20. Public API: `PyJWT` 2.15.1, `anyio` 4.14.2, `certifi` 2026.11.20. **Upgrade:** (1) With `OAUTH_ENABLED=true`, the JWKS URL must answer directly: redirects are now refused and every OAuth token gets `401`. Check with `curl -sI <JWKS URL>` and set `OAUTH_JWKS_URL` to the final address if it redirects. (2) `certifi` dropped about 30 old root certificates, including DigiCert Global Root CA. If your S3 or Weaviate endpoint relies on one, renew its certificate chain, or mount a bundle that contains the root and point `AWS_CA_BUNDLE` (S3) or `SSL_CERT_FILE` (public API search) at it. (#504, #500)
+### Added
+
+- Build the default and optional ASR ingestion images with Docker Bake. (#501, #499)
+
+### Changed
+
+- The ingestion image now ships without uv and reuses cached dependencies when only application source changes. Local builds require BuildKit. (#501, #499)
 
 ## [0.10.0] — 2026-12-25
 
