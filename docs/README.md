@@ -20,6 +20,7 @@ then open the smallest relevant document.
 | Use sample files for upload testing | [examples/sample-documents/](examples/sample-documents/) |
 | Check what belongs in the OSS repository | [maintainers/repository-boundaries.md](maintainers/repository-boundaries.md) |
 | Prepare or review a release | [maintainers/releasing.md](maintainers/releasing.md) |
+| Handle a failed container image scan | [maintainers/image-scanning.md](maintainers/image-scanning.md) |
 
 ## Agent Reading Order
 

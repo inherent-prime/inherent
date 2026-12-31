@@ -1,0 +1,124 @@
+name: Image scan
+
+# Fails when a service image has a critical vulnerability that a newer version
+# fixes. Runs daily because new vulnerabilities are published without any change
+# on our side. A failed scan of main also opens or updates one GitHub issue.
+#
+# Not a required check: a newly published vulnerability would otherwise block
+# pull requests that have nothing to do with it.
+# Guide: docs/maintainers/image-scanning.md
+on:
+  schedule:
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    # Everything that is copied into an image, plus the scan itself.
+    paths:
+      - "services/inh-ingestion-svc/**"
+      - "services/inh-public-api-svc/**"
+      - "services/inh-contracts/**"
+      - ".dockerignore"
+      - ".github/image-scan-exceptions.json"
+      - "scripts/scan_image.py"
+      - ".github/workflows/image-scan.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-scan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scan:
+    name: scan ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      # One vulnerable image must not hide the result of the others.
+      fail-fast: false
+      matrix:
+        include:
+          - name: ingestion
+            dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: ""
+          - name: ingestion-asr
+            dockerfile: services/inh-ingestion-svc/Dockerfile
+            build-args: --build-arg WITH_ASR=1
+          - name: public-api
+            dockerfile: services/inh-public-api-svc/Dockerfile
+            build-args: ""
+    env:
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    # Actions are pinned to commits here because Trivy's own releases and
+    # actions were compromised once, and a tag can be moved to other code.
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy
+        run: |
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$archive"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/trivy"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/trivy" trivy
+          echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
+
+      # Replaced by the real result below. If the build fails, or an earlier
+      # attempt of this run was clean, the alert job must still see a problem.
+      - name: Assume the scan is broken until it has run
+        run: >-
+          echo '{"name": "${{ matrix.name }}", "status": "broken", "error": "the job stopped before the scan"}'
+          > "$RUNNER_TEMP/${{ matrix.name }}.json"
+
+      - name: Build the image
+        run: docker build --pull ${{ matrix.build-args }} -f ${{ matrix.dockerfile }} -t scan:${{ matrix.name }} .
+
+      - name: Scan the image
+        run: >-
+          python3 scripts/scan_image.py scan scan:${{ matrix.name }}
+          --name ${{ matrix.name }} --output "$RUNNER_TEMP/${{ matrix.name }}.json"
+
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scan-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.json
+          overwrite: true
+
+  alert:
+    name: File or update the issue
+    needs: scan
+    if: >-
+      !cancelled() && needs.scan.result != 'success' &&
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download the results
+        # Fails when no image got as far as a result. The next step reports that.
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: scan-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/scan_image.py alert --results "$RUNNER_TEMP/results"
