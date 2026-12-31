@@ -15,6 +15,7 @@ All notable changes to Inherent are documented here. The format follows
 ### Changed
 
 - The ingestion image now ships without uv and reuses cached dependencies when only application source changes. Local builds require BuildKit. (#501, #499)
+- **Critical vulnerabilities fixed in `pillow` in the ingestion image.** `pillow` 13.0.0, used for image OCR. (#500)
 
 ## [0.10.0] — 2026-12-25
 
