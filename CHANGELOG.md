@@ -5,6 +5,10 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **Critical vulnerabilities fixed in `pillow` in the ingestion image.** `pillow` 13.0.0, used for image OCR. (#500)
+
 ## [0.10.0] — 2026-12-25
 
 Package versions: `inh-ingestion-svc`, `inh-public-api-svc` and `inh-cli` 0.10.0, `inh-contracts` 2.5.0.
