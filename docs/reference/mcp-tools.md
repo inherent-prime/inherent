@@ -279,7 +279,7 @@ claude.ai, the operator sets, before pointing claude.ai at it:
 | This resource's own identifier | `OAUTH_RESOURCE_IDENTIFIER` | `https://<your-deployment>/mcp` -- must equal what every issued token's `aud` claim carries (RFC 8707); checked with exact-match, never merely logged about on mismatch |
 | The trusted authorization server | `OAUTH_AUTHORIZATION_SERVER` | the AS's issuer URL (e.g. your Clerk instance) -- published verbatim in `authorization_servers` and checked against every token's `iss` |
 | Advertised scopes | `OAUTH_SCOPES_SUPPORTED` | default `["kb:read", "kb:search"]` is fine for most deployments; write access arrives via a per-tool `insufficient_scope` step-up, never advertised upfront |
-| JWKS override (optional) | `OAUTH_JWKS_URL` | only if the AS does not publish JWKS at `<OAUTH_AUTHORIZATION_SERVER>/.well-known/jwks.json` |
+| JWKS override (optional) | `OAUTH_JWKS_URL` | only if the AS does not publish JWKS at `<OAUTH_AUTHORIZATION_SERVER>/.well-known/jwks.json`, or if that address redirects. The URL must answer `200` directly: redirects are refused and every token gets `401`. After a key fetch, a newly published signing key can be refused for up to 30 seconds, so publish new keys before signing with them |
 | **Identity link** (required to execute tools) | `OAUTH_USER_ID_CLAIM`, the `OAUTH_SUBJECT_LOOKUP_*` Mongo lookup (e.g. `users` / `clerk_id` for Clerk `sub`), or `OAUTH_SUBJECT_USERS` | see "OAuth callers can execute tools" above -- first one that resolves wins; without any, claude.ai can authenticate and list tools but every `tools/call` is rejected |
 
 With that set, claude.ai's discovery handshake finds:
