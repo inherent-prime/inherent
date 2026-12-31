@@ -45,6 +45,10 @@ RUN uv export --frozen --no-dev --no-hashes --no-emit-project -o /tmp/requiremen
     && uv pip install --system --no-deps -e .
 ```
 
+The ingestion image runs the same two steps in a builder stage. It installs into
+`/opt/venv` instead of `--system`, adds `--extra ocr`, and copies `src` between
+the steps so that source edits reuse the dependency layer.
+
 - `uv export --frozen` renders `uv.lock` to pinned requirements. `--frozen`
   forbids uv from updating the lock, so the output is the lock verbatim — the
   same set `uv sync --frozen` gives CI's test venv.

@@ -363,7 +363,17 @@ class TestActivityImageOCR:
             f"[truncated: only the first {_MAX_IMAGE_OCR_PAGES} of {n_frames} pages were OCR'd]"
         )
 
-    @pytest.mark.parametrize("variant", ["rotated-jpeg", "rotated-tiff", "mpo", "multipage-tiff"])
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            "rotated-jpeg",
+            "rotated-tiff",
+            "mpo",
+            "multipage-tiff",
+            "32-bit-tiff",
+            "multipage-32-bit-tiff",
+        ],
+    )
     def test_real_ocr_camera_and_scanner_variants(self, variant):
         """#120: EXIF-rotated, MPO and multi-page inputs OCR through real tesseract."""
         pytesseract = pytest.importorskip("pytesseract")
@@ -389,14 +399,20 @@ class TestActivityImageOCR:
             image.transpose(Image.Transpose.ROTATE_90).save(
                 buffer, format=variant.split("-")[1].upper(), exif=exif
             )
+        elif variant.endswith("32-bit-tiff"):
+            # Scientific scanners write these; Pillow loads them as mode "I".
+            deep = image.convert("L").point(lambda value: value * 257, "I")
+            first = image.convert("L") if variant.startswith("multipage") else deep
+            pages = [deep] if variant.startswith("multipage") else []
+            first.save(buffer, format="TIFF", save_all=True, append_images=pages)
         else:
             image_format = "MPO" if variant == "mpo" else "TIFF"
             image.save(buffer, format=image_format, save_all=True, append_images=[image])
 
         text = _extract_image_text(buffer.getvalue(), "scan")
         assert "inherent" in text.lower()
-        if variant == "multipage-tiff":
-            assert "## Page 2" in text
+        if variant.startswith("multipage"):
+            assert "inherent" in text.lower().split("## page 2")[1]
 
     def test_animated_webp_stays_on_single_frame_path(self, monkeypatch):
         """#120: n_frames > 1 on non-TIFF must not emit ``## Page N`` markers."""
