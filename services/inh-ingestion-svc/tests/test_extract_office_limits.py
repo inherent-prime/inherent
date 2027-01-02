@@ -268,9 +268,11 @@ class TestDocx:
         document.add_table(1, 1).cell(0, 0).text = "in"
         document.add_paragraph("after")
         body = [
-            Paragraph(child, document).text
-            if child.tag == qn("w:p")
-            else Table(child, document).cell(0, 0).text
+            (
+                Paragraph(child, document).text
+                if child.tag == qn("w:p")
+                else Table(child, document).cell(0, 0).text
+            )
             for child in document.element.body
             if child.tag in (qn("w:p"), qn("w:tbl"))
         ]
