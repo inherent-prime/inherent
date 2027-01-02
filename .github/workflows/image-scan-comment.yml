@@ -1,0 +1,60 @@
+name: Image scan comment
+
+# Puts the result of a failed image scan on the pull request, as one comment
+# that later scans update.
+#
+# This is a separate workflow because pull requests from forks get a read-only
+# token. `workflow_run` runs with write access, so it must never run code from
+# the pull request: it checks out main, and scan_image.py treats the downloaded
+# results as untrusted input. It only takes effect once it is on main.
+on:
+  workflow_run:
+    workflows: ["Image scan"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-scan-comment-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+
+jobs:
+  comment:
+    name: Comment on the pull request
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # download the results of the other run
+      contents: read
+      pull-requests: write
+    steps:
+      # For workflow_run this is the default branch, not the pull request.
+      - name: Check out main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download the results
+        # Fails when there are none. The next step reports that.
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: scan-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      # The branch name is chosen by the pull request's author, so it is passed
+      # as an environment variable and never placed inside a command.
+      - name: Write or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          SCAN_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/scan_image.py comment --results "$RUNNER_TEMP/results"
