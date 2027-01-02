@@ -53,8 +53,9 @@ document's extraction over it.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from docx.enum.style import WD_STYLE_TYPE
 from docx.oxml.ns import qn
 
 if TYPE_CHECKING:
@@ -82,9 +83,14 @@ _ROMAN_DIGITS: tuple[tuple[int, str], ...] = (
 )
 
 
+# OOXML lists have nine levels. `marker_for` takes one step per level, so a level
+# number from the file must not be used as it is.
+_MAX_LEVELS = 9
+
+
 def _to_roman(n: int) -> str:
     """Render `n` (1..3999) as an uppercase Roman numeral."""
-    if n <= 0:
+    if not 1 <= n <= 3999:
         return str(n)  # out of range for Roman numerals -- fall back plainly
     remaining = n
     parts: list[str] = []
@@ -263,6 +269,8 @@ class NumberingScheme:
                     self._start_overrides[(num_id, int(ilvl_attr))] = int(start_raw)
 
     def _level_def(self, num_id: str, ilvl: int) -> _LevelDef | None:
+        if not 0 <= ilvl < _MAX_LEVELS:
+            return None
         abstract_id = self._num_to_abstract.get(num_id)
         if abstract_id is None:
             return None
@@ -360,36 +368,74 @@ def _direct_num_pr(p_pr: CT_PPr | None) -> tuple[str, int] | None:
     return (num_id, int(ilvl_raw) if ilvl_raw is not None else 0)
 
 
-def resolve_paragraph_num_id_ilvl(paragraph: Paragraph) -> tuple[str, int] | None:
+class StyleNumbering:
+    """The ``numPr`` each paragraph style of one document gives its paragraphs.
+
+    python-docx searches the whole style list for every paragraph, so the list
+    is indexed once here instead. Same lookup rules as ``Paragraph.style``: an
+    unknown or non-paragraph style falls back to the default paragraph style.
+    """
+
+    def __init__(self, document: object) -> None:
+        self._document = document
+        self._by_id: dict[str, Any] | None = None
+        self._default: Any = None
+        self._resolved: dict[Any, tuple[str, int] | None] = {}
+
+    def for_style(self, style_id: str | None) -> tuple[str, int] | None:
+        """The binding `style_id` carries or inherits through ``basedOn``.
+
+        A cyclic ``basedOn`` graph (corrupt or hand-edited OOXML can express
+        one) ends the walk instead of looping.
+        """
+        if self._by_id is None:
+            self._by_id = self._index()
+        style = self._by_id.get(style_id) if style_id else None
+        if style is None or style.type != WD_STYLE_TYPE.PARAGRAPH:
+            style = self._default
+
+        chain: list[Any] = []
+        found: tuple[str, int] | None = None
+        while style is not None:
+            if style in self._resolved:
+                found = self._resolved[style]
+                break
+            self._resolved[style] = None  # also ends a cycle
+            chain.append(style)
+            found = _direct_num_pr(style.pPr)
+            if found is not None:
+                break
+            style = self._by_id.get(style.basedOn_val) if style.basedOn_val else None
+        for seen in chain:
+            self._resolved[seen] = found
+        return found
+
+    def _index(self) -> dict[str, Any]:
+        by_id: dict[str, Any] = {}
+        for style in self._document.styles.element.style_lst:  # type: ignore[attr-defined]
+            if style.styleId is not None:
+                by_id.setdefault(style.styleId, style)
+            if style.type == WD_STYLE_TYPE.PARAGRAPH and style.default:
+                self._default = style  # the spec takes the last default
+        return by_id
+
+
+def resolve_paragraph_num_id_ilvl(
+    paragraph: Paragraph, styles: StyleNumbering | None = None
+) -> tuple[str, int] | None:
     """The ``(numId, ilvl)`` `paragraph` actually renders under, or ``None``
     if it isn't part of any numbered/bulleted list.
 
-    Checks the paragraph's own direct ``numPr`` first; if absent, climbs its
-    style's ``basedOn`` chain (``Style.base_style``) looking for the first
-    style that itself carries a ``numPr`` -- this is how a template's "List
+    Checks the paragraph's own direct ``numPr`` first; if absent, takes the one
+    its style carries or inherits -- this is how a template's "List
     Paragraph"-style style applies numbering to every paragraph using it
     without each one repeating a direct ``numPr`` (#389 requirement:
-    "style-inherited numPr").
-
-    The chain is walked with a ``seen`` guard against a cyclic ``basedOn``
-    graph -- corrupt/hand-edited OOXML can express one; python-docx's
-    ``base_style`` resolution and `paragraph.style` fault does not itself
-    guard against this, so an infinite loop here becomes this module's, not
-    a caller's, problem to leave out.
+    "style-inherited numPr"). Pass one `styles` for a whole document walk.
     """
     p_pr: CT_PPr | None = paragraph._p.pPr  # noqa: SLF001 -- see module docstring
     direct = _direct_num_pr(p_pr)
     if direct is not None:
         return direct
-
-    seen: set[int] = set()
-    style = paragraph.style
-    while style is not None and id(style) not in seen:
-        seen.add(id(style))
-        style_element = getattr(style, "element", None)
-        style_p_pr = getattr(style_element, "pPr", None) if style_element is not None else None
-        found = _direct_num_pr(style_p_pr)
-        if found is not None:
-            return found
-        style = style.base_style
-    return None
+    if styles is None:
+        styles = StyleNumbering(paragraph.part.document)  # type: ignore[attr-defined]
+    return styles.for_style(paragraph._p.style)  # noqa: SLF001
