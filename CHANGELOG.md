@@ -5,6 +5,10 @@ All notable changes to Inherent are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **Word, PowerPoint and Excel uploads have a limit on expanded size.** A file that expands past 200 MB, or past fixed limits on markup, rows, cells or shapes, now fails ingestion with a clear error. **Upgrade:** split a file that is refused and upload the parts.
+
 ## [0.10.0] — 2026-12-25
 
 Package versions: `inh-ingestion-svc`, `inh-public-api-svc` and `inh-cli` 0.10.0, `inh-contracts` 2.5.0.

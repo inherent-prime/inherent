@@ -32,6 +32,7 @@ import re
 import threading
 import time
 import zipfile
+import zlib
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
@@ -313,8 +314,8 @@ EXTRACTORS: dict[str, Callable[[bytes, str], str | ExtractedDocument]] = {
     "html": lambda content, filename: _extract_html_text(content),
     "pdf": lambda content, filename: _extract_pdf_text(content),
     "docx": lambda content, filename: _extract_docx_text(content, filename),
-    "xlsx": lambda content, filename: _extract_xlsx_text(content),
-    "pptx": lambda content, filename: _extract_pptx_text(content),
+    "xlsx": lambda content, filename: _extract_xlsx_text(content, filename),
+    "pptx": lambda content, filename: _extract_pptx_text(content, filename),
     "image_ocr": lambda content, filename: _extract_image_text(content, filename),
     # Long-tail formats (#124/#125/#126).
     "eml": lambda content, filename: _extract_eml_text(content, filename),
@@ -533,6 +534,30 @@ def _extract_pdf_text(content: bytes) -> str:
 # recall@5 fell 0.88 -> 0.84 when #389 first added it).
 
 
+_DOCX_RUN_TEXT = ("br", "cr", "noBreakHyphen", "ptab", "t", "tab")
+
+
+def _docx_paragraph_text(p: Any) -> str:
+    """Same text as python-docx's ``Paragraph.text``, read in one pass.
+
+    That property asks for several kinds of child in one query, and the XML
+    library then sorts the answer with work that grows with its square.
+    """
+    from docx.oxml.ns import qn
+
+    run_text = {qn(f"w:{name}") for name in _DOCX_RUN_TEXT}
+    run_tag, link_tag = qn("w:r"), qn("w:hyperlink")
+    pieces: list[str] = []
+    for child in p:
+        if child.tag == run_tag:
+            pieces.extend(str(e) for e in child if e.tag in run_text)
+        elif child.tag == link_tag:
+            for run in child:
+                if run.tag == run_tag:
+                    pieces.extend(str(e) for e in run if e.tag in run_text)
+    return "".join(pieces)
+
+
 def _docx_escape_table_cell(text: str) -> str:
     """Escape one table cell's text for a GitHub-flavoured markdown table
     row (#389): ``|`` is the column delimiter and must be escaped, and a
@@ -542,7 +567,33 @@ def _docx_escape_table_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ").strip()
 
 
-def _docx_table_to_markdown(table: Any) -> str:
+_MAX_DOCX_TABLE_CELLS = 500_000
+_MAX_DOCX_TEXT_CHARS = 20_000_000
+
+
+class _DocxBudget:
+    """What one DOCX may still emit. A merged cell and a list marker repeat
+    text that the file holds only once, so the file's own size is no bound."""
+
+    def __init__(self, filename: str) -> None:
+        self._filename = filename
+        self._cells_left = _MAX_DOCX_TABLE_CELLS
+        self._chars_left = _MAX_DOCX_TEXT_CHARS
+
+    def spend(self, *, chars: int, cells: int = 0) -> None:
+        self._cells_left -= cells
+        self._chars_left -= chars
+        if self._cells_left < 0 or self._chars_left < 0:
+            raise ApplicationError(
+                f"DOCX extraction failed: '{self._filename}' holds more text or "
+                f"table cells than can be extracted. Split the document into "
+                f"smaller files and re-upload.",
+                type="DocxTextCapExceeded",
+                non_retryable=True,
+            )
+
+
+def _docx_table_to_markdown(table: Any, budget: _DocxBudget) -> str:
     """Render a python-docx ``Table`` as a GitHub-flavoured markdown table
     (#389 requirement: "Tables -> GitHub markdown tables"). `table` is typed
     ``Any`` (not ``docx.table.Table``) so this module has no top-level
@@ -553,34 +604,46 @@ def _docx_table_to_markdown(table: Any) -> str:
     other way to mark a row as a header, and a DOCX table used as data
     overwhelmingly has its column labels in row one.
 
-    `table.rows` yields one ``Cell`` per GRID column for every row,
-    including a REPEATED ``Cell`` object across a horizontally merged cell
-    (python-docx's own behaviour) -- so a merged cell's text repeats across
-    its span rather than leaving blank columns. This is a smaller, simpler
-    contract than `_extract_xlsx_text`'s ``[merged A1:D1]`` marker
-    (deliberately out of scope here -- tables are a small fraction of the
-    "numbered sections" documents #389 targets) but it never drops a column
+    Every row yields one cell per GRID column: a horizontally merged cell's
+    text repeats across its span rather than leaving blank columns, and a
+    vertically merged cell repeats the text of the cell it continues. This is a
+    smaller, simpler contract than `_extract_xlsx_text`'s ``[merged A1:D1]``
+    marker (deliberately out of scope here -- tables are a small fraction of
+    the "numbered sections" documents #389 targets) but it never drops a column
     or crashes on a merged cell either.
+
+    The rows are walked here rather than through python-docx's ``row.cells``,
+    which looks up every vertically merged cell again from the top of its span.
 
     Returns ``""`` for a table with zero rows (an edge case OOXML allows but
     Word's own UI cannot produce) so the caller's ``if table_markdown:``
     check skips it cleanly rather than emitting an empty table shell.
     """
-    rows = list(table.rows)
-    if not rows:
-        return ""
-
-    lines = []
-    header_cells = [_docx_escape_table_cell(cell.text) for cell in rows[0].cells]
-    lines.append("| " + " | ".join(header_cells) + " |")
-    lines.append("| " + " | ".join("---" for _ in header_cells) + " |")
-    for row in rows[1:]:
-        cells = [_docx_escape_table_cell(cell.text) for cell in row.cells]
+    lines: list[str] = []
+    # Grid offset -> (text, span) of the cell that starts there, in the row above.
+    above: dict[int, tuple[str, int]] = {}
+    for tr in table._tbl.tr_lst:
+        cells: list[str] = []
+        current: dict[int, tuple[str, int]] = {}
+        offset = tr.grid_before
+        for tc in tr.tc_lst:
+            continued = above.get(offset) if tc.vMerge == "continue" else None
+            text, span = continued or (
+                _docx_escape_table_cell("\n".join(_docx_paragraph_text(p) for p in tc.p_lst)),
+                tc.grid_span,
+            )
+            budget.spend(cells=max(span, 1), chars=len(text) * max(span, 1))
+            current[offset] = (text, span)
+            cells.extend([text] * span)
+            offset += tc.grid_span
+        above = current
         lines.append("| " + " | ".join(cells) + " |")
+        if len(lines) == 1:
+            lines.append("| " + " | ".join("---" for _ in cells) + " |")
     return "\n".join(lines)
 
 
-def _docx_paragraph_line(paragraph: Any, numbering_scheme: Any) -> str | None:
+def _docx_paragraph_line(paragraph: Any, numbering_scheme: Any, style_numbering: Any) -> str | None:
     """One paragraph's rendered output line: its outline-numbering marker
     (if any) and markdown heading prefix (if any), both prepended to its
     text (#389). Returns ``None`` for a paragraph that renders to nothing at
@@ -597,10 +660,10 @@ def _docx_paragraph_line(paragraph: Any, numbering_scheme: Any) -> str | None:
     """
     from src.temporal.activities.docx_numbering import resolve_paragraph_num_id_ilvl
 
-    text = paragraph.text.strip()
+    text = _docx_paragraph_text(paragraph._p).strip()
 
     marker: str | None = None
-    num_id_ilvl = resolve_paragraph_num_id_ilvl(paragraph)
+    num_id_ilvl = resolve_paragraph_num_id_ilvl(paragraph, style_numbering)
     if num_id_ilvl is not None:
         marker = numbering_scheme.marker_for(*num_id_ilvl)
 
@@ -612,7 +675,7 @@ def _docx_paragraph_line(paragraph: Any, numbering_scheme: Any) -> str | None:
     return rendered or None
 
 
-def _docx_body_to_text(doc: Any) -> str:
+def _docx_body_to_text(doc: Any, filename: str = "") -> str:
     """Walk `doc`'s body in DOCUMENT ORDER -- paragraphs and tables
     interleaved exactly as authored, via ``doc.element.body`` -- rather than
     all paragraphs followed by all tables (#389: the pre-#389
@@ -639,8 +702,10 @@ def _docx_body_to_text(doc: Any) -> str:
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
-    from src.temporal.activities.docx_numbering import NumberingScheme
+    from src.temporal.activities.docx_numbering import NumberingScheme, StyleNumbering
 
+    budget = _DocxBudget(filename)
+    style_numbering = StyleNumbering(doc)
     try:
         numbering_scheme = NumberingScheme.from_document(doc)
     except MemoryError:
@@ -659,11 +724,12 @@ def _docx_body_to_text(doc: Any) -> str:
     parts: list[str] = []
     for child in doc.element.body:
         if child.tag == p_tag:
-            line = _docx_paragraph_line(Paragraph(child, doc), numbering_scheme)
+            line = _docx_paragraph_line(Paragraph(child, doc), numbering_scheme, style_numbering)
             if line:
+                budget.spend(chars=len(line))
                 parts.append(line)
         elif child.tag == tbl_tag:
-            table_markdown = _docx_table_to_markdown(Table(child, doc))
+            table_markdown = _docx_table_to_markdown(Table(child, doc), budget)
             if table_markdown:
                 parts.append(table_markdown)
 
@@ -748,6 +814,8 @@ def _extract_docx_text(content: bytes, filename: str = "") -> str:
             non_retryable=True,
         )
 
+    _check_office_package(content, "Docx", filename)
+
     label = f" ({filename})" if filename else ""
     try:
         doc = Document(io.BytesIO(content))
@@ -797,7 +865,7 @@ def _extract_docx_text(content: bytes, filename: str = "") -> str:
     # paragraph/table that python-docx only discovers lazily while
     # `_docx_body_to_text` walks `doc.element.body` retries under the
     # default policy rather than failing once.
-    return _docx_body_to_text(doc)
+    return _docx_body_to_text(doc, filename)
 
 
 # Cost guards for XLSX extraction (#118 issue requirement: "cap evaluated
@@ -811,6 +879,10 @@ def _extract_docx_text(content: bytes, filename: str = "") -> str:
 # 32KB strings in every cell reached 2.5GB peak RSS before the aggregate
 # checks (measured on review) because nothing bounded any single value.
 _MAX_XLSX_CELLS = 500_000
+_MAX_XLSX_COLUMNS = 16_384
+# Blank rows without cells still cost a step each, and a row number can jump by
+# any amount. One sheet can hold 1,048,576 rows.
+_MAX_XLSX_ROWS = 2_000_000
 _MAX_XLSX_CELL_CHARS = 10_000
 _MAX_XLSX_TEXT_CHARS = 5_000_000
 
@@ -828,6 +900,7 @@ _XLSX_HEADER_REPEAT_ROWS = 50
 # and a text-length cap checked incrementally per slide (not after joining
 # the whole deck) -- same reasoning as XLSX above.
 _MAX_PPTX_SLIDES = 5_000
+_MAX_PPTX_SHAPES = 500_000
 _MAX_PPTX_RUN_CHARS = 10_000
 _MAX_PPTX_TEXT_CHARS = 5_000_000
 
@@ -897,7 +970,7 @@ def _format_xlsx_cell(value: object) -> str:
 _MAX_MERGE_SCAN_BYTES = 5_000_000
 
 
-def _xlsx_merge_anchors(content: bytes, worksheet_path: str | None) -> dict[str, str]:
+def _xlsx_merge_anchors(package: zipfile.ZipFile, worksheet_path: str | None) -> dict[str, str]:
     """Best-effort ``{anchor_coordinate: "A1:D1"}`` map of `worksheet_path`'s
     merged cell ranges, so a merged cell's rendered value can carry a
     ``[merged A1:D1]`` marker instead of flattening to a value cell followed
@@ -925,14 +998,10 @@ def _xlsx_merge_anchors(content: bytes, worksheet_path: str | None) -> dict[str,
     if not worksheet_path:
         return {}
     try:
-        import re
-        import zipfile
-
-        with zipfile.ZipFile(io.BytesIO(content)) as zf:
-            info = zf.getinfo(worksheet_path)
-            if info.file_size > _MAX_MERGE_SCAN_BYTES:
-                return {}
-            xml = zf.read(worksheet_path).decode("utf-8", errors="ignore")
+        info = package.getinfo(worksheet_path)
+        if info.file_size > _MAX_MERGE_SCAN_BYTES:
+            return {}
+        xml = package.read(worksheet_path).decode("utf-8", errors="ignore")
         anchors: dict[str, str] = {}
         for match in re.finditer(r'<mergeCell\s+ref="([A-Z]+\d+):[A-Z]+\d+"', xml):
             full_ref = match.group(0)
@@ -946,7 +1015,78 @@ def _xlsx_merge_anchors(content: bytes, worksheet_path: str | None) -> dict[str,
         return {}
 
 
-def _extract_xlsx_text(content: bytes) -> str:
+def _xlsx_rows(sheet: Any) -> Iterator[tuple[Any, ...]]:
+    """``sheet.iter_rows(values_only=True)`` that reads only the rows.
+
+    openpyxl also builds an object for each column, link and validation rule
+    around the rows, although a read-only sheet then drops them. It also keeps
+    every row it has read until the sheet ends.
+    """
+    from openpyxl.worksheet._reader import CELL_TAG, DATA_TAG, ROW_TAG, WorkSheetParser
+    from openpyxl.xml.functions import iterparse
+
+    workbook = sheet.parent
+    max_column, max_row = sheet.max_column, sheet.max_row
+    blank = (None,) * (max_column or 0)
+    next_row = 1
+    with sheet._get_source() as source:
+        parser = WorkSheetParser(
+            source,
+            sheet._shared_strings,
+            data_only=True,
+            epoch=workbook.epoch,
+            date_formats=workbook._date_formats,
+            timedelta_formats=workbook._timedelta_formats,
+        )
+        root: Any = None
+        data: Any = None
+        in_row = False
+        cells = 0
+        for event, element in iterparse(source, events=("start", "end")):
+            if event == "start":
+                if root is None:
+                    root = element
+                if element.tag == CELL_TAG:
+                    cells += 1
+                    if cells > _MAX_XLSX_COLUMNS:
+                        raise ApplicationError(
+                            f"XLSX extraction failed: a row of sheet '{sheet.title}' "
+                            f"has more than {_MAX_XLSX_COLUMNS} cells, the most "
+                            f"that XLSX allows.",
+                            type="XlsxCellCapExceeded",
+                            non_retryable=True,
+                        )
+                elif element.tag == ROW_TAG:
+                    in_row = True
+                    cells = 0
+                elif element.tag == DATA_TAG:
+                    data = element
+                continue
+            if element.tag == DATA_TAG:
+                return
+            if element.tag != ROW_TAG:
+                if data is None:
+                    root.clear()
+                elif not in_row:
+                    data.clear()
+                continue
+
+            in_row = False
+            index, row = parser.parse_row(element)
+            parser.row_dimensions.clear()
+            (root if data is None else data).clear()
+            if max_row is not None and index > max_row:
+                for _ in range(next_row, max_row + 1):
+                    yield blank
+                return
+            for _ in range(next_row, index):
+                yield blank
+            if next_row <= index:
+                yield sheet._get_row(row, 1, max_column, values_only=True)
+            next_row = max(next_row, index + 1)
+
+
+def _extract_xlsx_text(content: bytes, filename: str = "") -> str:
     """Extract text from XLSX content with row-aware, sheet-boundary
     serialization (#118).
 
@@ -998,7 +1138,7 @@ def _extract_xlsx_text(content: bytes) -> str:
             outside this try block already.
     """
     try:
-        import openpyxl
+        import openpyxl  # noqa: F401
         from openpyxl.utils import get_column_letter
     except ImportError:
         raise ApplicationError(
@@ -1007,8 +1147,12 @@ def _extract_xlsx_text(content: bytes) -> str:
             non_retryable=True,
         )
 
+    nodes = _check_office_package(content, "Xlsx", filename)
+
     try:
-        workbook = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+        workbook = _open_xlsx(content, filename, nodes)
+    except ApplicationError:
+        raise
     except MemoryError:
         # A load-dependent condition, not a property of the bytes -- must
         # stay retryable (#215 pattern-sweep fix, same carve-out as
@@ -1031,6 +1175,7 @@ def _extract_xlsx_text(content: bytes) -> str:
 
     sheet_parts: list[str] = []
     total_cells = 0
+    total_rows = 0
     total_chars = 0
     any_data_emitted = False
     try:
@@ -1038,7 +1183,9 @@ def _extract_xlsx_text(content: bytes) -> str:
             heading = f"## Sheet: {sheet.title}"
             sheet_lines = [heading]
             total_chars += len(heading)
-            merge_anchors = _xlsx_merge_anchors(content, getattr(sheet, "_worksheet_path", None))
+            merge_anchors = _xlsx_merge_anchors(
+                workbook._archive, getattr(sheet, "_worksheet_path", None)
+            )
 
             header_line: str | None = None
             rows_since_heading = 0
@@ -1046,7 +1193,16 @@ def _extract_xlsx_text(content: bytes) -> str:
             row_number = sheet.min_row or 1
             min_column = sheet.min_column or 1
 
-            for row in sheet.iter_rows(values_only=True):
+            for row in _xlsx_rows(sheet):
+                total_rows += 1
+                if total_rows > _MAX_XLSX_ROWS:
+                    raise ApplicationError(
+                        f"XLSX extraction failed: row cap ({_MAX_XLSX_ROWS}) "
+                        f"exceeded while reading sheet '{sheet.title}'. Split "
+                        f"the workbook into smaller files and re-upload.",
+                        type="XlsxRowCapExceeded",
+                        non_retryable=True,
+                    )
                 total_cells += len(row)
                 if total_cells > _MAX_XLSX_CELLS:
                     raise ApplicationError(
@@ -1217,7 +1373,7 @@ def _pptx_bounded_text(text: str) -> str:
     return text
 
 
-def _extract_pptx_text(content: bytes) -> str:
+def _extract_pptx_text(content: bytes, filename: str = "") -> str:
     """Extract text from PPTX content with slide-boundary sections (#119).
 
     Per slide, emits ``## Slide <n>: <title>`` (or ``## Slide <n>`` when the
@@ -1257,6 +1413,8 @@ def _extract_pptx_text(content: bytes) -> str:
             non_retryable=True,
         )
 
+    _check_office_package(content, "Pptx", filename)
+
     try:
         presentation = Presentation(io.BytesIO(content))
     except MemoryError:
@@ -1280,6 +1438,9 @@ def _extract_pptx_text(content: bytes) -> str:
 
     slide_parts: list[str] = []
     total_chars = 0
+    total_shapes = 0
+    seen_parts: set[str] = set()
+    notes_by_part: dict[str, str | None] = {}
     for index, slide in enumerate(presentation.slides, start=1):
         if index > _MAX_PPTX_SLIDES:
             raise ApplicationError(
@@ -1289,6 +1450,22 @@ def _extract_pptx_text(content: bytes) -> str:
                 non_retryable=True,
             )
 
+        # A small file can list one slide any number of times.
+        if slide.part.partname in seen_parts:
+            raise _office_repeat_error("Pptx", filename, "slide")
+        seen_parts.add(slide.part.partname)
+
+        total_shapes += len(slide.shapes)
+        if total_shapes > _MAX_PPTX_SHAPES:
+            raise ApplicationError(
+                f"PPTX extraction failed: shape cap ({_MAX_PPTX_SHAPES}) "
+                f"exceeded on slide {index}. Split the deck into smaller "
+                f"files and re-upload.",
+                type="PptxShapeCapExceeded",
+                non_retryable=True,
+            )
+
+        title_shape = slide.shapes.title
         title = _pptx_slide_title(slide)
         heading = f"## Slide {index}: {title}" if title else f"## Slide {index}"
         slide_lines = [heading]
@@ -1298,7 +1475,7 @@ def _extract_pptx_text(content: bytes) -> str:
             if shape.has_text_frame:
                 # Title text is already in the heading above -- skip it here
                 # so it isn't duplicated in the body.
-                if shape == slide.shapes.title:
+                if shape == title_shape:
                     continue
                 for paragraph in shape.text_frame.paragraphs:
                     paragraph_text = _pptx_bounded_text("".join(run.text for run in paragraph.runs))
@@ -1306,8 +1483,9 @@ def _extract_pptx_text(content: bytes) -> str:
                         slide_lines.append(paragraph_text)
                         total_chars += len(paragraph_text)
             elif shape.has_table:
-                for row in shape.table.rows:
-                    line = " | ".join(_pptx_bounded_text(cell.text) for cell in row.cells)
+                # `table.rows` looks up every row again from the top.
+                for tr in shape.table._tbl.tr_lst:
+                    line = " | ".join(_pptx_bounded_text(tc.text) for tc in tr.tc_lst)
                     slide_lines.append(line)
                     total_chars += len(line)
 
@@ -1324,7 +1502,12 @@ def _extract_pptx_text(content: bytes) -> str:
                     non_retryable=True,
                 )
 
-        notes = _pptx_slide_notes(slide)
+        notes = None
+        if slide.has_notes_slide:
+            notes_part = slide.notes_slide.part.partname
+            if notes_part not in notes_by_part:
+                notes_by_part[notes_part] = _pptx_slide_notes(slide)
+            notes = notes_by_part[notes_part]
         if notes:
             notes = _pptx_bounded_text(notes)
             slide_lines.append("Notes:")
@@ -1917,6 +2100,231 @@ class _ZipMarkupReader:
             type=f"{self._kind}{error_type}",
             non_retryable=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# Checking an uploaded Office package (DOCX, XLSX, PPTX) before it is opened
+# ---------------------------------------------------------------------------
+
+# The Office libraries read every part they can reach into memory with no limit
+# of their own, so the whole package is measured first, one block at a time.
+_MAX_OFFICE_PARTS = 50_000
+_MAX_OFFICE_BYTES = 200_000_000  # everything, pictures and embedded files included
+_MAX_OFFICE_XML_BYTES = 100_000_000
+# Elements plus attributes. A parsed tree costs memory and time for each one.
+_MAX_OFFICE_XML_NODES = 3_000_000
+# XLSX sheets and shared strings are read piece by piece, so they may hold more.
+# The other parts of a workbook (styles, names) are read whole by much slower
+# code, so they may hold less. Parts that are never read (pivot data, charts)
+# count towards the size limits only.
+_MAX_XLSX_SHEET_NODES = 6_000_000
+_MAX_XLSX_OTHER_NODES = 2_000_000
+# python-docx compares each relationship with every part it has read so far.
+_MAX_DOCX_PART_LOOKUPS = 500_000_000
+
+_OFFICE_BLOCK = 1 << 20
+# Encodings that write markup in the same bytes as ASCII, NULs aside. OPC itself
+# allows only UTF-8 and UTF-16.
+_OFFICE_XML_ENCODING = re.compile(
+    rb"utf-?(8|16|16le|16be)|(us-)?ascii|latin-?1|(iso-8859|windows|koi8|euc)-\w+"
+    rb"|gb2312|gbk|gb18030|big5|shift_jis",
+    re.IGNORECASE,
+)
+_XML_DECLARATION = re.compile(rb"<\?xml\s.*?\?>", re.DOTALL)
+_XML_ENCODING = re.compile(rb"encoding\s*=\s*[\"']([^\"']*)")
+
+
+def _office_error(kind: str, filename: str, reason: str, error_type: str) -> ApplicationError:
+    return ApplicationError(
+        f"{kind.upper()} extraction failed: '{filename}' {reason}",
+        type=f"{kind}{error_type}",
+        non_retryable=True,
+    )
+
+
+def _office_repeat_error(kind: str, filename: str, what: str) -> ApplicationError:
+    return _office_error(kind, filename, f"lists the same {what} more than once", "RepeatedPart")
+
+
+def _is_office_xml(head: bytes) -> bool:
+    """Whether a part that starts with `head` could be parsed as XML.
+
+    Decided by content: a part's name and declared type are the uploader's.
+    """
+    start = head.replace(b"\0", b"").lstrip(b"\xef\xbb\xbf\xfe\xff \t\r\n")
+    return not start or start.startswith((b"<", b"\x4c\x6f\xa7\x94"))
+
+
+def _has_readable_encoding(head: bytes) -> bool:
+    start = head.replace(b"\0", b"").lstrip(b"\xef\xbb\xbf\xfe\xff \t\r\n")
+    if start.startswith(b"\x4c\x6f\xa7\x94"):  # "<?xml" in EBCDIC
+        return False
+    if not start.startswith(b"<?xml"):
+        return True
+    declaration = _XML_DECLARATION.match(start[:1024])
+    if declaration is None:
+        return False
+    names = _XML_ENCODING.findall(declaration.group())
+    return all(_OFFICE_XML_ENCODING.fullmatch(name) for name in names)
+
+
+# What reading one damaged or encrypted part can raise. The Office libraries read
+# parts the same way, so such a part fails for them too, or they never open it.
+_UNREADABLE_PART = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError, ValueError)
+
+
+def _office_too_large(kind: str, filename: str) -> ApplicationError:
+    return _office_error(
+        kind,
+        filename,
+        "expands to more content than can be extracted. Split it into smaller files and re-upload.",
+        "ExpandedTooLarge",
+    )
+
+
+def _check_office_package(content: bytes, kind: str, filename: str) -> dict[str, int]:
+    """Refuse an Office file that expands to more than can be read safely.
+
+    `kind` is ``Docx``, ``Xlsx`` or ``Pptx``. Counts what really comes out of
+    the decompressor, never the size the archive declares, which the uploader
+    controls. A refusal is non-retryable: the same bytes fail every time. A file
+    that is no readable ZIP is left to the library's own error handling.
+
+    Returns the number of XML nodes in each part. For XLSX the caller limits
+    them, because only some parts of a workbook are read.
+    """
+    nodes: dict[str, int] = {}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+    except _UNREADABLE_PART:
+        return nodes
+
+    too_large = _office_too_large(kind, filename)
+    with zf:
+        members = zf.infolist()
+        if len(members) > _MAX_OFFICE_PARTS:
+            raise too_large
+        bytes_left = _MAX_OFFICE_BYTES
+        xml_bytes_left = _MAX_OFFICE_XML_BYTES
+        nodes_left = _MAX_OFFICE_XML_NODES
+        relationships = 0
+
+        for info in members:
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                # OPC allows only these two, and only these two have an output
+                # that `ZipExtFile.read(n)` bounds.
+                raise _office_error(
+                    kind,
+                    filename,
+                    "uses an unsupported compression method",
+                    "UnsupportedCompression",
+                )
+            try:
+                with zf.open(info) as member:
+                    is_xml: bool | None = None
+                    tail = b""
+                    while block := member.read(_OFFICE_BLOCK):
+                        bytes_left -= len(block)
+                        if is_xml is None:
+                            is_xml = _is_office_xml(block)
+                            if is_xml and not _has_readable_encoding(block):
+                                raise _office_error(
+                                    kind,
+                                    filename,
+                                    "uses an unsupported encoding",
+                                    "UnsupportedEncoding",
+                                )
+                        if is_xml:
+                            xml_bytes_left -= len(block)
+                            text = tail + (block.replace(b"\0", b"") if b"\0" in block else block)
+                            tail = text[-1:]
+                            # Every element ends in one "</" or "/>", and every
+                            # attribute has two quotes. "<!" and "<?" start
+                            # comments and instructions, which cost as much.
+                            found = (
+                                text.count(b"</")
+                                + text.count(b"/>")
+                                + text.count(b"<!")
+                                + text.count(b"<?")
+                                + (text.count(b'"') + text.count(b"'")) // 2
+                            )
+                            nodes[info.filename] = nodes.get(info.filename, 0) + found
+                            if kind != "Xlsx":
+                                nodes_left -= found
+                            if info.filename.endswith(".rels"):
+                                relationships += found
+                        if min(bytes_left, xml_bytes_left, nodes_left) < 0:
+                            raise too_large
+            except _UNREADABLE_PART:
+                continue
+
+        # A relationship is at least four nodes: the element, Id, Type, Target.
+        if kind == "Docx" and relationships // 4 * len(members) > _MAX_DOCX_PART_LOOKUPS:
+            raise too_large
+    return nodes
+
+
+def _open_xlsx(content: bytes, filename: str, nodes: dict[str, int]) -> Any:
+    """``openpyxl.load_workbook(read_only=True, data_only=True)`` within limits.
+
+    `nodes` is what `_check_office_package` returned. The checks sit in the
+    reader itself because only it knows which part of the package plays which
+    role: the uploader picks the names.
+    """
+    from openpyxl.chartsheet import Chartsheet
+    from openpyxl.reader import excel
+
+    too_large = _office_too_large("Xlsx", filename)
+
+    class _LimitedReader(excel.ExcelReader):  # type: ignore[misc]
+        def read_manifest(self) -> None:
+            whole = {
+                name
+                for name in nodes
+                if name.endswith(".rels")
+                or name.startswith("docProps/")
+                or name in ("[Content_Types].xml", "xl/styles.xml", "xl/theme/theme1.xml")
+            }
+            self._whole = sum(nodes[name] for name in whole)
+            if self._whole > _MAX_XLSX_OTHER_NODES:
+                raise too_large
+            super().read_manifest()
+
+        def read_strings(self) -> None:
+            self._streamed = 0
+            strings = self.package.find(excel.SHARED_STRINGS)
+            if strings is not None:
+                self._streamed = nodes.get(strings.PartName[1:], 0)
+            if self._streamed > _MAX_XLSX_SHEET_NODES:
+                raise too_large
+            super().read_strings()
+
+        def read_workbook(self) -> None:
+            workbook = excel._find_workbook_part(self.package).PartName[1:]
+            if self._whole + nodes.get(workbook, 0) > _MAX_XLSX_OTHER_NODES:
+                raise too_large
+            super().read_workbook()
+
+        def read_worksheets(self) -> None:
+            seen: set[str] = set()
+            for _, rel in self.parser.find_sheets():
+                if rel.target in seen:
+                    raise _office_repeat_error("Xlsx", filename, "sheet")
+                seen.add(rel.target)
+                self._streamed += nodes.get(rel.target, 0)
+            if self._streamed > _MAX_XLSX_SHEET_NODES:
+                raise too_large
+            super().read_worksheets()
+
+        def read_chartsheet(self, sheet: Any, rel: Any) -> None:
+            # A chart sheet has no cells to extract. It only keeps its place.
+            chartsheet = Chartsheet(parent=self.wb, title=sheet.name)
+            self.wb._add_sheet(chartsheet)
+
+    # External links hold cached copies of other workbooks, which are not used.
+    reader = _LimitedReader(io.BytesIO(content), read_only=True, data_only=True, keep_links=False)
+    reader.read()
+    return reader.wb
 
 
 # ---------------------------------------------------------------------------

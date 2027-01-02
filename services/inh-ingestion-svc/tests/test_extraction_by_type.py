@@ -506,15 +506,15 @@ class TestXlsxFailurePaths:
         `non_retryable=True` -- same defect class as #215, just at the
         construction site rather than the (already-correctly-unwrapped) row
         -iteration loop below it. Must propagate completely unconverted."""
-        import openpyxl
+        from openpyxl.reader.excel import ExcelReader
 
         def _raise_memory_error(*args, **kwargs):
             raise MemoryError("simulated: out of memory opening workbook")
 
-        monkeypatch.setattr(openpyxl, "load_workbook", _raise_memory_error)
+        monkeypatch.setattr(ExcelReader, "__init__", _raise_memory_error)
 
         with pytest.raises(MemoryError):
-            _extract_xlsx_text(b"irrelevant, load_workbook is mocked")
+            _extract_xlsx_text(b"irrelevant, opening the workbook is mocked")
 
 
 class TestPptxFailurePaths:
